@@ -32,6 +32,7 @@ enum class ModelFamily : uint16_t {
     Qwen4       = 2,  // Qwen/Qwen4-35B-A3B-FP8 & BF16
     DeepSeekV41 = 3,  // deepseek-ai/DeepSeek-V4.1-Flash-1214
     MuseGlimmer = 4,  // meta-models/Muse-Glimmer-1.5-30B-NVFP4 (text-only v1)
+    NemoChonk   = 5,  // mistralai/NemoChonk-Nano-95B-A7B-Preview (text-only v1)
 };
 
 enum class ArchTier : uint8_t {

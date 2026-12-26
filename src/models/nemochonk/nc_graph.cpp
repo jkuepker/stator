@@ -1,0 +1,1962 @@
+// src/models/nemochonk/nc_graph.cpp — `NemoChonkEngine final`: monomorphic native CUDA (`sm_121a`) engine for
+// NemoChonk-Nano-95B-A7B-Preview (TP=1/2 ConnectX-7 RoCEv2, CUDA Graphs, built-in 1-layer MTP depth 1..3).
+// Contract: docs/plans/2026-12-25-nemochonk-95b-stator.md.
+// Pure C++20 host TU (zero <cuda_runtime.h>).
+
+#include "nc_graph.hpp"
+
+#include "nc_config.hpp"
+#include "nc_constants.hpp"
+#include "nc_state.hpp"
+#include "nc_weights.hpp"
+
+#include "kernels/nc_dsa_moe.hpp"
+#include "kernels/nc_gemm_lt.hpp"
+#include "kernels/nc_linear.hpp"
+#include "kernels/nc_wide_gdp.hpp"
+
+#include "format/hash.hpp"
+#include "stator/collective.hpp"
+#include "stator/cuda_ctx.hpp"
+#include "stator/kernels.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <numeric>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#define NCE_TRY(expr)              \
+    do {                           \
+        Status _st = (expr);       \
+        if (!_st.ok()) return _st; \
+    } while (0)
+
+namespace stator::nemochonk {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+bool env_flag(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
+
+uint32_t env_u32(const char* name, uint32_t dflt) noexcept {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return dflt;
+    return static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+}
+
+constexpr uint32_t kTpMagic = 0x4E435450u;  // "NCTP"
+
+enum class TpCmdKind : uint32_t {
+    Stop       = 0,
+    Submit     = 1,
+    Logprobs   = 2,
+    DebugGen   = 3,
+    SetAbFlags = 4,
+};
+
+struct TpHeader {
+    uint32_t magic       = kTpMagic;
+    uint32_t kind        = 0;
+    uint32_t payload_len = 0;
+    uint32_t aux0        = 0;
+    uint32_t aux1        = 0;
+    uint32_t aux2        = 0;
+};
+static_assert(std::is_trivially_copyable_v<TpHeader>, "TpHeader POD");
+
+struct TpSubmitWire {
+    uint64_t request_id    = 0;
+    uint32_t n_prompt      = 0;
+    uint32_t n_stops       = 0;
+    uint32_t n_bias        = 0;
+    uint32_t max_tokens    = 0;
+    float    temperature   = 0.0f;
+    float    top_p         = 1.0f;
+    int32_t  top_k         = 0;
+    float    min_p         = 0.0f;
+    uint64_t seed          = 0;
+    uint8_t  has_seed      = 0;
+    uint8_t  ignore_eos    = 0;
+    uint8_t  pad[2]        = {0, 0};
+};
+static_assert(std::is_trivially_copyable_v<TpSubmitWire>, "TpSubmitWire POD");
+
+// Fixed-size descriptor blob for 1-sequence steps (prefill / decode / verify / MTP), uploaded via ONE async H2D.
+struct StepBlobLayout {
+    uint64_t tok_off        = 0;  // I32 [max_T]
+    uint64_t pos_off        = 0;  // I32 [max_T]
+    uint64_t slot_off       = 0;  // I32 [max_T]
+    uint64_t tso_off        = 0;  // I32 [max_T]
+    uint64_t cu_off         = 0;  // I32 [2]
+    uint64_t sin_off        = 0;  // I32 [1]
+    uint64_t mtp_src_off    = 0;  // I32 [max_T]
+    uint64_t chain_tok_off  = 0;  // I32 [4]
+    uint64_t chain_pos_off  = 0;  // I32 [4]
+    uint64_t chain_slot_off = 0;  // I32 [4]
+    uint64_t chain_cu_off   = 0;  // I32 [4]
+    uint64_t total_bytes    = 0;
+
+    static StepBlobLayout make(uint32_t max_T) noexcept {
+        StepBlobLayout l{};
+        uint64_t cur = 0;
+        auto alloc = [&](uint64_t bytes) -> uint64_t {
+            const uint64_t off = cur;
+            cur = nc_align256(cur + bytes);
+            return off;
+        };
+        l.tok_off        = alloc(uint64_t(max_T) * 4u);
+        l.pos_off        = alloc(uint64_t(max_T) * 4u);
+        l.slot_off       = alloc(uint64_t(max_T) * 4u);
+        l.tso_off        = alloc(uint64_t(max_T) * 4u);
+        l.cu_off         = alloc(16u);
+        l.sin_off        = alloc(16u);
+        l.mtp_src_off    = alloc(uint64_t(max_T) * 4u);
+        l.chain_tok_off  = alloc(16u);
+        l.chain_pos_off  = alloc(16u);
+        l.chain_slot_off = alloc(16u);
+        l.chain_cu_off   = alloc(16u);
+        l.total_bytes    = cur;
+        return l;
+    }
+};
+
+// Power-of-two stride bucket for indexer scores so CUDA graphs stay valid across context lengths.
+uint32_t stride_bucket(uint32_t max_ctx, uint32_t max_stride, uint16_t* out_bucket_idx) noexcept {
+    uint32_t s = 2048u;
+    uint16_t idx = 1u;
+    while (s < max_ctx && s < max_stride) {
+        s <<= 1u;
+        ++idx;
+    }
+    if (s > max_stride) s = max_stride;
+    if (out_bucket_idx) *out_bucket_idx = idx;
+    return s;
+}
+
+uint64_t splitmix64(uint64_t* state) noexcept {
+    uint64_t z = (*state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+int32_t sample_host_row(const float* logits, uint32_t V, const SamplingParams& sp, uint64_t* rng_state) {
+    // Apply logit_bias if present
+    std::vector<float> buf;
+    const float* src = logits;
+    if (!sp.logit_bias.empty()) {
+        buf.assign(logits, logits + V);
+        for (const auto& [tid, bias] : sp.logit_bias) {
+            if (tid >= 0 && static_cast<uint32_t>(tid) < V) buf[static_cast<size_t>(tid)] += bias;
+        }
+        src = buf.data();
+    }
+
+    // Greedy (temperature <= 0)
+    if (sp.temperature <= 0.0f) {
+        int32_t best_id = 0;
+        float   best_v  = -std::numeric_limits<float>::infinity();
+        for (uint32_t i = 0; i < V; ++i) {
+            const float v = std::isnan(src[i]) ? -std::numeric_limits<float>::infinity() : src[i];
+            if (v > best_v) {
+                best_v  = v;
+                best_id = static_cast<int32_t>(i);
+            }
+        }
+        return best_id;
+    }
+
+    // Temperature + top-k / min-p / top-p on host (exact FP32/FP64)
+    const float inv_t = 1.0f / sp.temperature;
+    float max_l = -std::numeric_limits<float>::infinity();
+    for (uint32_t i = 0; i < V; ++i) {
+        if (!std::isnan(src[i]) && src[i] > max_l) max_l = src[i];
+    }
+    if (!std::isfinite(max_l)) return 0;
+
+    std::vector<std::pair<float, int32_t>> cand;
+    cand.reserve(V);
+    double sum = 0.0;
+    for (uint32_t i = 0; i < V; ++i) {
+        const float v = src[i];
+        if (std::isnan(v)) continue;
+        const float p = std::exp((v - max_l) * inv_t);
+        if (p > 0.0f) {
+            cand.emplace_back(p, static_cast<int32_t>(i));
+            sum += p;
+        }
+    }
+    if (cand.empty() || sum <= 0.0) return 0;
+
+    std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) {
+        if (a.first != b.first) return a.first > b.first;
+        return a.second < b.second;
+    });
+
+    if (sp.top_k > 0 && static_cast<size_t>(sp.top_k) < cand.size()) {
+        cand.resize(static_cast<size_t>(sp.top_k));
+    }
+    if (sp.min_p > 0.0f && !cand.empty()) {
+        const float thresh = cand[0].first * sp.min_p;
+        size_t keep = 1;
+        while (keep < cand.size() && cand[keep].first >= thresh) ++keep;
+        cand.resize(keep);
+    }
+    double norm_sum = 0.0;
+    for (const auto& c : cand) norm_sum += c.first;
+    if (sp.top_p < 1.0f && sp.top_p > 0.0f && norm_sum > 0.0) {
+        double acc = 0.0;
+        size_t keep = 0;
+        for (; keep < cand.size(); ++keep) {
+            acc += cand[keep].first / norm_sum;
+            if (acc >= sp.top_p) {
+                ++keep;
+                break;
+            }
+        }
+        if (keep == 0) keep = 1;
+        cand.resize(keep);
+        norm_sum = 0.0;
+        for (const auto& c : cand) norm_sum += c.first;
+    }
+
+    const double u = static_cast<double>(splitmix64(rng_state) >> 11) * (1.0 / 9007199254740992.0);
+    double target = u * norm_sum;
+    for (const auto& c : cand) {
+        target -= c.first;
+        if (target <= 0.0) return c.second;
+    }
+    return cand.back().second;
+}
+
+bool is_stop_token(int32_t tok, const SamplingParams& sp) noexcept {
+    if (sp.ignore_eos) return false;
+    if (tok == kTokEos) return true;
+    for (int32_t s : sp.stop_token_ids) {
+        if (tok == s) return true;
+    }
+    return false;
+}
+
+} // namespace
+
+// =====================================================================================================================
+// NemoChonkEngine::Impl
+// =====================================================================================================================
+struct NemoChonkEngine::Impl {
+    EngineConfig                       cfg;
+    BundleInfo                         info;
+    NcConfig                           mc;
+    Hash256                            build_fp{};
+
+    std::unique_ptr<CudaDevice>        dev;
+    std::unique_ptr<CudaStream>        stream;
+    std::unique_ptr<CollectiveBackend> comm;
+    std::unique_ptr<NcWeights>         w;
+    std::unique_ptr<NcStatePool>       pool;
+
+    // Runtime latched flags (zero getenv on hot path)
+    bool     tp            = false;
+    uint32_t tp_rank       = 0;
+    uint32_t tp_size       = 1;
+    bool     graphs_on     = false;
+    bool     fuse_ar       = true;
+    bool     use_moe_mma   = true;
+    bool     use_mtp_chain = true;
+    bool     mtp_on        = false;
+    uint32_t mtp_depth     = 0;
+    uint32_t max_tokens    = 2048;
+    uint32_t idx_max_stride = 0;
+
+    // Scratch buffers (allocated once at create())
+    StepBlobLayout blob_layout{};
+    CudaBuffer     blob_dev;
+    CudaBuffer     blob_pinned;
+
+    CudaBuffer     streams_buf;      // BF16 [max_T, S_res, D]
+    CudaBuffer     embed_buf;        // BF16 [max_T, D]
+    CudaBuffer     xn_buf;           // BF16 [max_T, D]
+    CudaBuffer     sc_in_buf;        // BF16 [max_T, D]
+    CudaBuffer     xf_buf;           // BF16 [max_T, D]
+    CudaBuffer     h_final_buf;      // BF16 [max_T, D]
+    CudaBuffer     fused_ar_buf;     // BF16 [max_T * (latent + D)] (moe_y @ 0, mixer_out @ R*latent*2)
+    CudaBuffer     routed_out_buf;   // BF16 [max_T, D]
+    CudaBuffer     shared_out_buf;   // BF16 [max_T, D]
+    CudaBuffer     moe_z_buf;        // BF16 [max_T, latent]
+    CudaBuffer     moe_yn_buf;       // BF16 [max_T, latent]
+    CudaBuffer     ffn_h_buf;        // BF16 [max_T, max(hidden_loc, shared_hidden_loc)]
+
+    // GDP scratch
+    CudaBuffer     gdp_qkv_buf;      // BF16 [max_T, conv_C_loc]
+    CudaBuffer     gdp_q_buf;        // BF16 [max_T, q_dim_loc]
+    CudaBuffer     gdp_k_buf;        // BF16 [max_T, k_dim_loc]
+    CudaBuffer     gdp_v_buf;        // BF16 [max_T, v_dim_loc]
+    CudaBuffer     gdp_gate_buf;     // BF16 [max_T, o_dim_loc]
+    CudaBuffer     gdp_decay_buf;    // BF16 [max_T, nh_loc]
+    CudaBuffer     gdp_beta_buf;     // BF16 [max_T, nh_loc * Hr]
+    CudaBuffer     gdp_out_buf;      // BF16 [max_T, o_dim_loc]
+
+    // DSA scratch
+    CudaBuffer     dsa_q_buf;        // BF16 [max_T, nq_loc * hd]
+    CudaBuffer     dsa_k_buf;        // BF16 [max_T, hd]
+    CudaBuffer     dsa_v_buf;        // BF16 [max_T, hd]
+    CudaBuffer     dsa_out_buf;      // BF16 [max_T, nq_loc * hd]
+    CudaBuffer     idx_qn_buf;       // BF16 [max_T, D]
+    CudaBuffer     idx_q_buf;        // BF16 [max_T, ih * ihd]
+    CudaBuffer     idx_k_buf;        // BF16 [max_T, ihd]
+    CudaBuffer     idx_w_buf;        // BF16 [max_T, ih]
+    CudaBuffer     idx_scores_buf;   // F32  [idx_chunk_rows, idx_max_stride]
+    CudaBuffer     topk_pos_buf;     // I32  [max_T, index_topk]
+    CudaBuffer     mqa_splitk_buf;   // F32  nc_dsa_mqa_splitk_scratch_bytes(16, nq_loc, hd)
+
+    // MoE scratch
+    CudaBuffer     router_logits_buf; // F32 [max_T, E]
+    CudaBuffer     topk_ids_buf;      // I32 [max_T, topk]
+    CudaBuffer     topk_weights_buf;  // F32 [max_T, topk]
+    CudaBuffer     moe_ws_buf;        // U8  max(SIMT, grouped) workspace
+    CudaBuffer     moe_dedup_buf;     // U8  small-M dedup scratch
+    uint32_t       moe_ws_max_rows = 0;
+
+    // MTP scratch
+    CudaBuffer     mtp_en_buf;        // BF16 [max_T, D]
+    CudaBuffer     mtp_hn_buf;        // BF16 [max_T, D]
+    CudaBuffer     mtp_x0_buf;        // BF16 [max_T, D]
+    CudaBuffer     mtp_x0b_buf;       // BF16 [max_T, D] (TP=1 second lin half)
+    CudaBuffer     mtp_h1_buf;        // BF16 [max_T, D]
+    CudaBuffer     mtp_hnext_buf;     // BF16 [max_T, D]
+    CudaBuffer     mtp_drafts_dev;    // I32  [16]
+    CudaBuffer     mtp_drafts_pinned; // I32  [16]
+
+    // Head / logits / argmax / cuBLASLt workspace
+    CudaBuffer     logits_buf;        // F32 [logits_cap, V_loc]
+    uint32_t       logits_cap = 0;
+    CudaBuffer     am_ids_buf;        // I32 [max_T]
+    CudaBuffer     am_vals_buf;       // F32 [max_T]
+    CudaBuffer     xchg_buf;          // F32 [2 * max_T * 2]
+    CudaBuffer     am_pinned;         // pinned host for argmax / xchg D2H
+    CudaBuffer     lt_ws_buf;         // 32 MiB cuBLASLt workspace
+
+    uint64_t       scratch_bytes = 0;
+    uint64_t       graph_captures = 0;
+    uint64_t       graph_launches = 0;
+
+    // Worker & request queue
+    struct PendingReq {
+        GenerationRequest req;
+        TokenCallback     cb;
+    };
+
+    mutable std::mutex      mu;
+    std::condition_variable cv;
+    std::deque<PendingReq>  queue;
+    std::atomic<bool>       running{false};
+    std::atomic<bool>       stop_flag{false};
+    std::thread             worker;
+    std::mutex              exec_mu;
+
+    // Metrics
+    uint64_t requests_running_    = 0;
+    uint64_t prompt_tokens_total_ = 0;
+    uint64_t gen_tokens_total_    = 0;
+    uint64_t spec_drafts_total_   = 0;
+    uint64_t spec_proposed_total_ = 0;
+    uint64_t spec_accepted_total_ = 0;
+    double   gpu_step_secs_sum_   = 0.0;
+    uint64_t gpu_step_count_      = 0;
+
+    bool tp_leader() const noexcept { return tp && tp_rank == 0u; }
+    bool tp_follower() const noexcept { return tp && tp_rank != 0u; }
+
+    Status alloc_scratch(uint64_t bytes, CudaBuffer* out, bool pinned = false) {
+        if (bytes == 0u) return Status::Ok();
+        Status st = pinned ? dev->alloc_pinned_mapped(bytes, out) : dev->alloc_device(bytes, 256u, out);
+        if (st.ok()) scratch_bytes += out->size;
+        return st;
+    }
+
+    // Linear helper: uses rows-exact nc_gemv for M <= 16 (or strict_rows_exact), cuBLASLt BF16 GEMM for M > 16.
+    Status linear_bf16(const BufferView& x, const BufferView& wt, const BufferView& out, uint32_t M, uint32_t N,
+                       uint32_t K, uint32_t ldc = 0, bool out_f32 = false, bool force_exact = false) {
+        if (M == 0u || N == 0u || K == 0u) return Status::Ok();
+        const uint32_t eff_ldc = (ldc == 0u) ? N : ldc;
+        if (force_exact || M <= kNcGemvMaxRows || cfg.strict_rows_exact) {
+            uint32_t off = 0;
+            while (off < M) {
+                const uint32_t take = std::min<uint32_t>(kNcGemvMaxRows, M - off);
+                NcGemvSeg seg{};
+                seg.w       = wt;
+                seg.out     = out.slice(uint64_t(off) * eff_ldc * (out_f32 ? 4u : 2u),
+                                        (uint64_t(take - 1u) * eff_ldc + N) * (out_f32 ? 4u : 2u));
+                seg.n       = N;
+                seg.ldc     = eff_ldc;
+                seg.fp8     = false;
+                seg.out_f32 = out_f32;
+                NCE_TRY(launch_nc_gemv(*stream, x.slice(uint64_t(off) * K * 2u, uint64_t(take) * K * 2u), take, K,
+                                       &seg, 1u));
+                off += take;
+            }
+            return Status::Ok();
+        }
+        NcGemmLtArgs ga{};
+        ga.a_bf16    = x;
+        ga.b_bf16    = wt;
+        ga.c_out     = out;
+        ga.workspace = lt_ws_buf.view();
+        ga.m         = M;
+        ga.n         = N;
+        ga.k         = K;
+        ga.ldc       = eff_ldc;
+        ga.out_f32   = out_f32;
+        return nc_bf16_gemm_lt(*dev, *stream, ga);
+    }
+
+    // Run one DSA mixer (trunk or MTP layer) on input `xn [R, D]`, writing partial `wo` output to `mixer_out [R, D]`.
+    Status run_dsa_mixer(const NcBlockWeights& B, uint32_t dsa_ord, const BufferView& xn, const BufferView& mixer_out,
+                         const BufferView& tok_slot, const BufferView& tok_pos, uint32_t R, bool sparse,
+                         uint32_t idx_stride, bool force_exact) {
+        const uint32_t D      = mc.dim;
+        const uint32_t nq_loc = mc.dsa_heads_local();
+        const uint32_t hd     = mc.dsa_head_dim;
+        const uint32_t ih     = mc.index_n_heads;
+        const uint32_t ihd    = mc.index_head_dim;
+        const uint32_t topk   = mc.index_topk;
+        const uint32_t q_dim  = nq_loc * hd;
+
+        if ((force_exact || R <= kNcGemvMaxRows || cfg.strict_rows_exact) && R <= kNcGemvMaxRows) {
+            NcGemvSeg segs[5]{};
+            segs[0].w = B.dsa_wq;           segs[0].out = dsa_q_buf.view(); segs[0].n = q_dim;
+            segs[1].w = B.dsa_wk;           segs[1].out = dsa_k_buf.view(); segs[1].n = hd;
+            segs[2].w = B.dsa_wv;           segs[2].out = dsa_v_buf.view(); segs[2].n = hd;
+            segs[3].w = B.idx_wk;           segs[3].out = idx_k_buf.view(); segs[3].n = ihd;
+            segs[4].w = B.idx_weights_proj; segs[4].out = idx_w_buf.view(); segs[4].n = ih;
+            NCE_TRY(launch_nc_gemv(*stream, xn, R, D, segs, 5u));
+        } else {
+            NCE_TRY(linear_bf16(xn, B.dsa_wq, dsa_q_buf.view(), R, q_dim, D, 0, false, force_exact));
+            NCE_TRY(linear_bf16(xn, B.dsa_wk, dsa_k_buf.view(), R, hd, D, 0, false, force_exact));
+            NCE_TRY(linear_bf16(xn, B.dsa_wv, dsa_v_buf.view(), R, hd, D, 0, false, force_exact));
+            NCE_TRY(linear_bf16(xn, B.idx_wk, idx_k_buf.view(), R, ihd, D, 0, false, force_exact));
+            NCE_TRY(linear_bf16(xn, B.idx_weights_proj, idx_w_buf.view(), R, ih, D, 0, false, force_exact));
+        }
+
+        NCE_TRY(launch_layernorm_bf16(*stream, xn, B.idx_q_norm_w, B.idx_q_norm_b, idx_qn_buf.view(), R, D,
+                                      mc.indexer_norm_eps));
+        NCE_TRY(linear_bf16(idx_qn_buf.view(), B.idx_wq_b, idx_q_buf.view(), R, ih * ihd, D, 0, false, force_exact));
+        NCE_TRY(launch_layernorm_bf16(*stream, idx_k_buf.view(), B.idx_k_norm_w, B.idx_k_norm_b, idx_k_buf.view(), R,
+                                      ihd, mc.indexer_norm_eps));
+
+        const NcDsaCacheView kv = pool->dsa_cache(dsa_ord);
+        NCE_TRY(nc_dsa_kv_cache_write(*stream, dsa_k_buf.view(), dsa_v_buf.view(), idx_k_buf.view(), kv.k, kv.v, kv.ik,
+                                      kv.page_table, tok_slot, tok_pos, R, kv.max_pages_per_slot, kv.page_tokens, hd,
+                                      ihd, kv.ks, kv.vs, kv.iks));
+
+        if (sparse) {
+            const float w_scale = 1.0f / std::sqrt(static_cast<float>(ih * ihd));
+            const uint32_t max_idx_rows =
+                std::max<uint32_t>(1u, static_cast<uint32_t>(idx_scores_buf.size / (uint64_t(idx_stride) * 4u)));
+            uint32_t off = 0;
+            while (off < R) {
+                const uint32_t take = std::min<uint32_t>(max_idx_rows, R - off);
+                NCE_TRY(nc_dsa_indexer_topk(
+                    *stream, idx_q_buf.view(uint64_t(off) * ih * ihd * 2u, uint64_t(take) * ih * ihd * 2u),
+                    idx_w_buf.view(uint64_t(off) * ih * 2u, uint64_t(take) * ih * 2u), kv.ik, kv.page_table,
+                    tok_slot.slice(uint64_t(off) * 4u, uint64_t(take) * 4u),
+                    tok_pos.slice(uint64_t(off) * 4u, uint64_t(take) * 4u), idx_scores_buf.view(), idx_stride,
+                    topk_pos_buf.view(uint64_t(off) * topk * 4u, uint64_t(take) * topk * 4u), take,
+                    kv.max_pages_per_slot, kv.page_tokens, ih, ihd, topk, w_scale, kv.iks));
+                off += take;
+            }
+        }
+
+        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+        const BufferView splitk = (R <= kNcMqaSplitkMaxTokens && nc_mqa_splitk_enabled()) ? mqa_splitk_buf.view()
+                                                                                           : BufferView{};
+        NCE_TRY(nc_dsa_sparse_mqa(*stream, dsa_q_buf.view(), kv.k, kv.v, kv.page_table, tok_slot, tok_pos,
+                                  sparse ? topk_pos_buf.view() : BufferView{}, dsa_out_buf.view(), R,
+                                  kv.max_pages_per_slot, kv.page_tokens, nq_loc, hd, topk, attn_scale, kv.ks, kv.vs,
+                                  splitk));
+
+        NCE_TRY(linear_bf16(dsa_out_buf.view(), B.dsa_wo, mixer_out, R, D, q_dim, 0, false, force_exact));
+        return Status::Ok();
+    }
+
+    // Run MXFP4 Shortcut MoE routing + experts on `sc_in [R, D]`, writing partial latent output to `moe_y [R, latent]`.
+    Status run_moe_experts(const NcBlockWeights& B, const BufferView& sc_in, const BufferView& moe_y, uint32_t R,
+                           bool force_exact) {
+        const uint32_t D      = mc.dim;
+        const uint32_t E      = mc.num_experts;
+        const uint32_t topk   = mc.moe_topk;
+        const uint32_t lat    = mc.expert_latent_dim;
+        const uint32_t I_loc  = mc.expert_hidden_local();
+
+        if ((force_exact || R <= kNcGemvMaxRows || cfg.strict_rows_exact) && R <= kNcGemvMaxRows) {
+            NcGemvSeg segs[2]{};
+            segs[0].w = B.moe_gate;      segs[0].out = router_logits_buf.view(); segs[0].n = E;   segs[0].out_f32 = true;
+            segs[1].w = B.moe_down_proj; segs[1].out = moe_z_buf.view();         segs[1].n = lat; segs[1].out_f32 = false;
+            NCE_TRY(launch_nc_gemv(*stream, sc_in, R, D, segs, 2u));
+        } else {
+            NCE_TRY(linear_bf16(sc_in, B.moe_gate, router_logits_buf.view(), R, E, D, 0, true, force_exact));
+            NCE_TRY(linear_bf16(sc_in, B.moe_down_proj, moe_z_buf.view(), R, lat, D, 0, false, force_exact));
+        }
+
+        NCE_TRY(nc_moe_router_topk(*stream, router_logits_buf.view(), B.moe_router_bias, topk_ids_buf.view(),
+                                   topk_weights_buf.view(), R, E, topk, mc.routed_scale, mc.router_bias_on_logits));
+
+        const bool allow_grouped = !force_exact && !cfg.strict_rows_exact && use_moe_mma &&
+                                   nc_mxfp4_moe_grouped_supported(E, lat, I_loc);
+
+        uint32_t off = 0;
+        while (off < R) {
+            const uint32_t take = std::min<uint32_t>(moe_ws_max_rows, R - off);
+            const BufferView x_sl  = moe_z_buf.view(uint64_t(off) * lat * 2u, uint64_t(take) * lat * 2u);
+            const BufferView id_sl = topk_ids_buf.view(uint64_t(off) * topk * 4u, uint64_t(take) * topk * 4u);
+            const BufferView wt_sl = topk_weights_buf.view(uint64_t(off) * topk * 4u, uint64_t(take) * topk * 4u);
+            const BufferView y_sl  = moe_y.slice(uint64_t(off) * lat * 2u, uint64_t(take) * lat * 2u);
+            if (allow_grouped && take >= 64u &&
+                nc_mxfp4_moe_grouped_workspace_bytes(take, topk, I_loc, lat, E) <= moe_ws_buf.size) {
+                NCE_TRY(nc_mxfp4_moe_forward_grouped(*stream, x_sl, B.moe_w1_blocks, B.moe_w1_scales, B.moe_w2_blocks,
+                                                     B.moe_w2_scales, id_sl, wt_sl, moe_ws_buf.view(), y_sl, take, E,
+                                                     topk, lat, I_loc, mc.tanh_clamp_scale));
+            } else if (take >= kNcMoeSmallDedupMinTokens && take <= kNcMoeSmallDedupMaxTokens &&
+                       nc_moe_dedup_enabled() && nc_mxfp4_moe_small_dedup_supported(take, E, topk) &&
+                       moe_dedup_buf.valid()) {
+                NCE_TRY(nc_mxfp4_moe_small_dedup(*stream, x_sl, B.moe_w1_blocks, B.moe_w1_scales, B.moe_w2_blocks,
+                                                 B.moe_w2_scales, id_sl, wt_sl, moe_ws_buf.view(),
+                                                 moe_dedup_buf.view(), y_sl, take, E, topk, lat, I_loc,
+                                                 mc.tanh_clamp_scale));
+            } else {
+                NCE_TRY(nc_mxfp4_moe_forward(*stream, x_sl, B.moe_w1_blocks, B.moe_w1_scales, B.moe_w2_blocks,
+                                             B.moe_w2_scales, id_sl, wt_sl, moe_ws_buf.view(), y_sl, take, E, topk, lat,
+                                             I_loc, mc.tanh_clamp_scale));
+            }
+            off += take;
+        }
+        return Status::Ok();
+    }
+
+    // Record the trunk forward pass + LM head into `*stream` (graph-capturable!).
+    Status record_trunk_pass(uint32_t R, bool sparse, uint32_t idx_stride, bool all_logits, bool greedy_only,
+                             bool force_exact) {
+        const uint32_t D      = mc.dim;
+        const uint32_t S_res  = mc.num_residuals;
+        const uint32_t V_loc  = mc.vocab_local();
+        const uint32_t lat    = mc.expert_latent_dim;
+        const uint32_t H_loc  = mc.hidden_local();
+        const uint32_t Is_loc = mc.shared_hidden_local();
+        const uint32_t qd     = mc.gdp_q_dim_local();
+        const uint32_t kd     = mc.gdp_k_dim_local();
+        const uint32_t vd     = mc.gdp_v_dim_local();
+        const uint32_t conv_c = mc.gdp_conv_channels_local();
+        const uint32_t o_dim  = mc.gdp_o_dim_local();
+        const uint32_t nh_loc = mc.gdp_heads_local();
+
+        const BufferView tok_ids  = blob_dev.view(blob_layout.tok_off, uint64_t(R) * 4u);
+        const BufferView tok_pos  = blob_dev.view(blob_layout.pos_off, uint64_t(R) * 4u);
+        const BufferView tok_slot = blob_dev.view(blob_layout.slot_off, uint64_t(R) * 4u);
+        const BufferView tok_tso  = blob_dev.view(blob_layout.tso_off, uint64_t(R) * 4u);
+        const BufferView cu_seq   = blob_dev.view(blob_layout.cu_off, 8u);
+        const BufferView seq_sin  = blob_dev.view(blob_layout.sin_off, 4u);
+
+        // 0. Vocab-sharded embedding + AllReduce + wide residual init
+        NCE_TRY(launch_embed_gather_tp(*stream, tok_ids, w->embed, embed_buf.view(), R, D, mc.vocab_begin(),
+                                       mc.vocab_end()));
+        if (tp) NCE_TRY(comm->all_reduce_bf16(embed_buf.view(0, uint64_t(R) * D * 2u), uint64_t(R) * D, *stream));
+        NCE_TRY(launch_wide_residual_init(*stream, embed_buf.view(), streams_buf.view(), R, S_res, D));
+
+        // 1. 40 blocks (32 GDP + 8 DSA; 4 Dense + 28 Shortcut MoE)
+        const BufferView moe_y_view     = fused_ar_buf.view(0u, uint64_t(R) * lat * 2u);
+        const BufferView mixer_out_view = fused_ar_buf.view(uint64_t(R) * lat * 2u, uint64_t(R) * D * 2u);
+
+        for (size_t bi = 0; bi < w->blocks.size(); ++bi) {
+            const NcBlockWeights& B = w->blocks[bi];
+
+            // Pre-mixer stream read(s): Shortcut MoE reads pre-mixer streams in the SAME fused pass!
+            if (B.spec.is_moe()) {
+                NcWideRead reads[2]{};
+                reads[0].read_logit = B.attn_wr.read_logits;
+                reads[0].norm_w     = B.attention_norm;
+                reads[0].out        = xn_buf.view();
+                reads[1].read_logit = B.moe_reader_logits;
+                reads[1].norm_w     = B.moe_pre_norm;
+                reads[1].out        = sc_in_buf.view();
+                NCE_TRY(launch_wide_residual_fused(*stream, streams_buf.view(), nullptr, reads, 2u, R, S_res, D,
+                                                   mc.rms_norm_eps));
+            } else {
+                NCE_TRY(launch_wide_residual_read_rmsnorm(*stream, streams_buf.view(), B.attn_wr.read_logits,
+                                                          B.attention_norm, xn_buf.view(), R, S_res, D,
+                                                          mc.rms_norm_eps));
+            }
+
+            // Mixer
+            if (B.spec.is_gdp()) {
+                if ((force_exact || R <= kNcGemvMaxRows || cfg.strict_rows_exact) && R <= kNcGemvMaxRows) {
+                    NcGemvSeg segs[6]{};
+                    segs[0].w = B.gdp_wq;      segs[0].out = gdp_qkv_buf.view();                       segs[0].n = qd;                   segs[0].ldc = conv_c;
+                    segs[1].w = B.gdp_wk;      segs[1].out = gdp_qkv_buf.view(uint64_t(qd) * 2u);      segs[1].n = kd;                   segs[1].ldc = conv_c;
+                    segs[2].w = B.gdp_wv;      segs[2].out = gdp_qkv_buf.view(uint64_t(qd + kd) * 2u); segs[2].n = vd;                   segs[2].ldc = conv_c;
+                    segs[3].w = B.gdp_wo_gate; segs[3].out = gdp_gate_buf.view();                      segs[3].n = o_dim;
+                    segs[4].w = B.gdp_w_decay; segs[4].out = gdp_decay_buf.view();                     segs[4].n = nh_loc;
+                    segs[5].w = B.gdp_w_beta;  segs[5].out = gdp_beta_buf.view();                      segs[5].n = nh_loc * mc.gdp_householder;
+                    NCE_TRY(launch_nc_gemv(*stream, xn_buf.view(), R, D, segs, 6u));
+                } else {
+                    NCE_TRY(linear_bf16(xn_buf.view(), B.gdp_wq, gdp_qkv_buf.view(), R, qd, D, conv_c, false, force_exact));
+                    NCE_TRY(linear_bf16(xn_buf.view(), B.gdp_wk, gdp_qkv_buf.view(uint64_t(qd) * 2u), R, kd, D, conv_c, false, force_exact));
+                    NCE_TRY(linear_bf16(xn_buf.view(), B.gdp_wv, gdp_qkv_buf.view(uint64_t(qd + kd) * 2u), R, vd, D, conv_c, false, force_exact));
+                    NCE_TRY(linear_bf16(xn_buf.view(), B.gdp_wo_gate, gdp_gate_buf.view(), R, o_dim, D, 0, false, force_exact));
+                    NCE_TRY(linear_bf16(xn_buf.view(), B.gdp_w_decay, gdp_decay_buf.view(), R, nh_loc, D, 0, false, force_exact));
+                    NCE_TRY(linear_bf16(xn_buf.view(), B.gdp_w_beta, gdp_beta_buf.view(), R, nh_loc * mc.gdp_householder, D, 0, false, force_exact));
+                }
+                const NcRecordView cview = pool->gdp_conv(B.spec.mixer_ordinal);
+                const NcRecordView sview = pool->gdp_state(B.spec.mixer_ordinal);
+                NCE_TRY(launch_gdp_conv1d_silu_split(*stream, gdp_qkv_buf.view(), B.gdp_q_conv, B.gdp_k_conv,
+                                                     B.gdp_v_conv, gdp_q_buf.view(), gdp_k_buf.view(),
+                                                     gdp_v_buf.view(), SlotStateView{cview.layer0, cview.record_stride},
+                                                     cu_seq, seq_sin, tok_tso, R, 1u, qd, kd, vd, mc.gdp_conv_kernel));
+                NCE_TRY(launch_gdp_householder_step(*stream, gdp_q_buf.view(), gdp_k_buf.view(), gdp_v_buf.view(),
+                                                    gdp_decay_buf.view(), gdp_beta_buf.view(), B.gdp_A_log,
+                                                    B.gdp_dt_bias, SlotStateView{sview.layer0, sview.record_stride},
+                                                    cu_seq, seq_sin, tok_tso, gdp_out_buf.view(), R, 1u, nh_loc,
+                                                    mc.gdp_householder, mc.gdp_qk_head_dim, mc.gdp_v_head_dim,
+                                                    kL2NormEps));
+                NCE_TRY(launch_gdp_gated_rmsnorm(*stream, gdp_out_buf.view(), gdp_gate_buf.view(), B.gdp_o_norm,
+                                                 gdp_out_buf.view(), R, nh_loc, mc.gdp_v_head_dim, mc.rms_norm_eps));
+                NCE_TRY(linear_bf16(gdp_out_buf.view(), B.gdp_wo, mixer_out_view, R, D, o_dim, 0, false, force_exact));
+            } else {
+                NCE_TRY(run_dsa_mixer(B, B.spec.mixer_ordinal, xn_buf.view(), mixer_out_view, tok_slot, tok_pos, R,
+                                      sparse, idx_stride, force_exact));
+            }
+
+            // FFN / Wide residual writes
+            if (B.spec.is_moe()) {
+                NCE_TRY(run_moe_experts(B, sc_in_buf.view(), moe_y_view, R, force_exact));
+                if (tp) {
+                    if (fuse_ar) {
+                        const uint64_t n = uint64_t(R) * (lat + D);
+                        NCE_TRY(comm->all_reduce_bf16(fused_ar_buf.view(0u, n * 2u), n, *stream));
+                    } else {
+                        NCE_TRY(comm->all_reduce_bf16(moe_y_view, uint64_t(R) * lat, *stream));
+                        NCE_TRY(comm->all_reduce_bf16(mixer_out_view, uint64_t(R) * D, *stream));
+                    }
+                }
+                NcWideWrite wmix{};
+                wmix.update          = mixer_out_view;
+                wmix.write_logit     = B.attn_wr.write_logits;
+                wmix.retention_logit = B.attn_wr.retention_logits;
+                wmix.max_forget      = mc.max_forget;
+                NcWideRead rffn{};
+                rffn.read_logit = B.ffn_wr.read_logits;
+                rffn.norm_w     = B.ffn_norm;
+                rffn.out        = xf_buf.view();
+                NCE_TRY(launch_wide_residual_fused(*stream, streams_buf.view(), &wmix, &rffn, 1u, R, S_res, D,
+                                                   mc.rms_norm_eps));
+
+                NCE_TRY(launch_rmsnorm_bf16(*stream, moe_y_view, B.moe_expert_norm, moe_yn_buf.view(), R, lat,
+                                            mc.rms_norm_eps));
+                NCE_TRY(linear_bf16(moe_yn_buf.view(), B.moe_up_proj, routed_out_buf.view(), R, D, lat, 0, false,
+                                    force_exact));
+
+                NCE_TRY(linear_bf16(xf_buf.view(), B.shared_w1, ffn_h_buf.view(), R, Is_loc, D, 0, false, force_exact));
+                NCE_TRY(nc_clamped_relu2_bf16(*stream, ffn_h_buf.view(), ffn_h_buf.view(), uint64_t(R) * Is_loc,
+                                              mc.tanh_clamp_scale));
+                NCE_TRY(linear_bf16(ffn_h_buf.view(), B.shared_w2, shared_out_buf.view(), R, D, Is_loc, 0, false,
+                                    force_exact));
+                if (tp) NCE_TRY(comm->all_reduce_bf16(shared_out_buf.view(0, uint64_t(R) * D * 2u), uint64_t(R) * D, *stream));
+
+                NCE_TRY(launch_wide_residual_write(*stream, streams_buf.view(), routed_out_buf.view(),
+                                                   shared_out_buf.view(), B.ffn_wr.write_logits,
+                                                   B.ffn_wr.retention_logits, mc.max_forget, R, S_res, D));
+            } else if (B.spec.is_dense()) {
+                if (tp) NCE_TRY(comm->all_reduce_bf16(mixer_out_view, uint64_t(R) * D, *stream));
+                NcWideWrite wmix{};
+                wmix.update          = mixer_out_view;
+                wmix.write_logit     = B.attn_wr.write_logits;
+                wmix.retention_logit = B.attn_wr.retention_logits;
+                wmix.max_forget      = mc.max_forget;
+                NcWideRead rffn{};
+                rffn.read_logit = B.ffn_wr.read_logits;
+                rffn.norm_w     = B.ffn_norm;
+                rffn.out        = xf_buf.view();
+                NCE_TRY(launch_wide_residual_fused(*stream, streams_buf.view(), &wmix, &rffn, 1u, R, S_res, D,
+                                                   mc.rms_norm_eps));
+
+                NCE_TRY(linear_bf16(xf_buf.view(), B.ffn_w1, ffn_h_buf.view(), R, H_loc, D, 0, false, force_exact));
+                NCE_TRY(nc_clamped_relu2_bf16(*stream, ffn_h_buf.view(), ffn_h_buf.view(), uint64_t(R) * H_loc,
+                                              mc.tanh_clamp_scale));
+                NCE_TRY(linear_bf16(ffn_h_buf.view(), B.ffn_w2, shared_out_buf.view(), R, D, H_loc, 0, false,
+                                    force_exact));
+                if (tp) NCE_TRY(comm->all_reduce_bf16(shared_out_buf.view(0, uint64_t(R) * D * 2u), uint64_t(R) * D, *stream));
+                NCE_TRY(launch_wide_residual_write(*stream, streams_buf.view(), shared_out_buf.view(), BufferView{},
+                                                   B.ffn_wr.write_logits, B.ffn_wr.retention_logits, mc.max_forget, R,
+                                                   S_res, D));
+            } else {
+                if (tp) NCE_TRY(comm->all_reduce_bf16(mixer_out_view, uint64_t(R) * D, *stream));
+                NCE_TRY(launch_wide_residual_write(*stream, streams_buf.view(), mixer_out_view, BufferView{},
+                                                   B.attn_wr.write_logits, B.attn_wr.retention_logits, mc.max_forget, R,
+                                                   S_res, D));
+            }
+        }
+
+        // 2. Final wide-residual readout + RMSNorm (saved in h_final_buf for MTP!)
+        NCE_TRY(launch_wide_residual_read_rmsnorm(*stream, streams_buf.view(), w->readout_logits, w->final_norm,
+                                                  h_final_buf.view(), R, S_res, D, mc.rms_norm_eps));
+
+        // 3. LM head + optional device greedy argmax
+        const uint32_t nrows = all_logits ? R : 1u;
+        const BufferView h_head =
+            all_logits ? h_final_buf.view(0u, uint64_t(R) * D * 2u)
+                       : h_final_buf.view(uint64_t(R - 1u) * D * 2u, uint64_t(D) * 2u);
+        NCE_TRY(linear_bf16(h_head, w->output, logits_buf.view(), nrows, V_loc, D, V_loc, /*out_f32=*/true,
+                            force_exact));
+
+        if (greedy_only) {
+            NCE_TRY(launch_nc_argmax_f32(*stream, logits_buf.view(), nrows, V_loc, V_loc, am_ids_buf.view(),
+                                         am_vals_buf.view()));
+            if (tp) {
+                NCE_TRY(launch_nc_mtp_argmax_pack(*stream, am_ids_buf.view(), am_vals_buf.view(), nrows, tp_rank, 2u,
+                                                  mc.vocab_begin(), xchg_buf.view()));
+                NCE_TRY(comm->all_reduce_f32(xchg_buf.view(0u, uint64_t(2u * nrows * 2u) * 4u), 2u * nrows * 2u,
+                                             *stream));
+            }
+        }
+        return Status::Ok();
+    }
+
+    // Populate step blob on pinned host + async H2D upload, then run (or replay CUDA graph for R <= 4).
+    Status execute_trunk_step(uint32_t slot, uint32_t pos0, const int32_t* toks, uint32_t R, bool verify,
+                              bool all_logits, bool greedy_only, bool force_exact,
+                              std::vector<int32_t>* out_greedy = nullptr) {
+        if (R == 0u || R > max_tokens) {
+            return Status::Err(ErrorCode::InvalidArgument, "nemochonk: invalid step row count");
+        }
+        if (all_logits && R > logits_cap) {
+            return Status::Err(ErrorCode::InvalidArgument, "nemochonk: all_logits rows exceed logits_cap");
+        }
+        NCE_TRY(pool->ensure_capacity(slot, pos0 + R, *stream));
+
+        auto* base = static_cast<uint8_t*>(blob_pinned.host_ptr);
+        auto* p_tok  = reinterpret_cast<int32_t*>(base + blob_layout.tok_off);
+        auto* p_pos  = reinterpret_cast<int32_t*>(base + blob_layout.pos_off);
+        auto* p_slot = reinterpret_cast<int32_t*>(base + blob_layout.slot_off);
+        auto* p_tso  = reinterpret_cast<int32_t*>(base + blob_layout.tso_off);
+        auto* p_cu   = reinterpret_cast<int32_t*>(base + blob_layout.cu_off);
+        auto* p_sin  = reinterpret_cast<int32_t*>(base + blob_layout.sin_off);
+
+        const int32_t cur_rec = pool->current_record(slot);
+        p_cu[0]  = 0;
+        p_cu[1]  = static_cast<int32_t>(R);
+        p_sin[0] = pool->state_in_record(slot);
+        for (uint32_t i = 0; i < R; ++i) {
+            p_tok[i]  = toks[i];
+            p_pos[i]  = static_cast<int32_t>(pos0 + i);
+            p_slot[i] = static_cast<int32_t>(slot);
+            if (verify) {
+                p_tso[i] = (i == 0u) ? cur_rec : pool->spec_record(slot, i - 1u);
+            } else {
+                p_tso[i] = (i + 1u == R) ? cur_rec : -1;
+            }
+        }
+
+        const uint32_t max_ctx = pos0 + R;
+        const bool     sparse  = max_ctx > mc.index_topk;
+        uint16_t       sb_idx  = 0;
+        const uint32_t istride = sparse ? stride_bucket(max_ctx, idx_max_stride, &sb_idx) : mc.index_topk;
+        const bool     exact   = force_exact || (R <= kNcExactMaxRows) || cfg.strict_rows_exact;
+
+        NCE_TRY(stream->copy_h2d_async(blob_dev.view(), blob_pinned.host_ptr, blob_layout.total_bytes));
+
+        const auto t0 = Clock::now();
+        const bool can_graph = graphs_on && (R <= kNcExactMaxRows) && (verify || !all_logits);
+        if (can_graph) {
+            GraphKey key{};
+            key.step_kind    = verify ? 1u : 0u;
+            key.rows         = static_cast<uint16_t>(R);
+            key.batch_bucket = sparse ? sb_idx : 0u;
+            key.spec_mode    = all_logits ? 1u : 0u;
+            key.flags        = static_cast<uint8_t>((greedy_only ? 1u : 0u) | (exact ? 2u : 0u));
+            if (stream->has_graph(key)) {
+                NCE_TRY(stream->launch_graph(key));
+                ++graph_launches;
+            } else {
+                NCE_TRY(stream->capture_and_launch(key, [&]() {
+                    return record_trunk_pass(R, sparse, istride, all_logits, greedy_only, exact);
+                }));
+                ++graph_captures;
+            }
+        } else {
+            NCE_TRY(record_trunk_pass(R, sparse, istride, all_logits, greedy_only, exact));
+        }
+
+        const uint32_t nrows = all_logits ? R : 1u;
+        if (greedy_only && out_greedy != nullptr) {
+            if (tp) {
+                const uint64_t bytes = uint64_t(2u * nrows * 2u) * 4u;
+                NCE_TRY(stream->copy_d2h_async(am_pinned.host_ptr, xchg_buf.view(0u, bytes), bytes));
+                NCE_TRY(stream->synchronize());
+                out_greedy->resize(nrows);
+                const auto* x = static_cast<const float*>(am_pinned.host_ptr);
+                for (uint32_t r = 0; r < nrows; ++r) {
+                    const float v0 = x[r * 2u + 0u];
+                    const int32_t i0 = static_cast<int32_t>(x[r * 2u + 1u]);
+                    const float v1 = x[(nrows + r) * 2u + 0u];
+                    const int32_t i1 = static_cast<int32_t>(x[(nrows + r) * 2u + 1u]);
+                    (*out_greedy)[r] = (v1 > v0) ? i1 : i0;
+                }
+            } else {
+                const uint64_t bytes = uint64_t(nrows) * 4u;
+                NCE_TRY(stream->copy_d2h_async(am_pinned.host_ptr, am_ids_buf.view(0u, bytes), bytes));
+                NCE_TRY(stream->synchronize());
+                out_greedy->resize(nrows);
+                const auto* ids = static_cast<const int32_t*>(am_pinned.host_ptr);
+                for (uint32_t r = 0; r < nrows; ++r) (*out_greedy)[r] = static_cast<int32_t>(mc.vocab_begin()) + ids[r];
+            }
+        } else {
+            NCE_TRY(stream->synchronize());
+        }
+
+        gpu_step_secs_sum_ += std::chrono::duration<double>(Clock::now() - t0).count();
+        gpu_step_count_ += 1u;
+        return Status::Ok();
+    }
+
+    // Gather full [nrows, V] FP32 logits onto rank 0 host buffer (TP=1: direct D2H; TP=2: rank 1 -> rank 0 via comm).
+    Status gather_logits_host(uint32_t nrows, std::vector<float>* out_rank0) {
+        const uint32_t V     = mc.vocab_size;
+        const uint32_t V_loc = mc.vocab_local();
+        std::vector<float> local(uint64_t(nrows) * V_loc);
+        NCE_TRY(stream->copy_d2h_async(local.data(), logits_buf.view(0u, local.size() * 4u), local.size() * 4u));
+        NCE_TRY(stream->synchronize());
+        if (!tp) {
+            if (out_rank0) *out_rank0 = std::move(local);
+            return Status::Ok();
+        }
+        const size_t shard_bytes = local.size() * 4u;
+        if (tp_leader()) {
+            std::vector<float> peer(local.size());
+            uint32_t dummy = 0;
+            NCE_TRY(comm->exchange_host_bytes(&dummy, sizeof(dummy), peer.data(), shard_bytes));
+            if (out_rank0) {
+                out_rank0->resize(uint64_t(nrows) * V);
+                for (uint32_t r = 0; r < nrows; ++r) {
+                    std::memcpy(out_rank0->data() + uint64_t(r) * V, local.data() + uint64_t(r) * V_loc,
+                                uint64_t(V_loc) * 4u);
+                    std::memcpy(out_rank0->data() + uint64_t(r) * V + V_loc, peer.data() + uint64_t(r) * V_loc,
+                                uint64_t(V_loc) * 4u);
+                }
+            }
+        } else {
+            uint32_t dummy = 0;
+            NCE_TRY(comm->exchange_host_bytes(local.data(), shard_bytes, &dummy, sizeof(dummy)));
+        }
+        return Status::Ok();
+    }
+
+    // Run ONE MTP body pass on `R` rows (`tok_ids [R]`, `h_in [R, D]`, `tok_slot [R]`, `tok_pos [R]`),
+    // writing `mtp_hnext_buf [R, D]` and optional greedy argmax of the last row.
+    Status run_mtp_body(const BufferView& tok_ids, const BufferView& h_in, const BufferView& tok_slot,
+                        const BufferView& tok_pos, uint32_t R, bool sparse, uint32_t idx_stride, bool want_draft) {
+        const uint32_t D      = mc.dim;
+        const uint32_t lat    = mc.expert_latent_dim;
+        const uint32_t Is_loc = mc.shared_hidden_local();
+        const uint32_t V_loc  = mc.vocab_local();
+        const NcMtpWeights& M = w->mtp;
+        const uint32_t mtp_dsa_ord = mc.num_dsa_blocks;
+        const bool exact = (R <= kNcExactMaxRows) || cfg.strict_rows_exact;
+
+        // 1. Embed(next_tok) + norms + mtp_linear([en | hn])
+        NCE_TRY(launch_embed_gather_tp(*stream, tok_ids, w->embed, embed_buf.view(), R, D, mc.vocab_begin(),
+                                       mc.vocab_end()));
+        if (tp) NCE_TRY(comm->all_reduce_bf16(embed_buf.view(0u, uint64_t(R) * D * 2u), uint64_t(R) * D, *stream));
+        NCE_TRY(launch_rmsnorm_bf16(*stream, embed_buf.view(), M.norm_e, mtp_en_buf.view(), R, D, mc.rms_norm_eps));
+        NCE_TRY(launch_rmsnorm_bf16(*stream, h_in, M.norm_h, mtp_hn_buf.view(), R, D, mc.rms_norm_eps));
+
+        if (!tp) {
+            NCE_TRY(linear_bf16(mtp_en_buf.view(), M.lin[0], mtp_x0_buf.view(), R, D, D, 0, false, exact));
+            NCE_TRY(linear_bf16(mtp_hn_buf.view(), M.lin[1], mtp_x0b_buf.view(), R, D, D, 0, false, exact));
+            NCE_TRY(launch_nc_add_bf16(*stream, mtp_x0_buf.view(), mtp_x0b_buf.view(), BufferView{}, mtp_x0_buf.view(),
+                                       uint64_t(R) * D));
+        } else {
+            // Column-split mtp_linear: rank 0 multiplies en (cols [0, D)), rank 1 multiplies hn (cols [D, 2D)).
+            const BufferView& my_in = (tp_rank == 0u) ? mtp_en_buf.view() : mtp_hn_buf.view();
+            NCE_TRY(linear_bf16(my_in, M.lin[0], mtp_x0_buf.view(), R, D, D, 0, false, exact));
+            NCE_TRY(comm->all_reduce_bf16(mtp_x0_buf.view(0u, uint64_t(R) * D * 2u), uint64_t(R) * D, *stream));
+        }
+
+        // 2. Single-stream DSA + Shortcut MoE on x0
+        const BufferView moe_y_view     = fused_ar_buf.view(0u, uint64_t(R) * lat * 2u);
+        const BufferView mixer_out_view = fused_ar_buf.view(uint64_t(R) * lat * 2u, uint64_t(R) * D * 2u);
+
+        NCE_TRY(launch_rmsnorm_bf16(*stream, mtp_x0_buf.view(), M.blk.attention_norm, xn_buf.view(), R, D,
+                                    mc.rms_norm_eps));
+        NCE_TRY(launch_rmsnorm_bf16(*stream, mtp_x0_buf.view(), M.blk.moe_pre_norm, sc_in_buf.view(), R, D,
+                                    mc.rms_norm_eps));
+        NCE_TRY(run_dsa_mixer(M.blk, mtp_dsa_ord, xn_buf.view(), mixer_out_view, tok_slot, tok_pos, R, sparse,
+                              idx_stride, exact));
+        NCE_TRY(run_moe_experts(M.blk, sc_in_buf.view(), moe_y_view, R, exact));
+
+        if (tp) {
+            if (fuse_ar) {
+                const uint64_t n = uint64_t(R) * (lat + D);
+                NCE_TRY(comm->all_reduce_bf16(fused_ar_buf.view(0u, n * 2u), n, *stream));
+            } else {
+                NCE_TRY(comm->all_reduce_bf16(moe_y_view, uint64_t(R) * lat, *stream));
+                NCE_TRY(comm->all_reduce_bf16(mixer_out_view, uint64_t(R) * D, *stream));
+            }
+        }
+
+        // h1 = x0 + mixer_out
+        NCE_TRY(launch_nc_add_bf16(*stream, mtp_x0_buf.view(), mixer_out_view, BufferView{}, mtp_h1_buf.view(),
+                                   uint64_t(R) * D));
+        // routed
+        NCE_TRY(launch_rmsnorm_bf16(*stream, moe_y_view, M.blk.moe_expert_norm, moe_yn_buf.view(), R, lat,
+                                    mc.rms_norm_eps));
+        NCE_TRY(linear_bf16(moe_yn_buf.view(), M.blk.moe_up_proj, routed_out_buf.view(), R, D, lat, 0, false, exact));
+        // shared
+        NCE_TRY(launch_rmsnorm_bf16(*stream, mtp_h1_buf.view(), M.blk.ffn_norm, xf_buf.view(), R, D, mc.rms_norm_eps));
+        NCE_TRY(linear_bf16(xf_buf.view(), M.blk.shared_w1, ffn_h_buf.view(), R, Is_loc, D, 0, false, exact));
+        NCE_TRY(nc_clamped_relu2_bf16(*stream, ffn_h_buf.view(), ffn_h_buf.view(), uint64_t(R) * Is_loc,
+                                      mc.tanh_clamp_scale));
+        NCE_TRY(linear_bf16(ffn_h_buf.view(), M.blk.shared_w2, shared_out_buf.view(), R, D, Is_loc, 0, false, exact));
+        if (tp) NCE_TRY(comm->all_reduce_bf16(shared_out_buf.view(0u, uint64_t(R) * D * 2u), uint64_t(R) * D, *stream));
+        // h2 = h1 + routed + shared; h_next = rmsnorm(h2, M.norm)
+        NCE_TRY(launch_nc_add_bf16(*stream, mtp_h1_buf.view(), routed_out_buf.view(), shared_out_buf.view(),
+                                   mtp_h1_buf.view(), uint64_t(R) * D));
+        NCE_TRY(launch_rmsnorm_bf16(*stream, mtp_h1_buf.view(), M.norm, mtp_hnext_buf.view(), R, D, mc.rms_norm_eps));
+
+        if (want_draft) {
+            const BufferView last_h = mtp_hnext_buf.view(uint64_t(R - 1u) * D * 2u, uint64_t(D) * 2u);
+            NCE_TRY(linear_bf16(last_h, w->output, logits_buf.view(), 1u, V_loc, D, V_loc, /*out_f32=*/true,
+                                /*force_exact=*/true));
+            NCE_TRY(launch_nc_argmax_f32(*stream, logits_buf.view(), 1u, V_loc, V_loc, am_ids_buf.view(),
+                                         am_vals_buf.view()));
+            if (tp) {
+                NCE_TRY(launch_nc_mtp_argmax_pack(*stream, am_ids_buf.view(), am_vals_buf.view(), 1u, tp_rank, 2u,
+                                                  mc.vocab_begin(), xchg_buf.view()));
+                NCE_TRY(comm->all_reduce_f32(xchg_buf.view(0u, 16u), 4u, *stream));
+            }
+        }
+        return Status::Ok();
+    }
+
+    // Run MTP catch-up on `M` rows (tokens `toks[0..M-1]` paired with `h_final_buf[0..M-1]` at positions
+    // `pos0..pos0+M-1`) and optionally chain `draft_k` drafts (`out_drafts` filled with `draft_k` ids).
+    Status run_mtp_step(uint32_t slot, uint32_t pos0, const int32_t* toks, uint32_t M, uint32_t draft_k,
+                        std::vector<int32_t>* out_drafts) {
+        if (!mtp_on || M == 0u) return Status::Ok();
+        const uint32_t D        = mc.dim;
+        const uint32_t last_pos = pos0 + M - 1u;
+        const uint32_t k_eff    = (draft_k > 0u && last_pos + draft_k < cfg.max_model_len) ? draft_k : 0u;
+        NCE_TRY(pool->ensure_capacity(slot, last_pos + std::max<uint32_t>(1u, k_eff) + 1u, *stream));
+
+        auto* base     = static_cast<uint8_t*>(blob_pinned.host_ptr);
+        auto* p_tok    = reinterpret_cast<int32_t*>(base + blob_layout.tok_off);
+        auto* p_pos    = reinterpret_cast<int32_t*>(base + blob_layout.pos_off);
+        auto* p_slot   = reinterpret_cast<int32_t*>(base + blob_layout.slot_off);
+        auto* p_cu     = reinterpret_cast<int32_t*>(base + blob_layout.cu_off);
+        auto* p_cslot  = reinterpret_cast<int32_t*>(base + blob_layout.chain_slot_off);
+        p_cu[0]    = 0;
+        p_cu[1]    = static_cast<int32_t>(M);
+        p_cslot[0] = static_cast<int32_t>(slot);
+        for (uint32_t i = 0; i < M; ++i) {
+            p_tok[i]  = toks[i];
+            p_pos[i]  = static_cast<int32_t>(pos0 + i);
+            p_slot[i] = static_cast<int32_t>(slot);
+        }
+        NCE_TRY(stream->copy_h2d_async(blob_dev.view(), blob_pinned.host_ptr, blob_layout.total_bytes));
+
+        const BufferView tok_ids  = blob_dev.view(blob_layout.tok_off, uint64_t(M) * 4u);
+        const BufferView tok_pos  = blob_dev.view(blob_layout.pos_off, uint64_t(M) * 4u);
+        const BufferView tok_slot = blob_dev.view(blob_layout.slot_off, uint64_t(M) * 4u);
+        const BufferView cu_seq   = blob_dev.view(blob_layout.cu_off, 8u);
+        const BufferView c_tok    = blob_dev.view(blob_layout.chain_tok_off, 4u);
+        const BufferView c_pos    = blob_dev.view(blob_layout.chain_pos_off, 4u);
+        const BufferView c_slot   = blob_dev.view(blob_layout.chain_slot_off, 4u);
+
+        const uint32_t max_ctx0 = pos0 + M;
+        const bool     sp0      = max_ctx0 > mc.index_topk;
+        const uint32_t st0      = sp0 ? stride_bucket(max_ctx0, idx_max_stride, nullptr) : mc.index_topk;
+
+        // Depth 0 (catch-up + optional draft 0)
+        NCE_TRY(run_mtp_body(tok_ids, h_final_buf.view(0u, uint64_t(M) * D * 2u), tok_slot, tok_pos, M, sp0, st0,
+                             k_eff > 0u));
+        if (k_eff == 0u) {
+            if (out_drafts) out_drafts->clear();
+            return stream->synchronize();
+        }
+
+        // Device-chained drafts 0 .. k_eff - 1 (single H2D / D2H / sync!)
+        for (uint32_t d = 0; d < k_eff; ++d) {
+            NcMtpChainArgs ca{};
+            if (tp) {
+                ca.xchg    = xchg_buf.view(0u, 16u);
+                ca.n_ranks = 2u;
+            } else {
+                ca.am_ids      = am_ids_buf.view(0u, 4u);
+                ca.vocab_begin = mc.vocab_begin();
+            }
+            ca.out_drafts   = mtp_drafts_dev.view(0u, uint64_t(k_eff) * 4u);
+            ca.tok_ids_next = c_tok;
+            ca.tok_pos      = tok_pos;
+            ca.tok_pos_next = c_pos;
+            ca.cu_seqlens   = cu_seq;
+            ca.hnext        = mtp_hnext_buf.view(0u, uint64_t(d == 0u ? M : 1u) * D * 2u);
+            ca.hin          = h_final_buf.view(0u, uint64_t(D) * 2u);
+            ca.S            = 1u;
+            ca.dim          = D;
+            ca.prev_rows    = (d == 0u) ? M : 1u;
+            ca.depth        = d;
+            ca.chain_depth  = k_eff;
+            NCE_TRY(launch_nc_mtp_chain_advance(*stream, ca));
+
+            if (d + 1u < k_eff) {
+                const uint32_t max_ctx_d = last_pos + d + 2u;
+                const bool     sp_d      = max_ctx_d > mc.index_topk;
+                const uint32_t st_d      = sp_d ? stride_bucket(max_ctx_d, idx_max_stride, nullptr) : mc.index_topk;
+                NCE_TRY(run_mtp_body(c_tok, h_final_buf.view(0u, uint64_t(D) * 2u), c_slot, c_pos, 1u, sp_d, st_d,
+                                     true));
+            }
+        }
+
+        NCE_TRY(stream->copy_d2h_async(mtp_drafts_pinned.host_ptr, mtp_drafts_dev.view(0u, uint64_t(k_eff) * 4u),
+                                       uint64_t(k_eff) * 4u));
+        NCE_TRY(stream->synchronize());
+        if (out_drafts) {
+            out_drafts->resize(k_eff);
+            const auto* dp = static_cast<const int32_t*>(mtp_drafts_pinned.host_ptr);
+            for (uint32_t d = 0; d < k_eff; ++d) (*out_drafts)[d] = dp[d];
+        }
+        return Status::Ok();
+    }
+
+    // Core synchronous execution of one request (called by worker on rank 0 and follower on rank 1).
+    Status execute_request(const GenerationRequest& req, const TokenCallback& cb) {
+        const auto t_start = Clock::now();
+        if (req.prompt_tokens.empty()) {
+            if (cb) {
+                TokenStreamEvent ev{};
+                ev.finish_reason = FinishReason::Error;
+                ev.error_message = "nemochonk: empty prompt";
+                cb(ev);
+            }
+            return Status::Ok();
+        }
+        if (req.prompt_tokens.size() >= cfg.max_model_len) {
+            if (cb) {
+                TokenStreamEvent ev{};
+                ev.finish_reason = FinishReason::Error;
+                ev.error_message = "nemochonk: prompt exceeds max_model_len";
+                cb(ev);
+            }
+            return Status::Ok();
+        }
+
+        uint32_t slot = 0;
+        NCE_TRY(pool->acquire_any_slot(&slot));
+        struct SlotGuard {
+            NcStatePool* p;
+            uint32_t     s;
+            ~SlotGuard() { p->free_slot(s); }
+        } guard{pool.get(), slot};
+
+        const uint32_t P          = static_cast<uint32_t>(req.prompt_tokens.size());
+        const uint32_t max_new    = std::min<uint32_t>(req.sampling.max_tokens, cfg.max_model_len - P);
+        const bool     is_greedy  = (req.sampling.temperature <= 0.0f) && req.sampling.logit_bias.empty();
+        const bool     use_mtp    = mtp_on && is_greedy && (mtp_depth > 0u);
+        uint64_t       rng_state  = req.sampling.has_seed ? req.sampling.seed : (0x9E3779B97F4A7C15ULL ^ req.request_id);
+
+        // 1. Chunked prefill
+        const uint32_t chunk = std::min<uint32_t>(cfg.prefill_chunk, max_tokens);
+        std::vector<int32_t> greedy_out;
+        std::vector<float>   full_logits;
+        int32_t              first_tok = 0;
+
+        uint32_t pos = 0;
+        while (pos < P) {
+            const uint32_t take = std::min<uint32_t>(chunk, P - pos);
+            const bool     last = (pos + take == P);
+            NCE_TRY(execute_trunk_step(slot, pos, req.prompt_tokens.data() + pos, take, /*verify=*/false,
+                                       /*all_logits=*/false, /*greedy_only=*/last && is_greedy, /*force_exact=*/false,
+                                       (last && is_greedy) ? &greedy_out : nullptr));
+            pool->commit_tokens(slot, pos + take);
+
+            if (last) {
+                if (is_greedy) {
+                    first_tok = greedy_out[0];
+                } else {
+                    NCE_TRY(gather_logits_host(1u, &full_logits));
+                    if (!tp || tp_leader()) {
+                        first_tok = sample_host_row(full_logits.data(), mc.vocab_size, req.sampling, &rng_state);
+                    }
+                    if (tp) NCE_TRY(comm->broadcast_bytes(&first_tok, sizeof(first_tok)));
+                }
+            }
+
+            // MTP KV catch-up for this prefill chunk (shifted tokens: prompt[pos+1..pos+take-1] + next)
+            if (use_mtp) {
+                std::vector<int32_t> mtp_toks(take);
+                for (uint32_t i = 0; i + 1u < take; ++i) mtp_toks[i] = req.prompt_tokens[pos + i + 1u];
+                mtp_toks[take - 1u] = last ? first_tok : req.prompt_tokens[pos + take];
+                if (!last) {
+                    NCE_TRY(run_mtp_step(slot, pos, mtp_toks.data(), take, 0u, nullptr));
+                }
+            }
+            pos += take;
+        }
+
+        const auto t_first = Clock::now();
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            prompt_tokens_total_ += P;
+        }
+
+        RequestMetrics rmet{};
+        rmet.prompt_tokens = P;
+        rmet.prompt_ms     = std::chrono::duration<double, std::milli>(t_first - t_start).count();
+
+        uint32_t generated = 0;
+        auto emit_tok = [&](int32_t tok, bool* stopped) {
+            ++generated;
+            const bool hit_stop = is_stop_token(tok, req.sampling);
+            const bool hit_len  = (!hit_stop && generated >= max_new);
+            *stopped = hit_stop || hit_len;
+            if (cb) {
+                TokenStreamEvent ev{};
+                ev.token_ids.push_back(tok);
+                if (*stopped) {
+                    ev.finish_reason       = hit_stop ? FinishReason::Stop : FinishReason::Length;
+                    rmet.completion_tokens = generated;
+                    rmet.decode_ms         = std::chrono::duration<double, std::milli>(Clock::now() - t_first).count();
+                    ev.metrics             = rmet;
+                }
+                cb(ev);
+            }
+            std::lock_guard<std::mutex> lk(mu);
+            gen_tokens_total_ += 1u;
+        };
+
+        if (max_new == 0u) {
+            if (cb) {
+                TokenStreamEvent ev{};
+                ev.finish_reason = FinishReason::Length;
+                ev.metrics       = rmet;
+                cb(ev);
+            }
+            return Status::Ok();
+        }
+
+        bool stopped = false;
+        emit_tok(first_tok, &stopped);
+        if (stopped) return Status::Ok();
+
+        // Prepare initial MTP drafts after the last prefill chunk
+        std::vector<int32_t> drafts;
+        if (use_mtp) {
+            const uint32_t last_chunk_len = (P % chunk == 0u) ? chunk : (P % chunk);
+            const uint32_t last_pos0      = P - last_chunk_len;
+            std::vector<int32_t> mtp_toks(last_chunk_len);
+            for (uint32_t i = 0; i + 1u < last_chunk_len; ++i) mtp_toks[i] = req.prompt_tokens[last_pos0 + i + 1u];
+            mtp_toks[last_chunk_len - 1u] = first_tok;
+            const uint32_t k_want = std::min<uint32_t>(mtp_depth, max_new - generated);
+            NCE_TRY(run_mtp_step(slot, last_pos0, mtp_toks.data(), last_chunk_len, k_want, &drafts));
+        }
+
+        int32_t cur_tok = first_tok;
+        uint32_t cur_pos = P;
+
+        // 2. Decode / MTP verify loop
+        while (!stopped && cur_pos < cfg.max_model_len) {
+            if (use_mtp && !drafts.empty()) {
+                const uint32_t K = std::min<uint32_t>(static_cast<uint32_t>(drafts.size()),
+                                                      std::min<uint32_t>(mtp_depth, cfg.max_model_len - cur_pos - 1u));
+                if (K > 0u) {
+                    int32_t vtoks[1 + kNcMtpMaxDepth];
+                    vtoks[0] = cur_tok;
+                    for (uint32_t j = 0; j < K; ++j) vtoks[1u + j] = drafts[j];
+                    const uint32_t R = 1u + K;
+                    NCE_TRY(execute_trunk_step(slot, cur_pos, vtoks, R, /*verify=*/true, /*all_logits=*/true,
+                                               /*greedy_only=*/true, /*force_exact=*/true, &greedy_out));
+                    uint32_t matched = 0;
+                    while (matched < K && greedy_out[matched] == drafts[matched]) ++matched;
+                    const uint32_t accepted_rows = 1u + matched;
+                    pool->accept_spec(slot, cur_pos + accepted_rows, accepted_rows);
+
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        spec_drafts_total_   += 1u;
+                        spec_proposed_total_ += K;
+                        spec_accepted_total_ += matched;
+                    }
+
+                    std::vector<int32_t> emitted;
+                    emitted.reserve(accepted_rows);
+                    for (uint32_t j = 0; j < accepted_rows && !stopped; ++j) {
+                        emitted.push_back(greedy_out[j]);
+                        emit_tok(greedy_out[j], &stopped);
+                    }
+                    if (stopped) break;
+
+                    const uint32_t mtp_pos0 = cur_pos;
+                    cur_pos += accepted_rows;
+                    cur_tok = emitted.back();
+                    const uint32_t k_want = std::min<uint32_t>(mtp_depth, max_new - generated);
+                    NCE_TRY(run_mtp_step(slot, mtp_pos0, emitted.data(), accepted_rows, k_want, &drafts));
+                    continue;
+                }
+            }
+
+            // Plain 1-token decode
+            NCE_TRY(execute_trunk_step(slot, cur_pos, &cur_tok, 1u, /*verify=*/false, /*all_logits=*/false,
+                                       /*greedy_only=*/is_greedy, /*force_exact=*/true,
+                                       is_greedy ? &greedy_out : nullptr));
+            pool->commit_tokens(slot, cur_pos + 1u);
+
+            int32_t next_tok = 0;
+            if (is_greedy) {
+                next_tok = greedy_out[0];
+            } else {
+                NCE_TRY(gather_logits_host(1u, &full_logits));
+                if (!tp || tp_leader()) {
+                    next_tok = sample_host_row(full_logits.data(), mc.vocab_size, req.sampling, &rng_state);
+                }
+                if (tp) NCE_TRY(comm->broadcast_bytes(&next_tok, sizeof(next_tok)));
+            }
+            emit_tok(next_tok, &stopped);
+            if (stopped) break;
+            cur_pos += 1u;
+            cur_tok = next_tok;
+        }
+        return Status::Ok();
+    }
+
+    Status eval_prompt_logprobs_body(const std::vector<int32_t>& ids, uint32_t top_k, PromptLogprobsResult* out) {
+        if (ids.empty()) return Status::Err(ErrorCode::InvalidArgument, "nemochonk logprobs: empty prompt");
+        if (ids.size() > cfg.max_model_len) {
+            return Status::Err(ErrorCode::ContextOverflow, "nemochonk logprobs: prompt > max_model_len");
+        }
+        const auto t0 = Clock::now();
+        uint32_t slot = 0;
+        NCE_TRY(pool->acquire_any_slot(&slot));
+        struct SlotGuard {
+            NcStatePool* p;
+            uint32_t     s;
+            ~SlotGuard() { p->free_slot(s); }
+        } guard{pool.get(), slot};
+
+        const uint32_t P = static_cast<uint32_t>(ids.size());
+        const uint32_t V = mc.vocab_size;
+        if (out) {
+            out->rows.clear();
+            out->rows.resize(P);
+        }
+
+        const uint32_t step_cap = std::min<uint32_t>(logits_cap, max_tokens);
+        std::vector<float> full_logits;
+        uint32_t pos = 0;
+        while (pos < P) {
+            const uint32_t take = std::min<uint32_t>(step_cap, P - pos);
+            NCE_TRY(execute_trunk_step(slot, pos, ids.data() + pos, take, /*verify=*/false, /*all_logits=*/true,
+                                       /*greedy_only=*/false, /*force_exact=*/false, nullptr));
+            pool->commit_tokens(slot, pos + take);
+            NCE_TRY(gather_logits_host(take, &full_logits));
+
+            if (out && (!tp || tp_leader())) {
+                for (uint32_t r = 0; r < take; ++r) {
+                    const uint32_t target_idx = pos + r + 1u;
+                    if (target_idx >= P) break;
+                    const float* row = full_logits.data() + uint64_t(r) * V;
+                    float max_l = -std::numeric_limits<float>::infinity();
+                    for (uint32_t v = 0; v < V; ++v) {
+                        if (!std::isnan(row[v]) && row[v] > max_l) max_l = row[v];
+                    }
+                    double sum_exp = 0.0;
+                    for (uint32_t v = 0; v < V; ++v) {
+                        if (!std::isnan(row[v])) sum_exp += std::exp(double(row[v] - max_l));
+                    }
+                    const double log_z = double(max_l) + std::log(sum_exp);
+                    const uint32_t k_eff = std::min<uint32_t>(top_k, V);
+
+                    std::vector<std::pair<float, int32_t>> top;
+                    top.reserve(V);
+                    for (uint32_t v = 0; v < V; ++v) {
+                        const float lv = std::isnan(row[v]) ? -std::numeric_limits<float>::infinity() : row[v];
+                        top.emplace_back(lv, static_cast<int32_t>(v));
+                    }
+                    std::partial_sort(top.begin(), top.begin() + k_eff, top.end(), [](const auto& a, const auto& b) {
+                        if (a.first != b.first) return a.first > b.first;
+                        return a.second < b.second;
+                    });
+
+                    auto& dst = out->rows[target_idx];
+                    dst.clear();
+                    bool has_target = false;
+                    const int32_t tgt = ids[target_idx];
+                    for (uint32_t i = 0; i < k_eff; ++i) {
+                        LogprobEntry e{};
+                        e.token_id = top[i].second;
+                        e.logprob  = static_cast<float>(double(top[i].first) - log_z);
+                        e.rank     = static_cast<int32_t>(i + 1u);
+                        if (e.token_id == tgt) has_target = true;
+                        dst.push_back(e);
+                    }
+                    if (!has_target && tgt >= 0 && static_cast<uint32_t>(tgt) < V) {
+                        uint32_t rank = 1u;
+                        const float tv = row[tgt];
+                        for (uint32_t v = 0; v < V; ++v) {
+                            if (row[v] > tv || (row[v] == tv && static_cast<int32_t>(v) < tgt)) ++rank;
+                        }
+                        LogprobEntry e{};
+                        e.token_id = tgt;
+                        e.logprob  = static_cast<float>(double(tv) - log_z);
+                        e.rank     = static_cast<int32_t>(rank);
+                        dst.push_back(e);
+                    }
+                }
+            }
+            pos += take;
+        }
+        if (out) out->eval_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        return Status::Ok();
+    }
+
+    Status debug_generate_body(const std::vector<int32_t>& prompt, const NcDebugOptions& opts, NcDebugResult* out) {
+        if (prompt.empty()) return Status::Err(ErrorCode::InvalidArgument, "nemochonk debug: empty prompt");
+        uint32_t slot = 0;
+        NCE_TRY(pool->acquire_any_slot(&slot));
+        struct SlotGuard {
+            NcStatePool* p;
+            uint32_t     s;
+            ~SlotGuard() { p->free_slot(s); }
+        } guard{pool.get(), slot};
+
+        const uint32_t P = static_cast<uint32_t>(prompt.size());
+        const uint32_t V = mc.vocab_size;
+        const uint32_t chunk = opts.token_by_token
+                                   ? 1u
+                                   : std::min<uint32_t>(opts.prefill_chunk ? opts.prefill_chunk : cfg.prefill_chunk,
+                                                        opts.record_prompt_logits ? logits_cap : max_tokens);
+        const bool use_spec = (opts.use_spec != 0u) && mtp_on && (mtp_depth > 0u);
+        if (out) {
+            *out = NcDebugResult{};
+            if (opts.record_prompt_logits) out->prompt_logits.reserve(uint64_t(P) * V);
+        }
+
+        std::vector<int32_t> greedy_out;
+        std::vector<float>   full_logits;
+        int32_t              first_tok = 0;
+
+        uint32_t pos = 0;
+        while (pos < P) {
+            const uint32_t take = std::min<uint32_t>(chunk, P - pos);
+            const bool     last = (pos + take == P);
+            const bool     need_all = (opts.record_prompt_logits != 0u);
+            const bool     need_full = need_all || (last && opts.keep_logits != 0u);
+            NCE_TRY(execute_trunk_step(slot, pos, prompt.data() + pos, take, /*verify=*/false,
+                                       /*all_logits=*/need_all, /*greedy_only=*/!need_full && last,
+                                       /*force_exact=*/opts.token_by_token != 0u,
+                                       (!need_full && last) ? &greedy_out : nullptr));
+            pool->commit_tokens(slot, pos + take);
+
+            if (need_full) {
+                const uint32_t nrows = need_all ? take : 1u;
+                NCE_TRY(gather_logits_host(nrows, &full_logits));
+                if (out && (!tp || tp_leader())) {
+                    if (need_all) {
+                        out->prompt_logits.insert(out->prompt_logits.end(), full_logits.begin(), full_logits.end());
+                    }
+                    if (last) {
+                        const float* lrow = full_logits.data() + uint64_t(nrows - 1u) * V;
+                        if (opts.keep_logits) out->first_logits.assign(lrow, lrow + V);
+                        SamplingParams g{};
+                        uint64_t       dummy_rng = 0;
+                        first_tok = sample_host_row(lrow, V, g, &dummy_rng);
+                    }
+                }
+                if (last && tp) NCE_TRY(comm->broadcast_bytes(&first_tok, sizeof(first_tok)));
+            } else if (last) {
+                first_tok = greedy_out[0];
+            }
+
+            if (use_spec && !last) {
+                std::vector<int32_t> mtp_toks(take);
+                for (uint32_t i = 0; i + 1u < take; ++i) mtp_toks[i] = prompt[pos + i + 1u];
+                mtp_toks[take - 1u] = prompt[pos + take];
+                NCE_TRY(run_mtp_step(slot, pos, mtp_toks.data(), take, 0u, nullptr));
+            }
+            pos += take;
+        }
+
+        if (out) out->tokens.push_back(first_tok);
+        const uint32_t new_toks = std::max<uint32_t>(1u, opts.new_tokens);
+        if (new_toks == 1u) return Status::Ok();
+
+        std::vector<int32_t> drafts;
+        if (use_spec) {
+            const uint32_t last_chunk_len = (P % chunk == 0u) ? chunk : (P % chunk);
+            const uint32_t last_pos0      = P - last_chunk_len;
+            std::vector<int32_t> mtp_toks(last_chunk_len);
+            for (uint32_t i = 0; i + 1u < last_chunk_len; ++i) mtp_toks[i] = prompt[last_pos0 + i + 1u];
+            mtp_toks[last_chunk_len - 1u] = first_tok;
+            const uint32_t k_want = std::min<uint32_t>(mtp_depth, new_toks - 1u);
+            NCE_TRY(run_mtp_step(slot, last_pos0, mtp_toks.data(), last_chunk_len, k_want, &drafts));
+        }
+
+        uint32_t generated = 1u;
+        int32_t  cur_tok   = first_tok;
+        uint32_t cur_pos   = P;
+        while (generated < new_toks && cur_pos < cfg.max_model_len) {
+            if (use_spec && !drafts.empty()) {
+                const uint32_t K = std::min<uint32_t>(static_cast<uint32_t>(drafts.size()),
+                                                      std::min<uint32_t>(mtp_depth, new_toks - generated));
+                if (K > 0u && cur_pos + 1u + K <= cfg.max_model_len) {
+                    int32_t vtoks[1 + kNcMtpMaxDepth];
+                    vtoks[0] = cur_tok;
+                    for (uint32_t j = 0; j < K; ++j) vtoks[1u + j] = drafts[j];
+                    NCE_TRY(execute_trunk_step(slot, cur_pos, vtoks, 1u + K, /*verify=*/true, /*all_logits=*/true,
+                                               /*greedy_only=*/true, /*force_exact=*/true, &greedy_out));
+                    uint32_t matched = 0;
+                    while (matched < K && greedy_out[matched] == drafts[matched]) ++matched;
+                    const uint32_t acc = 1u + matched;
+                    pool->accept_spec(slot, cur_pos + acc, acc);
+                    if (out) {
+                        out->spec_drafts += 1u;
+                        out->spec_draft_tokens += K;
+                        out->spec_accepted += matched;
+                    }
+                    std::vector<int32_t> emitted;
+                    for (uint32_t j = 0; j < acc && generated < new_toks; ++j) {
+                        emitted.push_back(greedy_out[j]);
+                        if (out) out->tokens.push_back(greedy_out[j]);
+                        ++generated;
+                    }
+                    if (generated >= new_toks) break;
+                    const uint32_t mtp_pos0 = cur_pos;
+                    cur_pos += acc;
+                    cur_tok = emitted.back();
+                    const uint32_t k_want = std::min<uint32_t>(mtp_depth, new_toks - generated);
+                    NCE_TRY(run_mtp_step(slot, mtp_pos0, emitted.data(), acc, k_want, &drafts));
+                    continue;
+                }
+            }
+            NCE_TRY(execute_trunk_step(slot, cur_pos, &cur_tok, 1u, /*verify=*/false, /*all_logits=*/false,
+                                       /*greedy_only=*/true, /*force_exact=*/true, &greedy_out));
+            pool->commit_tokens(slot, cur_pos + 1u);
+            cur_tok = greedy_out[0];
+            if (out) out->tokens.push_back(cur_tok);
+            ++generated;
+            ++cur_pos;
+        }
+        return Status::Ok();
+    }
+
+    // Rank 0 worker thread (or Rank 1 TP follower thread)
+    void worker_loop() {
+        if (tp_follower()) {
+            while (!stop_flag.load(std::memory_order_acquire)) {
+                TpHeader h{};
+                if (!comm->broadcast_bytes(&h, sizeof(h)).ok() || h.magic != kTpMagic) break;
+                const auto kind = static_cast<TpCmdKind>(h.kind);
+                if (kind == TpCmdKind::Stop) break;
+                std::vector<uint8_t> payload(h.payload_len);
+                if (h.payload_len > 0u) {
+                    if (!comm->broadcast_bytes(payload.data(), payload.size()).ok()) break;
+                }
+                std::lock_guard<std::mutex> ex(exec_mu);
+                if (kind == TpCmdKind::Submit && payload.size() >= sizeof(TpSubmitWire)) {
+                    TpSubmitWire sw{};
+                    std::memcpy(&sw, payload.data(), sizeof(sw));
+                    GenerationRequest req{};
+                    req.request_id           = sw.request_id;
+                    req.sampling.max_tokens  = sw.max_tokens;
+                    req.sampling.temperature = sw.temperature;
+                    req.sampling.top_p       = sw.top_p;
+                    req.sampling.top_k       = sw.top_k;
+                    req.sampling.min_p       = sw.min_p;
+                    req.sampling.seed        = sw.seed;
+                    req.sampling.has_seed    = sw.has_seed != 0u;
+                    req.sampling.ignore_eos  = sw.ignore_eos != 0u;
+                    size_t off = sizeof(sw);
+                    req.prompt_tokens.resize(sw.n_prompt);
+                    std::memcpy(req.prompt_tokens.data(), payload.data() + off, sw.n_prompt * 4u);
+                    off += sw.n_prompt * 4u;
+                    req.sampling.stop_token_ids.resize(sw.n_stops);
+                    if (sw.n_stops > 0u) {
+                        std::memcpy(req.sampling.stop_token_ids.data(), payload.data() + off, sw.n_stops * 4u);
+                    }
+                    (void)execute_request(req, nullptr);
+                } else if (kind == TpCmdKind::Logprobs) {
+                    std::vector<int32_t> ids(h.payload_len / 4u);
+                    if (!ids.empty()) std::memcpy(ids.data(), payload.data(), ids.size() * 4u);
+                    (void)eval_prompt_logprobs_body(ids, h.aux0, nullptr);
+                } else if (kind == TpCmdKind::DebugGen && payload.size() >= sizeof(NcDebugOptions)) {
+                    NcDebugOptions opts{};
+                    std::memcpy(&opts, payload.data(), sizeof(opts));
+                    const size_t n = (payload.size() - sizeof(opts)) / 4u;
+                    std::vector<int32_t> ids(n);
+                    if (n > 0u) std::memcpy(ids.data(), payload.data() + sizeof(opts), n * 4u);
+                    (void)debug_generate_body(ids, opts, nullptr);
+                } else if (kind == TpCmdKind::SetAbFlags) {
+                    mtp_on = (h.aux0 != 0u) && w->has_mtp();
+                }
+            }
+            return;
+        }
+
+        // Rank 0 (or TP=1) scheduler loop
+        while (true) {
+            PendingReq item;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&] { return stop_flag.load(std::memory_order_acquire) || !queue.empty(); });
+                if (stop_flag.load(std::memory_order_acquire) && queue.empty()) break;
+                item = std::move(queue.front());
+                queue.pop_front();
+                requests_running_ = 1u;
+            }
+            {
+                std::lock_guard<std::mutex> ex(exec_mu);
+                if (tp_leader()) {
+                    TpSubmitWire sw{};
+                    sw.request_id  = item.req.request_id;
+                    sw.n_prompt    = static_cast<uint32_t>(item.req.prompt_tokens.size());
+                    sw.n_stops     = static_cast<uint32_t>(item.req.sampling.stop_token_ids.size());
+                    sw.max_tokens  = item.req.sampling.max_tokens;
+                    sw.temperature = item.req.sampling.temperature;
+                    sw.top_p       = item.req.sampling.top_p;
+                    sw.top_k       = item.req.sampling.top_k;
+                    sw.min_p       = item.req.sampling.min_p;
+                    sw.seed        = item.req.sampling.seed;
+                    sw.has_seed    = item.req.sampling.has_seed ? 1u : 0u;
+                    sw.ignore_eos  = item.req.sampling.ignore_eos ? 1u : 0u;
+                    std::vector<uint8_t> payload(sizeof(sw) + (sw.n_prompt + sw.n_stops) * 4u);
+                    std::memcpy(payload.data(), &sw, sizeof(sw));
+                    std::memcpy(payload.data() + sizeof(sw), item.req.prompt_tokens.data(), sw.n_prompt * 4u);
+                    if (sw.n_stops > 0u) {
+                        std::memcpy(payload.data() + sizeof(sw) + sw.n_prompt * 4u,
+                                    item.req.sampling.stop_token_ids.data(), sw.n_stops * 4u);
+                    }
+                    TpHeader h{};
+                    h.kind        = static_cast<uint32_t>(TpCmdKind::Submit);
+                    h.payload_len = static_cast<uint32_t>(payload.size());
+                    (void)comm->broadcast_bytes(&h, sizeof(h));
+                    (void)comm->broadcast_bytes(payload.data(), payload.size());
+                }
+                const Status st = execute_request(item.req, item.cb);
+                if (!st.ok() && item.cb) {
+                    TokenStreamEvent ev{};
+                    ev.finish_reason = FinishReason::Error;
+                    ev.error_message = st.message;
+                    item.cb(ev);
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                requests_running_ = 0u;
+            }
+        }
+    }
+};
+
+// =====================================================================================================================
+// NemoChonkEngine public API
+// =====================================================================================================================
+NemoChonkEngine::NemoChonkEngine() : impl_(std::make_unique<Impl>()) {}
+
+NemoChonkEngine::~NemoChonkEngine() { stop(); }
+
+Status NemoChonkEngine::create(const EngineConfig& cfg_in, const BundleInfo& info,
+                               std::unique_ptr<NemoChonkEngine>* out) {
+    if (out == nullptr) return Status::Err(ErrorCode::InvalidArgument, "NemoChonkEngine::create: null out");
+    out->reset();
+    if (info.family != ModelFamily::NemoChonk || info.format_version != kFormatVersionV2) {
+        return Status::Err(ErrorCode::Unsupported, "nemochonk: requires STATOR01 v2 NemoChonk bundle");
+    }
+
+    auto e = std::unique_ptr<NemoChonkEngine>(new NemoChonkEngine());
+    Impl& I = *e->impl_;
+    I.cfg  = cfg_in;
+    I.info = info;
+    NCE_TRY(parse_nc_config(info, &I.mc));
+    NCE_TRY(set_nc_tp(&I.mc, I.cfg.tp_size, I.cfg.tp_rank));
+
+    I.tp_size = I.mc.tp_size;
+    I.tp_rank = I.mc.tp_rank;
+    I.tp      = (I.tp_size > 1u);
+
+    // Build fingerprint
+    {
+        std::string fp_seed = "nemochonk:" + info.path + ":" + std::to_string(I.tp_size);
+        I.build_fp = format::blake3_hash(fp_seed.data(), fp_seed.size());
+    }
+
+    // CUDA device & stream
+    NCE_TRY(CudaDevice::create(&I.dev, 0));
+    NCE_TRY(CudaStream::create(*I.dev, &I.stream));
+
+    // Collective backend
+    if (!I.tp) {
+        NCE_TRY(CollectiveBackend::create_null(&I.comm));
+    } else {
+        RoceConfig rc{};
+        rc.rank        = static_cast<int>(I.tp_rank);
+        rc.world_size  = static_cast<int>(I.tp_size);
+        rc.master_addr = I.cfg.tp_master_addr;
+        rc.master_port = I.cfg.tp_master_port;
+        rc.hca_list    = I.cfg.tp_hca_list;
+        rc.loopback    = I.cfg.tp_loopback;
+        NCE_TRY(CollectiveBackend::create_roce(rc, &I.comm));
+        if (I.comm == nullptr || I.comm->world_size() != static_cast<int>(I.tp_size) ||
+            I.comm->rank() != static_cast<int>(I.tp_rank)) {
+            return Status::Err(ErrorCode::InvalidArgument, "nemochonk tp: collective rank/world mismatch");
+        }
+    }
+
+    // Load weights via O_DIRECT slab loader
+    NcWeightOptions wo{};
+    wo.allow_direct_io = true;
+    wo.load_mtp        = (I.cfg.spec.mode == SpecMode::Mtp) || I.mc.has_mtp;
+    NCE_TRY(NcWeights::load(*I.dev, *I.stream, I.cfg.model_path, I.mc, wo, &I.w));
+
+    // Latch runtime flags ONCE
+    I.graphs_on     = I.cfg.enable_cuda_graphs && !env_flag("STATOR_NO_NC_CUDA_GRAPHS") && (I.dev->caps().sm_major > 0);
+    I.fuse_ar       = !env_flag("STATOR_NO_NC_FUSE_AR");
+    I.use_moe_mma   = !env_flag("STATOR_NO_NC_MOE_MMA");
+    I.use_mtp_chain = !env_flag("STATOR_NO_NC_MTP_CHAIN");
+    if (I.cfg.spec.mode == SpecMode::Mtp) {
+        if (!I.w->has_mtp()) {
+            return Status::Err(ErrorCode::Unsupported, "nemochonk: --spec mtp requested but bundle has no MTP weights");
+        }
+        I.mtp_on    = true;
+        I.mtp_depth = std::clamp<uint32_t>(I.cfg.spec.max_draft_k ? I.cfg.spec.max_draft_k : kNcMtpMaxDepth, 1u,
+                                           kNcMtpMaxDepth);
+    } else {
+        I.mtp_on    = false;
+        I.mtp_depth = 0u;
+    }
+
+    // Cross-check TP peers on startup
+    if (I.tp) {
+        const uint32_t my_sig[8] = {
+            kNcFamilyConfigVersion, static_cast<uint32_t>(ModelFamily::NemoChonk), I.mc.dim, I.mc.vocab_size,
+            I.mc.n_layers, I.mtp_depth,
+            static_cast<uint32_t>((I.graphs_on ? 1u : 0u) | (I.fuse_ar ? 2u : 0u) | (I.use_moe_mma ? 4u : 0u) |
+                                  (I.mtp_on ? 8u : 0u)),
+            I.cfg.max_model_len,
+        };
+        uint32_t peer_sig[8]{};
+        NCE_TRY(I.comm->exchange_host_bytes(my_sig, sizeof(my_sig), peer_sig, sizeof(peer_sig)));
+        if (std::memcmp(my_sig, peer_sig, sizeof(my_sig)) != 0) {
+            return Status::Err(ErrorCode::InvalidArgument, "nemochonk tp: rank 0 / rank 1 config or flag mismatch");
+        }
+    }
+
+    // State pool (GDP records + paged DSA KV/IK slabs)
+    NcStateConfig sc{};
+    sc.num_slots             = std::clamp<uint32_t>(I.cfg.max_num_seqs ? I.cfg.max_num_seqs : 4u, 1u, kNcMaxBatchSeqs);
+    sc.max_model_len         = std::max<uint32_t>(I.cfg.max_model_len, 64u);
+    sc.page_tokens           = I.cfg.kv_page_tokens ? I.cfg.kv_page_tokens : kNcKvPageTokens;
+    sc.kv_budget_bytes       = I.cfg.kv_budget_bytes;
+    sc.spec_records_per_slot = I.mtp_on ? I.mtp_depth : 0u;
+    sc.kv_fp8                = (I.cfg.kv_dtype == KVDtype::FP8_E4M3);
+    sc.num_gdp_layers        = I.mc.num_gdp_blocks;
+    sc.gdp_heads_local       = I.mc.gdp_heads_local();
+    sc.gdp_conv_channels     = I.mc.gdp_conv_channels_local();
+    sc.gdp_conv_kernel       = I.mc.gdp_conv_kernel;
+    sc.num_dsa_layers        = I.mc.num_dsa_blocks + (I.mtp_on ? 1u : 0u);
+    sc.dsa_kv_heads          = I.mc.dsa_kv_heads;
+    sc.dsa_head_dim          = I.mc.dsa_head_dim;
+    sc.index_head_dim        = I.mc.index_head_dim;
+    NCE_TRY(NcStatePool::create(sc, *I.dev, *I.stream, &I.pool));
+
+    // Scratch buffers
+    I.max_tokens = std::clamp<uint32_t>(I.cfg.prefill_chunk ? I.cfg.prefill_chunk : 2048u, 16u, 4096u);
+    I.idx_max_stride = std::max<uint32_t>(I.mc.index_topk, sc.max_model_len);
+    I.blob_layout = StepBlobLayout::make(I.max_tokens);
+    NCE_TRY(I.alloc_scratch(I.blob_layout.total_bytes, &I.blob_dev, false));
+    NCE_TRY(I.alloc_scratch(I.blob_layout.total_bytes, &I.blob_pinned, true));
+
+    const uint64_t T      = I.max_tokens;
+    const uint64_t D      = I.mc.dim;
+    const uint64_t lat    = I.mc.expert_latent_dim;
+    const uint64_t H_max  = std::max<uint64_t>(I.mc.hidden_local(), I.mc.shared_hidden_local());
+    NCE_TRY(I.alloc_scratch(T * I.mc.num_residuals * D * 2u, &I.streams_buf));
+    NCE_TRY(I.alloc_scratch(T * D * 2u, &I.embed_buf));
+    NCE_TRY(I.alloc_scratch(T * D * 2u, &I.xn_buf));
+    NCE_TRY(I.alloc_scratch(T * D * 2u, &I.sc_in_buf));
+    NCE_TRY(I.alloc_scratch(T * D * 2u, &I.xf_buf));
+    NCE_TRY(I.alloc_scratch(T * D * 2u, &I.h_final_buf));
+    NCE_TRY(I.alloc_scratch(T * (lat + D) * 2u, &I.fused_ar_buf));
+    NCE_TRY(I.alloc_scratch(T * D * 2u, &I.routed_out_buf));
+    NCE_TRY(I.alloc_scratch(T * D * 2u, &I.shared_out_buf));
+    NCE_TRY(I.alloc_scratch(T * lat * 2u, &I.moe_z_buf));
+    NCE_TRY(I.alloc_scratch(T * lat * 2u, &I.moe_yn_buf));
+    NCE_TRY(I.alloc_scratch(T * H_max * 2u, &I.ffn_h_buf));
+
+    if (I.mc.num_gdp_blocks > 0u) {
+        NCE_TRY(I.alloc_scratch(T * I.mc.gdp_conv_channels_local() * 2u, &I.gdp_qkv_buf));
+        NCE_TRY(I.alloc_scratch(T * I.mc.gdp_q_dim_local() * 2u, &I.gdp_q_buf));
+        NCE_TRY(I.alloc_scratch(T * I.mc.gdp_k_dim_local() * 2u, &I.gdp_k_buf));
+        NCE_TRY(I.alloc_scratch(T * I.mc.gdp_v_dim_local() * 2u, &I.gdp_v_buf));
+        NCE_TRY(I.alloc_scratch(T * I.mc.gdp_o_dim_local() * 2u, &I.gdp_gate_buf));
+        NCE_TRY(I.alloc_scratch(T * I.mc.gdp_heads_local() * 2u, &I.gdp_decay_buf));
+        NCE_TRY(I.alloc_scratch(T * I.mc.gdp_heads_local() * I.mc.gdp_householder * 2u, &I.gdp_beta_buf));
+        NCE_TRY(I.alloc_scratch(T * I.mc.gdp_o_dim_local() * 2u, &I.gdp_out_buf));
+    }
+
+    if (I.mc.num_dsa_blocks > 0u || I.mtp_on) {
+        const uint64_t nq_loc = I.mc.dsa_heads_local();
+        const uint64_t hd     = I.mc.dsa_head_dim;
+        const uint64_t ih     = I.mc.index_n_heads;
+        const uint64_t ihd    = I.mc.index_head_dim;
+        NCE_TRY(I.alloc_scratch(T * nq_loc * hd * 2u, &I.dsa_q_buf));
+        NCE_TRY(I.alloc_scratch(T * hd * 2u, &I.dsa_k_buf));
+        NCE_TRY(I.alloc_scratch(T * hd * 2u, &I.dsa_v_buf));
+        NCE_TRY(I.alloc_scratch(T * nq_loc * hd * 2u, &I.dsa_out_buf));
+        NCE_TRY(I.alloc_scratch(T * D * 2u, &I.idx_qn_buf));
+        NCE_TRY(I.alloc_scratch(T * ih * ihd * 2u, &I.idx_q_buf));
+        NCE_TRY(I.alloc_scratch(T * ihd * 2u, &I.idx_k_buf));
+        NCE_TRY(I.alloc_scratch(T * ih * 2u, &I.idx_w_buf));
+        const uint64_t idx_budget = std::max<uint64_t>(uint64_t(I.idx_max_stride) * 4u, 64ull << 20);
+        const uint64_t idx_need   = std::min<uint64_t>(idx_budget, T * uint64_t(I.idx_max_stride) * 4u);
+        NCE_TRY(I.alloc_scratch(idx_need, &I.idx_scores_buf));
+        NCE_TRY(I.alloc_scratch(T * I.mc.index_topk * 4u, &I.topk_pos_buf));
+        NCE_TRY(I.alloc_scratch(nc_dsa_mqa_splitk_scratch_bytes(kNcMqaSplitkMaxTokens, static_cast<uint32_t>(nq_loc),
+                                                                static_cast<uint32_t>(hd)),
+                                &I.mqa_splitk_buf));
+    }
+
+    if (I.mc.num_moe_blocks > 0u || I.mtp_on) {
+        const uint32_t E     = I.mc.num_experts;
+        const uint32_t topk  = I.mc.moe_topk;
+        const uint32_t I_loc = I.mc.expert_hidden_local();
+        NCE_TRY(I.alloc_scratch(T * E * 4u, &I.router_logits_buf));
+        NCE_TRY(I.alloc_scratch(T * topk * 4u, &I.topk_ids_buf));
+        NCE_TRY(I.alloc_scratch(T * topk * 4u, &I.topk_weights_buf));
+
+        const uint64_t moe_cap = std::max<uint64_t>(
+            nc_mxfp4_moe_grouped_workspace_bytes(64u, topk, I_loc, static_cast<uint32_t>(lat), E),
+            uint64_t(env_u32("STATOR_NC_MOE_WS_MB", 224u)) << 20);
+        // Determine max rows that fit in moe_cap
+        uint32_t rmax = static_cast<uint32_t>(T);
+        while (rmax > 16u &&
+               std::max(nc_mxfp4_moe_workspace_bytes(rmax, topk, I_loc, static_cast<uint32_t>(lat)),
+                        nc_mxfp4_moe_grouped_workspace_bytes(rmax, topk, I_loc, static_cast<uint32_t>(lat), E)) >
+                   moe_cap) {
+            rmax /= 2u;
+        }
+        I.moe_ws_max_rows = std::max<uint32_t>(16u, rmax);
+        const uint64_t ws_need =
+            std::max(nc_mxfp4_moe_workspace_bytes(I.moe_ws_max_rows, topk, I_loc, static_cast<uint32_t>(lat)),
+                     nc_mxfp4_moe_grouped_workspace_bytes(I.moe_ws_max_rows, topk, I_loc, static_cast<uint32_t>(lat), E));
+        NCE_TRY(I.alloc_scratch(ws_need, &I.moe_ws_buf));
+        NCE_TRY(I.alloc_scratch(nc_mxfp4_moe_small_dedup_scratch_bytes(kNcMoeSmallDedupMaxTokens, topk),
+                                &I.moe_dedup_buf));
+    }
+
+    if (I.mtp_on) {
+        NCE_TRY(I.alloc_scratch(T * D * 2u, &I.mtp_en_buf));
+        NCE_TRY(I.alloc_scratch(T * D * 2u, &I.mtp_hn_buf));
+        NCE_TRY(I.alloc_scratch(T * D * 2u, &I.mtp_x0_buf));
+        if (!I.tp) NCE_TRY(I.alloc_scratch(T * D * 2u, &I.mtp_x0b_buf));
+        NCE_TRY(I.alloc_scratch(T * D * 2u, &I.mtp_h1_buf));
+        NCE_TRY(I.alloc_scratch(T * D * 2u, &I.mtp_hnext_buf));
+        NCE_TRY(I.alloc_scratch(64u, &I.mtp_drafts_dev));
+        NCE_TRY(I.alloc_scratch(64u, &I.mtp_drafts_pinned, true));
+    }
+
+    // Logits buffer (cap to <= 64 rows so V_loc=131072 takes <= 32 MiB)
+    I.logits_cap = std::min<uint32_t>(I.max_tokens, 64u);
+    NCE_TRY(I.alloc_scratch(uint64_t(I.logits_cap) * I.mc.vocab_local() * 4u, &I.logits_buf));
+    NCE_TRY(I.alloc_scratch(T * 4u, &I.am_ids_buf));
+    NCE_TRY(I.alloc_scratch(T * 4u, &I.am_vals_buf));
+    NCE_TRY(I.alloc_scratch(2u * T * 2u * 4u, &I.xchg_buf));
+    NCE_TRY(I.alloc_scratch(2u * T * 2u * 4u, &I.am_pinned, true));
+    NCE_TRY(I.alloc_scratch(32ull << 20, &I.lt_ws_buf));
+
+    *out = std::move(e);
+    return Status::Ok();
+}
+
+Status NemoChonkEngine::start() {
+    Impl& I = *impl_;
+    if (I.running.exchange(true, std::memory_order_acq_rel)) return Status::Ok();
+    I.stop_flag.store(false, std::memory_order_release);
+    I.worker = std::thread([&I] { I.worker_loop(); });
+    return Status::Ok();
+}
+
+void NemoChonkEngine::stop() {
+    Impl& I = *impl_;
+    if (!I.running.exchange(false, std::memory_order_acq_rel)) return;
+    I.stop_flag.store(true, std::memory_order_release);
+    I.cv.notify_all();
+    if (I.tp_leader()) {
+        std::lock_guard<std::mutex> ex(I.exec_mu);
+        TpHeader h{};
+        h.kind = static_cast<uint32_t>(TpCmdKind::Stop);
+        (void)I.comm->broadcast_bytes(&h, sizeof(h));
+    }
+    if (I.worker.joinable()) I.worker.join();
+}
+
+bool NemoChonkEngine::is_ready() const noexcept { return impl_->running.load(std::memory_order_acquire); }
+
+Status NemoChonkEngine::submit(GenerationRequest req, TokenCallback on_event) {
+    Impl& I = *impl_;
+    if (!I.running.load(std::memory_order_acquire)) {
+        return Status::Err(ErrorCode::BackendError, "nemochonk: engine not started");
+    }
+    if (I.tp_follower()) return Status::Err(ErrorCode::Unsupported, "nemochonk tp: submit runs on rank 0 only");
+    {
+        std::lock_guard<std::mutex> lk(I.mu);
+        I.queue.push_back(Impl::PendingReq{std::move(req), std::move(on_event)});
+    }
+    I.cv.notify_one();
+    return Status::Ok();
+}
+
+Status NemoChonkEngine::eval_prompt_logprobs(const std::vector<int32_t>& prompt_tokens, uint32_t top_k,
+                                             PromptLogprobsResult* out) {
+    Impl& I = *impl_;
+    if (I.tp_follower()) return Status::Err(ErrorCode::Unsupported, "nemochonk tp: logprobs runs on rank 0 only");
+    std::lock_guard<std::mutex> ex(I.exec_mu);
+    if (I.tp_leader()) {
+        TpHeader h{};
+        h.kind        = static_cast<uint32_t>(TpCmdKind::Logprobs);
+        h.payload_len = static_cast<uint32_t>(prompt_tokens.size() * 4u);
+        h.aux0        = top_k;
+        NCE_TRY(I.comm->broadcast_bytes(&h, sizeof(h)));
+        if (!prompt_tokens.empty()) {
+            NCE_TRY(I.comm->broadcast_bytes(const_cast<int32_t*>(prompt_tokens.data()), h.payload_len));
+        }
+    }
+    return I.eval_prompt_logprobs_body(prompt_tokens, top_k, out);
+}
+
+Status NemoChonkEngine::set_runtime_ab_flags(bool spec_enabled, bool, float) {
+    Impl& I = *impl_;
+    std::lock_guard<std::mutex> ex(I.exec_mu);
+    I.mtp_on = spec_enabled && I.w->has_mtp();
+    if (I.tp_leader()) {
+        TpHeader h{};
+        h.kind = static_cast<uint32_t>(TpCmdKind::SetAbFlags);
+        h.aux0 = I.mtp_on ? 1u : 0u;
+        NCE_TRY(I.comm->broadcast_bytes(&h, sizeof(h)));
+    }
+    return Status::Ok();
+}
+
+PrometheusSnapshot NemoChonkEngine::metrics_snapshot() const {
+    const Impl& I = *impl_;
+    PrometheusSnapshot s{};
+    std::lock_guard<std::mutex> lk(I.mu);
+    s.requests_running        = I.requests_running_;
+    s.requests_waiting        = I.queue.size();
+    s.prompt_tokens_total     = I.prompt_tokens_total_;
+    s.generation_tokens_total = I.gen_tokens_total_;
+    s.spec_enabled            = I.mtp_on;
+    s.spec_drafts_total       = I.spec_drafts_total_;
+    s.spec_draft_tokens_total = I.spec_proposed_total_;
+    s.spec_accepted_total     = I.spec_accepted_total_;
+    s.gpu_step_seconds_sum    = I.gpu_step_secs_sum_;
+    s.gpu_step_count          = I.gpu_step_count_;
+    const NcStateMetrics sm   = I.pool->metrics();
+    s.kv_pages_total          = sm.num_pages;
+    s.kv_pages_used           = sm.num_pages - sm.free_pages;
+    return s;
+}
+
+std::vector<SlotStatus> NemoChonkEngine::slots_status() const {
+    const Impl& I = *impl_;
+    std::vector<SlotStatus> out;
+    const uint32_t ns = I.pool->num_slots();
+    out.reserve(ns);
+    for (uint32_t s = 0; s < ns; ++s) {
+        SlotStatus st{};
+        st.id             = s;
+        st.is_processing  = I.pool->slot_active(s);
+        st.n_ctx          = I.cfg.max_model_len;
+        st.decoded_tokens = I.pool->seq_len(s);
+        out.push_back(st);
+    }
+    return out;
+}
+
+ServerInfo NemoChonkEngine::server_info() const {
+    const Impl& I = *impl_;
+    ServerInfo s{};
+    s.model_id              = I.cfg.served_model_name.empty() ? std::string("nemochonk-nano-95b")
+                                                              : I.cfg.served_model_name;
+    s.model_root            = I.cfg.model_path;
+    s.system_fingerprint    = "fp_" + format::hex_encode(I.build_fp).substr(0, 12);
+    s.weight_tier           = "bf16+mxfp4_g32";
+    s.draft_tier            = I.mtp_on ? "mtp_layers.0" : "none";
+    s.kv_dtype              = (I.cfg.kv_dtype == KVDtype::FP8_E4M3) ? "fp8_e4m3" : "bf16";
+    s.spec_mode             = I.mtp_on ? "mtp" : "off";
+    s.model_family          = "nemochonk";
+    s.bundle_format_version = I.info.format_version;
+    s.max_model_len         = I.cfg.max_model_len;
+    s.max_num_seqs          = I.pool->num_slots();
+    s.prefill_chunk         = I.max_tokens;
+    s.busy_chunk            = I.cfg.busy_chunk;
+    s.spec_max_k            = I.mtp_depth;
+    s.ssd_cache_on          = false;
+    s.cuda_graphs_on        = I.graphs_on;
+    s.tp_size               = I.tp_size;
+    return s;
+}
+
+Status NemoChonkEngine::debug_generate(const std::vector<int32_t>& prompt, const NcDebugOptions& opts,
+                                       NcDebugResult* out) {
+    Impl& I = *impl_;
+    if (I.tp_follower()) return Status::Err(ErrorCode::Unsupported, "nemochonk tp: debug_generate runs on rank 0 only");
+    std::lock_guard<std::mutex> ex(I.exec_mu);
+    if (I.tp_leader()) {
+        std::vector<uint8_t> payload(sizeof(opts) + prompt.size() * 4u);
+        std::memcpy(payload.data(), &opts, sizeof(opts));
+        if (!prompt.empty()) std::memcpy(payload.data() + sizeof(opts), prompt.data(), prompt.size() * 4u);
+        TpHeader h{};
+        h.kind        = static_cast<uint32_t>(TpCmdKind::DebugGen);
+        h.payload_len = static_cast<uint32_t>(payload.size());
+        NCE_TRY(I.comm->broadcast_bytes(&h, sizeof(h)));
+        NCE_TRY(I.comm->broadcast_bytes(payload.data(), payload.size()));
+    }
+    return I.debug_generate_body(prompt, opts, out);
+}
+
+const NcConfig& NemoChonkEngine::config() const noexcept { return impl_->mc; }
+
+NcEngineReport NemoChonkEngine::report() const noexcept {
+    const Impl& I = *impl_;
+    NcEngineReport r{};
+    r.slots          = I.pool ? I.pool->num_slots() : 0u;
+    r.weight_bytes   = I.w ? I.w->device_bytes() : 0u;
+    r.state_bytes    = I.pool ? I.pool->metrics().total_bytes : 0u;
+    r.scratch_bytes  = I.scratch_bytes;
+    r.max_tokens     = I.max_tokens;
+    r.mtp_on         = I.mtp_on;
+    r.mtp_depth      = I.mtp_depth;
+    r.trunk_fp8      = false;
+    r.cuda_graphs_on = I.graphs_on;
+    r.graph_captures = I.graph_captures;
+    r.graph_launches = I.graph_launches;
+    return r;
+}
+
+} // namespace stator::nemochonk

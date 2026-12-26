@@ -91,7 +91,7 @@ add_library(stator_tokenizer INTERFACE)
 target_link_libraries(stator_tokenizer INTERFACE stator_headers armature::tokenizer)
 target_include_directories(stator_tokenizer INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/armature/src")
 
-set(STATOR_MODEL_FAMILIES qwen4 inkling2 deepseek_v41 muse_glimmer)
+set(STATOR_MODEL_FAMILIES qwen4 inkling2 deepseek_v41 muse_glimmer nemochonk)
 foreach(_fam IN LISTS STATOR_MODEL_FAMILIES)
     stator_add_module(stator_model_${_fam} src/models/${_fam} RECURSE
         DEPS stator_format stator_kernels_common stator_cache stator_tokenizer stator_cuda)
@@ -99,7 +99,7 @@ endforeach()
 
 # Registry: src/models/*.cpp only (non-recursive)
 stator_add_module(stator_models src/models
-    DEPS stator_model_qwen4 stator_model_inkling2 stator_model_deepseek_v41 stator_model_muse_glimmer)
+    DEPS stator_model_qwen4 stator_model_inkling2 stator_model_deepseek_v41 stator_model_muse_glimmer stator_model_nemochonk)
 
 # Server delegates HTTP/SSE/OpenAI/Prometheus to `armature::server` via thin bridge.
 stator_add_module(stator_server src/server

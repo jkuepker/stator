@@ -34,6 +34,7 @@ std::string_view model_family_name(ModelFamily family) noexcept {
         case ModelFamily::Qwen4:       return "qwen4";
         case ModelFamily::DeepSeekV41: return "deepseek_v41";
         case ModelFamily::MuseGlimmer: return "muse_glimmer";
+        case ModelFamily::NemoChonk:   return "nemochonk";
         case ModelFamily::Unknown:     return "";
     }
     return "";
@@ -44,6 +45,7 @@ ModelFamily model_family_from_name(std::string_view name) noexcept {
     if (name == "qwen4")    return ModelFamily::Qwen4;
     if (name == "deepseek_v41" || name == "dsv41") return ModelFamily::DeepSeekV41;
     if (name == "muse_glimmer" || name == "muse-glimmer") return ModelFamily::MuseGlimmer;
+    if (name == "nemochonk" || name == "nemo_chonk" || name == "chonk") return ModelFamily::NemoChonk;
     return ModelFamily::Unknown;
 }
 

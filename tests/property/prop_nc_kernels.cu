@@ -1,0 +1,1245 @@
+// tests/property/prop_nc_kernels.cu — Deterministic-seed randomized property suite for NemoChonk (`nc_*`) CUDA kernels.
+//
+// Uses `prop_runner.hpp` (`--seed`, `--trials`, `STATOR_PROP_SEED`, `STATOR_PROP_TRIALS`).
+// Exit codes: 0 = all pass, 1 = failure, 77 = SKIP (no CUDA device).
+//
+// Properties:
+//   1. Rows-exact (`G0`, R = 1..4): `launch_nc_gemv`, `launch_wide_residual_fused`, `nc_mxfp4_moe_forward` +
+//      `nc_mxfp4_moe_small_dedup`, `nc_dsa_sparse_mqa_splitk`, and `launch_gdp_householder_step` produce 0-bit
+//      identical outputs for row `t` inside an R-row launch vs a 1-row launch.
+//   2. Fused wide residual == unfused across randomized (T, D, S, has_write, extra, num_reads, chain_prev).
+//   3. Conv1D `T >= 64` chunk-parallel == serial 1-by-1 (0-bit identical on outputs AND final conv state).
+//   4. MXFP4 MoE small-dedup == SIMT (0-bit identical across randomized duplicate expert histograms, T=2..16).
+//   5. Router top-K tie-break & weight normalization (`sum(weights) ~= routed_scale`, lower ID wins exact ties).
+//   6. Argmax NaN / -inf / exact tie-break (lowest ID wins ties, NaN treated as -inf, padding ignored).
+
+#include "prop_runner.hpp"
+
+#include "models/nemochonk/kernels/nc_dsa_moe.hpp"
+#include "models/nemochonk/kernels/nc_linear.hpp"
+#include "models/nemochonk/kernels/nc_wide_gdp.hpp"
+
+#include "stator/cuda_ctx.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <numeric>
+#include <string>
+#include <vector>
+
+using namespace stator;
+using namespace stator::nemochonk;
+using stator::prop::Config;
+using stator::prop::Rng;
+
+namespace {
+
+inline uint16_t f2bf(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+inline uint32_t f2u(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    return u;
+}
+
+inline float u2f(uint32_t u) {
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+inline int bf16_ulp(uint16_t a, uint16_t b) {
+    const bool na = (a & 0x7FFFu) > 0x7F80u;
+    const bool nb = (b & 0x7FFFu) > 0x7F80u;
+    if (na || nb) return (na && nb) ? 0 : (1 << 20);
+    auto ord = [](uint16_t v) -> int { return (v & 0x8000u) ? -int(v & 0x7FFFu) : int(v); };
+    return std::abs(ord(a) - ord(b));
+}
+
+inline double unit_d(Rng& rng) { return double(rng.next_u64() >> 11) * (1.0 / 9007199254740992.0); }
+inline float  unif(Rng& rng, float lo, float hi) { return lo + (hi - lo) * static_cast<float>(unit_d(rng)); }
+
+std::vector<uint16_t> rand_bf16(Rng& rng, size_t n, float lo = -1.2f, float hi = 1.2f) {
+    std::vector<uint16_t> v(n);
+    for (size_t i = 0; i < n; ++i) v[i] = f2bf(unif(rng, lo, hi));
+    return v;
+}
+
+std::vector<float> rand_f32(Rng& rng, size_t n, float lo = -1.2f, float hi = 1.2f) {
+    std::vector<float> v(n);
+    for (size_t i = 0; i < n; ++i) v[i] = unif(rng, lo, hi);
+    return v;
+}
+
+void rand_mxfp4_raw(Rng& rng, uint64_t rows, uint64_t cols, std::vector<uint8_t>* packed,
+                    std::vector<uint8_t>* scales) {
+    packed->resize(size_t(rows * (cols / 2u)));
+    scales->resize(size_t(rows * (cols / 32u)));
+    rng.fill(packed->data(), packed->size());
+    for (size_t i = 0; i < scales->size(); ++i) {
+        (*scales)[i] = static_cast<uint8_t>(121u + rng.below(6u));
+    }
+}
+
+class DevBuf {
+public:
+    Status alloc(CudaDevice& dev, uint64_t bytes) {
+        return dev.alloc_device(std::max<uint64_t>(bytes, 16u), 256u, &buf_);
+    }
+    template <class T>
+    Status upload(CudaDevice& dev, CudaStream& st, const std::vector<T>& host) {
+        const uint64_t bytes = uint64_t(host.size()) * sizeof(T);
+        Status         s     = alloc(dev, bytes);
+        if (!s.ok()) return s;
+        if (bytes == 0u) return Status::Ok();
+        return st.copy_h2d_async(buf_.view(0, bytes), host.data(), bytes);
+    }
+    Status alloc_zero(CudaDevice& dev, CudaStream& st, uint64_t bytes) {
+        Status s = alloc(dev, bytes);
+        if (!s.ok()) return s;
+        return st.memset_async(buf_.view(0, buf_.size), 0, buf_.size);
+    }
+    Status alloc_fill(CudaDevice& dev, CudaStream& st, uint64_t bytes, int byte_val) {
+        Status s = alloc(dev, bytes);
+        if (!s.ok()) return s;
+        return st.memset_async(buf_.view(0, buf_.size), byte_val, buf_.size);
+    }
+    template <class T>
+    Status download(CudaStream& st, std::vector<T>* host, size_t count) const {
+        host->resize(count);
+        if (count == 0u) return st.synchronize();
+        Status s = st.copy_d2h_async(host->data(), buf_.view(0, uint64_t(count) * sizeof(T)),
+                                     uint64_t(count) * sizeof(T));
+        if (!s.ok()) return s;
+        return st.synchronize();
+    }
+    BufferView view(uint64_t off = 0, uint64_t len = UINT64_MAX) const noexcept { return buf_.view(off, len); }
+
+private:
+    CudaBuffer buf_;
+};
+
+#define PROP_OK(expr)                                          \
+    do {                                                       \
+        const ::stator::Status _ps = (expr);                   \
+        if (!_ps.ok()) {                                       \
+            if (why != nullptr) *why = _ps.message;            \
+            return false;                                      \
+        }                                                      \
+    } while (0)
+
+// =====================================================================================================================
+// Property 1a: Rows-exact (G0, R=1..4) for launch_nc_gemv
+// =====================================================================================================================
+bool prop_gemv_rows_exact(CudaDevice& dev, CudaStream& st, const Config& cfg) {
+    struct In {
+        uint32_t R = 2, K = 256, N0 = 32, LDC0 = 32, N1 = 32, LDC1 = 32;
+        bool     fp8_0 = false, f32_0 = false, fp8_1 = true, f32_1 = true;
+        uint64_t data_seed = 0;
+    };
+    return stator::prop::check<In>(
+        "g0_rows_exact_gemv", cfg,
+        [](Rng& r) {
+            static const std::vector<uint32_t> kKs = {128u, 256u, 512u, 768u, 1536u};
+            In in;
+            in.R         = static_cast<uint32_t>(r.range(2u, 4u));
+            in.K         = r.pick(kKs);
+            in.N0        = static_cast<uint32_t>(r.range(16u, 96u));
+            in.LDC0      = in.N0 + static_cast<uint32_t>(r.below(17u));
+            in.N1        = static_cast<uint32_t>(r.range(16u, 96u));
+            in.LDC1      = in.N1 + static_cast<uint32_t>(r.below(17u));
+            in.fp8_0     = r.chance(1, 2);
+            in.f32_0     = r.chance(1, 2);
+            in.fp8_1     = r.chance(1, 2);
+            in.f32_1     = r.chance(1, 2);
+            in.data_seed = r.next_u64();
+            return in;
+        },
+        [&](const In& in, std::string* why) -> bool {
+            Rng  dr(in.data_seed);
+            auto x   = rand_bf16(dr, size_t(in.R) * in.K, -0.5f, 0.5f);
+            auto w0b = rand_bf16(dr, size_t(in.N0) * in.K, -0.3f, 0.3f);
+            auto w1b = rand_bf16(dr, size_t(in.N1) * in.K, -0.3f, 0.3f);
+
+            DevBuf dx, dw0b, dw1b, dw0q, ds0, dw1q, ds1;
+            PROP_OK(dx.upload(dev, st, x));
+            PROP_OK(dw0b.upload(dev, st, w0b));
+            PROP_OK(dw1b.upload(dev, st, w1b));
+            if (in.fp8_0) {
+                PROP_OK(dw0q.alloc(dev, uint64_t(in.N0) * in.K));
+                PROP_OK(ds0.alloc(dev, uint64_t(in.N0) * 4u));
+                PROP_OK(launch_nc_fp8_quantize_rows(st, dw0b.view(), dw0q.view(), ds0.view(), in.N0, in.K));
+            }
+            if (in.fp8_1) {
+                PROP_OK(dw1q.alloc(dev, uint64_t(in.N1) * in.K));
+                PROP_OK(ds1.alloc(dev, uint64_t(in.N1) * 4u));
+                PROP_OK(launch_nc_fp8_quantize_rows(st, dw1b.view(), dw1q.view(), ds1.view(), in.N1, in.K));
+            }
+
+            const uint64_t es0 = in.f32_0 ? 4u : 2u;
+            const uint64_t es1 = in.f32_1 ? 4u : 2u;
+            DevBuf         do0_r, do1_r, do0_1, do1_1;
+            PROP_OK(do0_r.alloc_fill(dev, st, uint64_t(in.R) * in.LDC0 * es0, 0xCC));
+            PROP_OK(do1_r.alloc_fill(dev, st, uint64_t(in.R) * in.LDC1 * es1, 0xCC));
+            PROP_OK(do0_1.alloc_fill(dev, st, uint64_t(in.LDC0) * es0, 0xCC));
+            PROP_OK(do1_1.alloc_fill(dev, st, uint64_t(in.LDC1) * es1, 0xCC));
+
+            NcGemvSeg segs_r[2] = {
+                {in.fp8_0 ? dw0q.view() : dw0b.view(), in.fp8_0 ? ds0.view() : BufferView{}, do0_r.view(), in.N0,
+                 in.LDC0, in.fp8_0, in.f32_0, {}, 0u},
+                {in.fp8_1 ? dw1q.view() : dw1b.view(), in.fp8_1 ? ds1.view() : BufferView{}, do1_r.view(), in.N1,
+                 in.LDC1, in.fp8_1, in.f32_1, {}, 0u},
+            };
+            PROP_OK(launch_nc_gemv(st, dx.view(), in.R, in.K, segs_r, 2u));
+            std::vector<uint8_t> r_o0, r_o1;
+            PROP_OK(do0_r.download(st, &r_o0, size_t(uint64_t(in.R) * in.LDC0 * es0)));
+            PROP_OK(do1_r.download(st, &r_o1, size_t(uint64_t(in.R) * in.LDC1 * es1)));
+
+            for (uint32_t t = 0; t < in.R; ++t) {
+                DevBuf                dx1;
+                std::vector<uint16_t> xt(x.begin() + size_t(t) * in.K, x.begin() + size_t(t + 1u) * in.K);
+                PROP_OK(dx1.upload(dev, st, xt));
+                NcGemvSeg segs_1[2] = {segs_r[0], segs_r[1]};
+                segs_1[0].out       = do0_1.view();
+                segs_1[1].out       = do1_1.view();
+                PROP_OK(launch_nc_gemv(st, dx1.view(), 1u, in.K, segs_1, 2u));
+                std::vector<uint8_t> s_o0, s_o1;
+                PROP_OK(do0_1.download(st, &s_o0, size_t(in.LDC0 * es0)));
+                PROP_OK(do1_1.download(st, &s_o1, size_t(in.LDC1 * es1)));
+                if (std::memcmp(&r_o0[size_t(t) * in.LDC0 * es0], s_o0.data(), size_t(in.N0 * es0)) != 0 ||
+                    std::memcmp(&r_o1[size_t(t) * in.LDC1 * es1], s_o1.data(), size_t(in.N1 * es1)) != 0) {
+                    if (why != nullptr) *why = "row " + std::to_string(t) + " bit mismatch between R-row and 1-row GEMV";
+                    return false;
+                }
+            }
+            return true;
+        },
+        [](const In& in) {
+            return "R=" + std::to_string(in.R) + " K=" + std::to_string(in.K) + " N0=" + std::to_string(in.N0) +
+                   " N1=" + std::to_string(in.N1);
+        });
+}
+
+// =====================================================================================================================
+// Property 1b: Rows-exact (G0, R=1..4) for launch_wide_residual_fused
+// =====================================================================================================================
+bool prop_wide_rows_exact(CudaDevice& dev, CudaStream& st, const Config& cfg) {
+    struct In {
+        uint32_t R = 2, D = 256, S = 3, num_reads = 2;
+        bool     has_extra = false, chain_prev = false;
+        uint64_t data_seed = 0;
+    };
+    return stator::prop::check<In>(
+        "g0_rows_exact_wide_residual_fused", cfg,
+        [](Rng& r) {
+            static const std::vector<uint32_t> kDs = {64u, 128u, 250u, 256u, 512u};
+            In in;
+            in.R          = static_cast<uint32_t>(r.range(2u, 4u));
+            in.D          = r.pick(kDs);
+            in.S          = static_cast<uint32_t>(r.range(1u, 4u));
+            in.num_reads  = static_cast<uint32_t>(r.range(1u, 2u));
+            in.has_extra  = r.chance(1, 2);
+            in.chain_prev = (in.num_reads == 2u) && r.chance(1, 2);
+            in.data_seed  = r.next_u64();
+            return in;
+        },
+        [&](const In& in, std::string* why) -> bool {
+            Rng        dr(in.data_seed);
+            const auto s_init = rand_bf16(dr, size_t(in.R) * in.S * in.D);
+            const auto upd    = rand_bf16(dr, size_t(in.R) * in.D);
+            const auto ext    = rand_bf16(dr, size_t(in.R) * in.D);
+            const auto wl     = rand_f32(dr, in.S);
+            const auto kl     = rand_f32(dr, in.S);
+            const auto rl0    = rand_f32(dr, in.S);
+            const auto rl1    = rand_f32(dr, in.S);
+            const auto nw0    = rand_bf16(dr, in.D, 0.5f, 1.5f);
+            const auto nw1    = rand_bf16(dr, in.D, 0.5f, 1.5f);
+
+            DevBuf ds_r, dup_r, dex_r, dwl, dkl, drl0, drl1, dnw0, dnw1, do0_r, do1_r;
+            PROP_OK(ds_r.upload(dev, st, s_init));
+            PROP_OK(dup_r.upload(dev, st, upd));
+            PROP_OK(dex_r.upload(dev, st, ext));
+            PROP_OK(dwl.upload(dev, st, wl));
+            PROP_OK(dkl.upload(dev, st, kl));
+            PROP_OK(drl0.upload(dev, st, rl0));
+            PROP_OK(drl1.upload(dev, st, rl1));
+            PROP_OK(dnw0.upload(dev, st, nw0));
+            PROP_OK(dnw1.upload(dev, st, nw1));
+            PROP_OK(do0_r.alloc_fill(dev, st, uint64_t(in.R) * in.D * 2u, 0xFF));
+            PROP_OK(do1_r.alloc_fill(dev, st, uint64_t(in.R) * in.D * 2u, 0xFF));
+
+            NcWideWrite wr{dup_r.view(), in.has_extra ? dex_r.view() : BufferView{}, dwl.view(), dkl.view(), 0.1f};
+            NcWideRead  rds[2] = {
+                {drl0.view(), dnw0.view(), do0_r.view(), false},
+                {in.chain_prev ? BufferView{} : drl1.view(), dnw1.view(), do1_r.view(), in.chain_prev},
+            };
+            PROP_OK(launch_wide_residual_fused(st, ds_r.view(), &wr, rds, in.num_reads, in.R, in.S, in.D, 1e-5f));
+            std::vector<uint16_t> rs, ro0, ro1;
+            PROP_OK(ds_r.download(st, &rs, size_t(in.R) * in.S * in.D));
+            PROP_OK(do0_r.download(st, &ro0, size_t(in.R) * in.D));
+            if (in.num_reads == 2u) PROP_OK(do1_r.download(st, &ro1, size_t(in.R) * in.D));
+
+            for (uint32_t t = 0; t < in.R; ++t) {
+                DevBuf ds1, dup1, dex1, do0_1, do1_1;
+                PROP_OK(ds1.upload(dev, st,
+                                   std::vector<uint16_t>(s_init.begin() + size_t(t) * in.S * in.D,
+                                                         s_init.begin() + size_t(t + 1u) * in.S * in.D)));
+                PROP_OK(dup1.upload(dev, st,
+                                    std::vector<uint16_t>(upd.begin() + size_t(t) * in.D,
+                                                          upd.begin() + size_t(t + 1u) * in.D)));
+                PROP_OK(dex1.upload(dev, st,
+                                    std::vector<uint16_t>(ext.begin() + size_t(t) * in.D,
+                                                          ext.begin() + size_t(t + 1u) * in.D)));
+                PROP_OK(do0_1.alloc_fill(dev, st, uint64_t(in.D) * 2u, 0xFF));
+                PROP_OK(do1_1.alloc_fill(dev, st, uint64_t(in.D) * 2u, 0xFF));
+
+                NcWideWrite wr1{dup1.view(), in.has_extra ? dex1.view() : BufferView{}, dwl.view(), dkl.view(), 0.1f};
+                NcWideRead  rds1[2] = {
+                    {drl0.view(), dnw0.view(), do0_1.view(), false},
+                    {in.chain_prev ? BufferView{} : drl1.view(), dnw1.view(), do1_1.view(), in.chain_prev},
+                };
+                PROP_OK(launch_wide_residual_fused(st, ds1.view(), &wr1, rds1, in.num_reads, 1u, in.S, in.D, 1e-5f));
+                std::vector<uint16_t> ss, so0, so1;
+                PROP_OK(ds1.download(st, &ss, size_t(in.S) * in.D));
+                PROP_OK(do0_1.download(st, &so0, in.D));
+                if (in.num_reads == 2u) PROP_OK(do1_1.download(st, &so1, in.D));
+
+                if (std::memcmp(&rs[size_t(t) * in.S * in.D], ss.data(), size_t(in.S) * in.D * 2u) != 0 ||
+                    std::memcmp(&ro0[size_t(t) * in.D], so0.data(), size_t(in.D) * 2u) != 0 ||
+                    (in.num_reads == 2u && std::memcmp(&ro1[size_t(t) * in.D], so1.data(), size_t(in.D) * 2u) != 0)) {
+                    if (why != nullptr) *why = "row " + std::to_string(t) + " wide_residual_fused rows-exact mismatch";
+                    return false;
+                }
+            }
+            return true;
+        },
+        [](const In& in) {
+            return "R=" + std::to_string(in.R) + " D=" + std::to_string(in.D) + " S=" + std::to_string(in.S) +
+                   " nr=" + std::to_string(in.num_reads) + " chain=" + std::to_string(in.chain_prev);
+        });
+}
+
+// =====================================================================================================================
+// Property 1c: Rows-exact (G0, R=1..4) for nc_mxfp4_moe_forward + nc_mxfp4_moe_small_dedup
+// =====================================================================================================================
+bool prop_moe_rows_exact(CudaDevice& dev, CudaStream& st, const Config& cfg) {
+    struct In {
+        uint32_t R = 2, E = 16, topk = 4, k_in = 64, n_inter = 64;
+        uint64_t data_seed = 0;
+    };
+    return stator::prop::check<In>(
+        "g0_rows_exact_mxfp4_moe_and_dedup", cfg,
+        [](Rng& r) {
+            static const std::vector<uint32_t> kDims = {64u, 128u};
+            static const std::vector<uint32_t> kEs   = {8u, 16u, 32u};
+            In in;
+            in.R         = static_cast<uint32_t>(r.range(2u, 4u));
+            in.E         = r.pick(kEs);
+            in.topk      = static_cast<uint32_t>(r.range(1u, 4u));
+            in.k_in      = r.pick(kDims);
+            in.n_inter   = r.pick(kDims);
+            in.data_seed = r.next_u64();
+            return in;
+        },
+        [&](const In& in, std::string* why) -> bool {
+            Rng                  dr(in.data_seed);
+            std::vector<uint8_t> w1p, w1s, w2p, w2s;
+            rand_mxfp4_raw(dr, uint64_t(in.E) * in.n_inter, in.k_in, &w1p, &w1s);
+            rand_mxfp4_raw(dr, uint64_t(in.E) * in.k_in, in.n_inter, &w2p, &w2s);
+            const auto           x = rand_bf16(dr, size_t(in.R) * in.k_in, -0.5f, 0.5f);
+            std::vector<int32_t> ids(size_t(in.R) * in.topk);
+            std::vector<float>   wts(size_t(in.R) * in.topk);
+            for (uint32_t t = 0; t < in.R; ++t) {
+                for (uint32_t k = 0; k < in.topk; ++k) {
+                    // Skew toward first 4 experts so dedup has collisions across rows
+                    ids[size_t(t) * in.topk + k] = static_cast<int32_t>(dr.below(std::min<uint32_t>(in.E, 6u)));
+                    wts[size_t(t) * in.topk + k] = unif(dr, 0.1f, 1.5f);
+                }
+            }
+            DevBuf dw1p, dw1s, dw2p, dw2s, dx, dids, dwts, dws, dded, do_r, do_dd, do_1;
+            PROP_OK(dw1p.upload(dev, st, w1p));
+            PROP_OK(dw1s.upload(dev, st, w1s));
+            PROP_OK(dw2p.upload(dev, st, w2p));
+            PROP_OK(dw2s.upload(dev, st, w2s));
+            PROP_OK(dx.upload(dev, st, x));
+            PROP_OK(dids.upload(dev, st, ids));
+            PROP_OK(dwts.upload(dev, st, wts));
+            PROP_OK(dws.alloc(dev, nc_mxfp4_moe_workspace_bytes(in.R, in.topk, in.n_inter, in.k_in)));
+            PROP_OK(dded.alloc(dev, nc_mxfp4_moe_small_dedup_scratch_bytes(in.R, in.topk)));
+            PROP_OK(do_r.alloc_fill(dev, st, uint64_t(in.R) * in.k_in * 2u, 0xFF));
+            PROP_OK(do_dd.alloc_fill(dev, st, uint64_t(in.R) * in.k_in * 2u, 0xFF));
+            PROP_OK(do_1.alloc_fill(dev, st, uint64_t(in.k_in) * 2u, 0xFF));
+
+            PROP_OK(nc_mxfp4_moe_forward(st, dx.view(), dw1p.view(), dw1s.view(), dw2p.view(), dw2s.view(),
+                                         dids.view(), dwts.view(), dws.view(), do_r.view(), in.R, in.E, in.topk,
+                                         in.k_in, in.n_inter, 16.0f));
+            nc_set_moe_dedup_override_for_test(1);
+            const Status sd = nc_mxfp4_moe_small_dedup(st, dx.view(), dw1p.view(), dw1s.view(), dw2p.view(),
+                                                       dw2s.view(), dids.view(), dwts.view(), dws.view(), dded.view(),
+                                                       do_dd.view(), in.R, in.E, in.topk, in.k_in, in.n_inter, 16.0f);
+            nc_set_moe_dedup_override_for_test(-1);
+            PROP_OK(sd);
+
+            std::vector<uint16_t> out_r, out_dd;
+            PROP_OK(do_r.download(st, &out_r, size_t(in.R) * in.k_in));
+            PROP_OK(do_dd.download(st, &out_dd, size_t(in.R) * in.k_in));
+            if (out_r != out_dd) {
+                if (why != nullptr) *why = "small_dedup != SIMT on R-row launch";
+                return false;
+            }
+
+            for (uint32_t t = 0; t < in.R; ++t) {
+                DevBuf dx1, di1, dw1;
+                PROP_OK(dx1.upload(dev, st,
+                                   std::vector<uint16_t>(x.begin() + size_t(t) * in.k_in,
+                                                         x.begin() + size_t(t + 1u) * in.k_in)));
+                PROP_OK(di1.upload(dev, st,
+                                   std::vector<int32_t>(ids.begin() + size_t(t) * in.topk,
+                                                        ids.begin() + size_t(t + 1u) * in.topk)));
+                PROP_OK(dw1.upload(dev, st,
+                                   std::vector<float>(wts.begin() + size_t(t) * in.topk,
+                                                      wts.begin() + size_t(t + 1u) * in.topk)));
+                PROP_OK(nc_mxfp4_moe_forward(st, dx1.view(), dw1p.view(), dw1s.view(), dw2p.view(), dw2s.view(),
+                                             di1.view(), dw1.view(), dws.view(), do_1.view(), 1u, in.E, in.topk,
+                                             in.k_in, in.n_inter, 16.0f));
+                std::vector<uint16_t> out_1;
+                PROP_OK(do_1.download(st, &out_1, in.k_in));
+                if (std::memcmp(&out_r[size_t(t) * in.k_in], out_1.data(), size_t(in.k_in) * 2u) != 0) {
+                    if (why != nullptr) *why = "row " + std::to_string(t) + " MoE rows-exact mismatch";
+                    return false;
+                }
+            }
+            return true;
+        },
+        [](const In& in) {
+            return "R=" + std::to_string(in.R) + " E=" + std::to_string(in.E) + " topk=" + std::to_string(in.topk) +
+                   " k=" + std::to_string(in.k_in) + " I=" + std::to_string(in.n_inter);
+        });
+}
+
+// =====================================================================================================================
+// Property 1d: Rows-exact (G0, R=1..4) for nc_dsa_sparse_mqa_splitk
+// =====================================================================================================================
+bool prop_mqa_splitk_rows_exact(CudaDevice& dev, CudaStream& st, const Config& cfg) {
+    struct In {
+        uint32_t R = 2, hq = 4, hd = 128, topk = 8;
+        bool     fp8 = false, sparse = true;
+        uint64_t data_seed = 0;
+    };
+    return stator::prop::check<In>(
+        "g0_rows_exact_dsa_sparse_mqa_splitk", cfg,
+        [](Rng& r) {
+            static const std::vector<uint32_t> kHqs = {2u, 4u, 8u};
+            static const std::vector<uint32_t> kHds = {128u, 256u};
+            In in;
+            in.R         = static_cast<uint32_t>(r.range(2u, 4u));
+            in.hq        = r.pick(kHqs);
+            in.hd        = r.pick(kHds);
+            in.topk      = static_cast<uint32_t>(r.range(4u, 12u));
+            in.fp8       = r.chance(1, 2);
+            in.sparse    = r.chance(1, 2);
+            in.data_seed = r.next_u64();
+            return in;
+        },
+        [&](const In& in, std::string* why) -> bool {
+            Rng            dr(in.data_seed);
+            const uint32_t max_pages = 3u, page_tokens = 16u, num_pages = 3u, L = 40u;
+            const std::vector<int32_t> pt = {2, 0, 1};
+
+            const auto           k_in = rand_bf16(dr, size_t(L) * in.hd, -0.8f, 0.8f);
+            const auto           v_in = rand_bf16(dr, size_t(L) * in.hd, -0.8f, 0.8f);
+            const auto           ik   = rand_bf16(dr, size_t(L) * 64u, -0.8f, 0.8f);
+            std::vector<int32_t> ws(L, 0), wp(L);
+            std::iota(wp.begin(), wp.end(), 0);
+
+            DevBuf dk_i, dv_i, dik_i, dpt, dws_i, dwp_i, dk_s, dv_s, dik_s, dk_sc, dv_sc, dik_sc;
+            PROP_OK(dk_i.upload(dev, st, k_in));
+            PROP_OK(dv_i.upload(dev, st, v_in));
+            PROP_OK(dik_i.upload(dev, st, ik));
+            PROP_OK(dpt.upload(dev, st, pt));
+            PROP_OK(dws_i.upload(dev, st, ws));
+            PROP_OK(dwp_i.upload(dev, st, wp));
+
+            const uint64_t rows = uint64_t(num_pages) * page_tokens;
+            const uint64_t esz  = in.fp8 ? 1u : 2u;
+            PROP_OK(dk_s.alloc_zero(dev, st, rows * in.hd * esz));
+            PROP_OK(dv_s.alloc_zero(dev, st, rows * in.hd * esz));
+            PROP_OK(dik_s.alloc_zero(dev, st, rows * 64u * esz));
+            if (in.fp8) {
+                PROP_OK(dk_sc.alloc_zero(dev, st, rows * 4u));
+                PROP_OK(dv_sc.alloc_zero(dev, st, rows * 4u));
+                PROP_OK(dik_sc.alloc_zero(dev, st, rows * 4u));
+            }
+            PROP_OK(nc_dsa_kv_cache_write(st, dk_i.view(), dv_i.view(), dik_i.view(), dk_s.view(), dv_s.view(),
+                                          dik_s.view(), dpt.view(), dws_i.view(), dwp_i.view(), L, max_pages,
+                                          page_tokens, in.hd, 64u, in.fp8 ? dk_sc.view() : BufferView{},
+                                          in.fp8 ? dv_sc.view() : BufferView{}, in.fp8 ? dik_sc.view() : BufferView{}));
+
+            const auto           q = rand_bf16(dr, size_t(in.R) * in.hq * in.hd, -0.5f, 0.5f);
+            std::vector<int32_t> qslot(in.R, 0), qpos(in.R), tk(size_t(in.R) * in.topk, -1);
+            for (uint32_t t = 0; t < in.R; ++t) {
+                qpos[t] = static_cast<int32_t>(dr.range(0u, L - 1u));
+                std::vector<int32_t> cand(size_t(qpos[t] + 1));
+                std::iota(cand.begin(), cand.end(), 0);
+                for (size_t i = cand.size(); i > 1u; --i) std::swap(cand[i - 1u], cand[dr.below(i)]);
+                const uint32_t take = std::min<uint32_t>(in.topk, static_cast<uint32_t>(cand.size()));
+                std::sort(cand.begin(), cand.begin() + take);
+                for (uint32_t i = 0; i < take; ++i) tk[size_t(t) * in.topk + i] = cand[i];
+            }
+
+            DevBuf dq, dqsl, dqpo, dtk, dscr, do_r, do_1;
+            PROP_OK(dq.upload(dev, st, q));
+            PROP_OK(dqsl.upload(dev, st, qslot));
+            PROP_OK(dqpo.upload(dev, st, qpos));
+            PROP_OK(dtk.upload(dev, st, tk));
+            PROP_OK(dscr.alloc(dev, nc_dsa_mqa_splitk_scratch_bytes(in.R, in.hq, in.hd)));
+            PROP_OK(do_r.alloc_fill(dev, st, uint64_t(in.R) * in.hq * in.hd * 2u, 0xFF));
+            PROP_OK(do_1.alloc_fill(dev, st, uint64_t(in.hq) * in.hd * 2u, 0xFF));
+
+            const float scale = 1.0f / std::sqrt(float(in.hd));
+            nc_set_mqa_splitk_override_for_test(1);
+            const Status sr = nc_dsa_sparse_mqa_splitk(
+                st, dq.view(), dk_s.view(), dv_s.view(), dpt.view(), dqsl.view(), dqpo.view(),
+                in.sparse ? dtk.view() : BufferView{}, dscr.view(), do_r.view(), in.R, max_pages, page_tokens, in.hq,
+                in.hd, in.topk, scale, in.fp8 ? dk_sc.view() : BufferView{}, in.fp8 ? dv_sc.view() : BufferView{});
+            nc_set_mqa_splitk_override_for_test(-1);
+            PROP_OK(sr);
+            std::vector<uint16_t> out_r;
+            PROP_OK(do_r.download(st, &out_r, size_t(in.R) * in.hq * in.hd));
+
+            for (uint32_t t = 0; t < in.R; ++t) {
+                DevBuf dq1, ds1, dp1, dtk1;
+                const size_t row_e = size_t(in.hq) * in.hd;
+                PROP_OK(dq1.upload(dev, st, std::vector<uint16_t>(q.begin() + t * row_e, q.begin() + (t + 1u) * row_e)));
+                PROP_OK(ds1.upload(dev, st, std::vector<int32_t>{qslot[t]}));
+                PROP_OK(dp1.upload(dev, st, std::vector<int32_t>{qpos[t]}));
+                PROP_OK(dtk1.upload(dev, st,
+                                    std::vector<int32_t>(tk.begin() + size_t(t) * in.topk,
+                                                         tk.begin() + size_t(t + 1u) * in.topk)));
+                nc_set_mqa_splitk_override_for_test(1);
+                const Status s1 = nc_dsa_sparse_mqa_splitk(
+                    st, dq1.view(), dk_s.view(), dv_s.view(), dpt.view(), ds1.view(), dp1.view(),
+                    in.sparse ? dtk1.view() : BufferView{}, dscr.view(), do_1.view(), 1u, max_pages, page_tokens, in.hq,
+                    in.hd, in.topk, scale, in.fp8 ? dk_sc.view() : BufferView{}, in.fp8 ? dv_sc.view() : BufferView{});
+                nc_set_mqa_splitk_override_for_test(-1);
+                PROP_OK(s1);
+                std::vector<uint16_t> out_1;
+                PROP_OK(do_1.download(st, &out_1, row_e));
+                if (std::memcmp(&out_r[t * row_e], out_1.data(), row_e * 2u) != 0) {
+                    if (why != nullptr) *why = "row " + std::to_string(t) + " splitk MQA rows-exact mismatch";
+                    return false;
+                }
+            }
+            return true;
+        },
+        [](const In& in) {
+            return "R=" + std::to_string(in.R) + " hq=" + std::to_string(in.hq) + " hd=" + std::to_string(in.hd) +
+                   " fp8=" + std::to_string(in.fp8) + " sparse=" + std::to_string(in.sparse);
+        });
+}
+
+// =====================================================================================================================
+// Property 1e: Rows-exact (G0, R=1..4) for launch_gdp_householder_step (R-row == R sequential 1-row steps)
+// =====================================================================================================================
+bool prop_gdp_hh_rows_exact(CudaDevice& dev, CudaStream& st, const Config& cfg) {
+    struct In {
+        uint32_t R = 2, nh = 2, hr = 3;
+        bool     nonzero_init = false;
+        uint64_t data_seed    = 0;
+    };
+    return stator::prop::check<In>(
+        "g0_rows_exact_gdp_householder", cfg,
+        [](Rng& r) {
+            In in;
+            in.R            = static_cast<uint32_t>(r.range(2u, 4u));
+            in.nh           = static_cast<uint32_t>(r.range(1u, 4u));
+            in.hr           = static_cast<uint32_t>(r.range(1u, 3u));
+            in.nonzero_init = r.chance(1, 2);
+            in.data_seed    = r.next_u64();
+            return in;
+        },
+        [&](const In& in, std::string* why) -> bool {
+            Rng            dr(in.data_seed);
+            const uint32_t dk = 128u, dv = 64u;
+            const auto     q     = rand_bf16(dr, size_t(in.R) * in.nh * dk, -0.5f, 0.5f);
+            const auto     k     = rand_bf16(dr, size_t(in.R) * in.nh * in.hr * dk, -0.5f, 0.5f);
+            const auto     v     = rand_bf16(dr, size_t(in.R) * in.nh * in.hr * dv, -0.5f, 0.5f);
+            const auto     decay = rand_bf16(dr, size_t(in.R) * in.nh, -1.0f, 1.0f);
+            const auto     beta  = rand_bf16(dr, size_t(in.R) * in.nh * in.hr, -1.0f, 1.0f);
+            const auto     alog  = rand_f32(dr, in.nh, -0.5f, 1.0f);
+            const auto     dtb   = rand_f32(dr, in.nh, -2.0f, 0.5f);
+
+            const uint64_t     rec_f    = uint64_t(in.nh) * dv * dk;
+            const uint64_t     stride_b = rec_f * 4u;
+            std::vector<float> init_s(size_t(rec_f), 0.0f);
+            if (in.nonzero_init) init_s = rand_f32(dr, size_t(rec_f), -0.2f, 0.2f);
+
+            DevBuf dq, dk_b, dv_b, ddec, dbeta, dal, ddt, dcu_r, dsin_r, dtot_r, dst_r, do_r;
+            PROP_OK(dq.upload(dev, st, q));
+            PROP_OK(dk_b.upload(dev, st, k));
+            PROP_OK(dv_b.upload(dev, st, v));
+            PROP_OK(ddec.upload(dev, st, decay));
+            PROP_OK(dbeta.upload(dev, st, beta));
+            PROP_OK(dal.upload(dev, st, alog));
+            PROP_OK(ddt.upload(dev, st, dtb));
+            PROP_OK(dcu_r.upload(dev, st, std::vector<int32_t>{0, int32_t(in.R)}));
+            PROP_OK(dsin_r.upload(dev, st, std::vector<int32_t>{in.nonzero_init ? 0 : -1}));
+            std::vector<int32_t> tot_r(in.R, -1);
+            tot_r[in.R - 1u] = 0;
+            PROP_OK(dtot_r.upload(dev, st, tot_r));
+            PROP_OK(dst_r.upload(dev, st, init_s));
+            PROP_OK(do_r.alloc_fill(dev, st, uint64_t(in.R) * in.nh * dv * 2u, 0xFF));
+
+            SlotStateView sv_r{dst_r.view(), stride_b};
+            PROP_OK(launch_gdp_householder_step(st, dq.view(), dk_b.view(), dv_b.view(), ddec.view(), dbeta.view(),
+                                                dal.view(), ddt.view(), sv_r, dcu_r.view(), dsin_r.view(),
+                                                dtot_r.view(), do_r.view(), in.R, 1u, in.nh, in.hr, dk, dv, 1e-6f));
+            std::vector<uint16_t> out_r;
+            std::vector<float>    st_r;
+            PROP_OK(do_r.download(st, &out_r, size_t(in.R) * in.nh * dv));
+            PROP_OK(dst_r.download(st, &st_r, size_t(rec_f)));
+
+            // Run R sequential 1-row steps carrying state in record 0
+            DevBuf dst_s, dcu1, dtot1, do1;
+            PROP_OK(dst_s.upload(dev, st, init_s));
+            PROP_OK(dcu1.upload(dev, st, std::vector<int32_t>{0, 1}));
+            PROP_OK(dtot1.upload(dev, st, std::vector<int32_t>{0}));
+            PROP_OK(do1.alloc_fill(dev, st, uint64_t(in.nh) * dv * 2u, 0xFF));
+            SlotStateView         sv_s{dst_s.view(), stride_b};
+            std::vector<uint16_t> out_s(size_t(in.R) * in.nh * dv);
+            for (uint32_t t = 0; t < in.R; ++t) {
+                DevBuf dsin1;
+                PROP_OK(dsin1.upload(dev, st, std::vector<int32_t>{(t == 0u && !in.nonzero_init) ? -1 : 0}));
+                const uint64_t qsz = uint64_t(in.nh) * dk * 2u;
+                const uint64_t ksz = uint64_t(in.nh) * in.hr * dk * 2u;
+                const uint64_t vsz = uint64_t(in.nh) * in.hr * dv * 2u;
+                const uint64_t dsz = uint64_t(in.nh) * 2u;
+                const uint64_t bsz = uint64_t(in.nh) * in.hr * 2u;
+                PROP_OK(launch_gdp_householder_step(st, dq.view(t * qsz, qsz), dk_b.view(t * ksz, ksz),
+                                                    dv_b.view(t * vsz, vsz), ddec.view(t * dsz, dsz),
+                                                    dbeta.view(t * bsz, bsz), dal.view(), ddt.view(), sv_s, dcu1.view(),
+                                                    dsin1.view(), dtot1.view(), do1.view(), 1u, 1u, in.nh, in.hr, dk,
+                                                    dv, 1e-6f));
+                std::vector<uint16_t> o1;
+                PROP_OK(do1.download(st, &o1, size_t(in.nh) * dv));
+                std::copy(o1.begin(), o1.end(), out_s.begin() + size_t(t) * in.nh * dv);
+            }
+            std::vector<float> st_s;
+            PROP_OK(dst_s.download(st, &st_s, size_t(rec_f)));
+            if (out_r != out_s || std::memcmp(st_r.data(), st_s.data(), size_t(rec_f) * 4u) != 0) {
+                if (why != nullptr) *why = "R-row GDP Householder != sequential 1-row (output or final state)";
+                return false;
+            }
+            return true;
+        },
+        [](const In& in) {
+            return "R=" + std::to_string(in.R) + " nh=" + std::to_string(in.nh) + " hr=" + std::to_string(in.hr);
+        });
+}
+
+// =====================================================================================================================
+// Property 2: Fused wide residual == unfused
+// =====================================================================================================================
+bool prop_wide_fused_eq_unfused(CudaDevice& dev, CudaStream& st, const Config& cfg) {
+    struct In {
+        uint32_t T = 3, D = 256, S = 3, num_reads = 2;
+        bool     has_write = true, has_extra = false, chain_prev = false;
+        uint64_t data_seed = 0;
+    };
+    return stator::prop::check<In>(
+        "wide_residual_fused_eq_unfused", cfg,
+        [](Rng& r) {
+            static const std::vector<uint32_t> kDs = {32u, 64u, 128u, 250u, 256u, 384u, 512u};
+            In in;
+            in.T          = static_cast<uint32_t>(r.range(1u, 8u));
+            in.D          = r.pick(kDs);
+            in.S          = static_cast<uint32_t>(r.range(1u, 4u));
+            in.has_write  = r.chance(3, 4);
+            in.num_reads  = in.has_write ? static_cast<uint32_t>(r.range(0u, 2u)) : static_cast<uint32_t>(r.range(1u, 2u));
+            in.has_extra  = in.has_write && r.chance(1, 2);
+            in.chain_prev = (in.num_reads == 2u) && r.chance(1, 2);
+            in.data_seed  = r.next_u64();
+            return in;
+        },
+        [&](const In& in, std::string* why) -> bool {
+            Rng        dr(in.data_seed);
+            const auto s_init = rand_bf16(dr, size_t(in.T) * in.S * in.D);
+            const auto upd    = rand_bf16(dr, size_t(in.T) * in.D);
+            const auto ext    = rand_bf16(dr, size_t(in.T) * in.D);
+            const auto wl     = rand_f32(dr, in.S);
+            const auto kl     = rand_f32(dr, in.S);
+            const auto rl0    = rand_f32(dr, in.S);
+            const auto rl1    = rand_f32(dr, in.S);
+            const auto nw0    = rand_bf16(dr, in.D, 0.5f, 1.5f);
+            const auto nw1    = rand_bf16(dr, in.D, 0.5f, 1.5f);
+
+            DevBuf ds_f, ds_u, dup, dex, dwl, dkl, drl0, drl1, dnw0, dnw1, do0_f, do1_f, do0_u, do1_u;
+            PROP_OK(ds_f.upload(dev, st, s_init));
+            PROP_OK(ds_u.upload(dev, st, s_init));
+            PROP_OK(dup.upload(dev, st, upd));
+            PROP_OK(dex.upload(dev, st, ext));
+            PROP_OK(dwl.upload(dev, st, wl));
+            PROP_OK(dkl.upload(dev, st, kl));
+            PROP_OK(drl0.upload(dev, st, rl0));
+            PROP_OK(drl1.upload(dev, st, rl1));
+            PROP_OK(dnw0.upload(dev, st, nw0));
+            PROP_OK(dnw1.upload(dev, st, nw1));
+            PROP_OK(do0_f.alloc_fill(dev, st, uint64_t(in.T) * in.D * 2u, 0xFF));
+            PROP_OK(do1_f.alloc_fill(dev, st, uint64_t(in.T) * in.D * 2u, 0xFF));
+            PROP_OK(do0_u.alloc_fill(dev, st, uint64_t(in.T) * in.D * 2u, 0xFF));
+            PROP_OK(do1_u.alloc_fill(dev, st, uint64_t(in.T) * in.D * 2u, 0xFF));
+
+            NcWideWrite wr{dup.view(), in.has_extra ? dex.view() : BufferView{}, dwl.view(), dkl.view(), 0.1f};
+            NcWideRead  rds[2] = {
+                {drl0.view(), dnw0.view(), do0_f.view(), false},
+                {in.chain_prev ? BufferView{} : drl1.view(), dnw1.view(), do1_f.view(), in.chain_prev},
+            };
+            PROP_OK(launch_wide_residual_fused(st, ds_f.view(), in.has_write ? &wr : nullptr,
+                                               in.num_reads > 0u ? rds : nullptr, in.num_reads, in.T, in.S, in.D,
+                                               1e-5f));
+
+            if (in.has_write) {
+                PROP_OK(launch_wide_residual_write(st, ds_u.view(), dup.view(),
+                                                   in.has_extra ? dex.view() : BufferView{}, dwl.view(), dkl.view(),
+                                                   0.1f, in.T, in.S, in.D));
+            }
+            if (in.num_reads >= 1u) {
+                PROP_OK(launch_wide_residual_read_rmsnorm(st, ds_u.view(), drl0.view(), dnw0.view(), do0_u.view(), in.T,
+                                                          in.S, in.D, 1e-5f));
+            }
+            if (in.num_reads == 2u) {
+                if (in.chain_prev) {
+                    PROP_OK(launch_rmsnorm_bf16(st, do0_u.view(), dnw1.view(), do1_u.view(), in.T, in.D, 1e-5f));
+                } else {
+                    PROP_OK(launch_wide_residual_read_rmsnorm(st, ds_u.view(), drl1.view(), dnw1.view(), do1_u.view(),
+                                                              in.T, in.S, in.D, 1e-5f));
+                }
+            }
+
+            std::vector<uint16_t> sf, su, o0f, o0u, o1f, o1u;
+            PROP_OK(ds_f.download(st, &sf, size_t(in.T) * in.S * in.D));
+            PROP_OK(ds_u.download(st, &su, size_t(in.T) * in.S * in.D));
+            if (sf != su) {
+                if (why != nullptr) *why = "updated streams bit mismatch";
+                return false;
+            }
+            if (in.num_reads >= 1u) {
+                PROP_OK(do0_f.download(st, &o0f, size_t(in.T) * in.D));
+                PROP_OK(do0_u.download(st, &o0u, size_t(in.T) * in.D));
+                if (o0f != o0u) {
+                    if (why != nullptr) *why = "read 0 bit mismatch";
+                    return false;
+                }
+            }
+            if (in.num_reads == 2u) {
+                PROP_OK(do1_f.download(st, &o1f, size_t(in.T) * in.D));
+                PROP_OK(do1_u.download(st, &o1u, size_t(in.T) * in.D));
+                if (!in.chain_prev || (in.D % 8u != 0u)) {
+                    if (o1f != o1u) {
+                        if (why != nullptr) *why = "read 1 bit mismatch";
+                        return false;
+                    }
+                } else {
+                    for (size_t i = 0; i < o1f.size(); ++i) {
+                        if (bf16_ulp(o1f[i], o1u[i]) > 1) {
+                            if (why != nullptr) *why = "chained read 1 > 1 BF16 ULP vs standalone rmsnorm";
+                            return false;
+                        }
+                    }
+                }
+            }
+            return true;
+        },
+        [](const In& in) {
+            return "T=" + std::to_string(in.T) + " D=" + std::to_string(in.D) + " S=" + std::to_string(in.S) +
+                   " w=" + std::to_string(in.has_write) + " ext=" + std::to_string(in.has_extra) +
+                   " nr=" + std::to_string(in.num_reads) + " chain=" + std::to_string(in.chain_prev);
+        });
+}
+
+// =====================================================================================================================
+// Property 3: Conv1D T >= 64 chunk-parallel == serial 1-by-1 (0-bit identical on output AND final conv state)
+// =====================================================================================================================
+bool prop_conv1d_parallel_eq_serial(CudaDevice& dev, CudaStream& st, const Config& cfg) {
+    struct In {
+        uint32_t             nseq = 2, qd = 32, kd = 64, vd = 32;
+        std::vector<uint32_t> lens;
+        uint64_t             data_seed = 0;
+    };
+    return stator::prop::check<In>(
+        "conv1d_parallel_eq_serial_1by1", cfg,
+        [](Rng& r) {
+            static const std::vector<uint32_t> kDs = {16u, 32u, 48u, 64u};
+            In in;
+            in.nseq = static_cast<uint32_t>(r.range(1u, 4u));
+            in.qd   = r.pick(kDs);
+            in.kd   = r.pick(kDs);
+            in.vd   = r.pick(kDs);
+            uint32_t tot = 0u;
+            in.lens.resize(in.nseq);
+            for (uint32_t s = 0; s < in.nseq; ++s) {
+                in.lens[s] = static_cast<uint32_t>(r.range(1u, 45u));
+                tot += in.lens[s];
+            }
+            if (tot < 64u) in.lens[0] += (64u - tot);
+            in.data_seed = r.next_u64();
+            return in;
+        },
+        [&](const In& in, std::string* why) -> bool {
+            Rng            dr(in.data_seed);
+            const uint32_t C = in.qd + in.kd + in.vd;
+            uint32_t       T = 0u;
+            std::vector<int32_t> cu = {0};
+            for (uint32_t l : in.lens) {
+                T += l;
+                cu.push_back(int32_t(T));
+            }
+            const auto in_qkv = rand_bf16(dr, size_t(T) * C, -1.0f, 1.0f);
+            const auto wq     = rand_bf16(dr, size_t(in.qd) * 4u, -0.5f, 0.5f);
+            const auto wk     = rand_bf16(dr, size_t(in.kd) * 4u, -0.5f, 0.5f);
+            const auto wv     = rand_bf16(dr, size_t(in.vd) * 4u, -0.5f, 0.5f);
+
+            const uint64_t        rec_e    = 3u * C;
+            const uint64_t        stride_b = ((rec_e * 2u + 15u) & ~uint64_t(15u));
+            const uint64_t        stride_e = stride_b / 2u;
+            std::vector<uint16_t> init_st(size_t(in.nseq * stride_e), 0u);
+            std::vector<int32_t>  seq_in(in.nseq);
+            std::vector<int32_t>  tok_out(T, -1);
+            for (uint32_t s = 0; s < in.nseq; ++s) {
+                const bool has_prior = dr.chance(1, 2);
+                seq_in[s]            = has_prior ? int32_t(s) : -1;
+                if (has_prior) {
+                    for (uint64_t i = 0; i < rec_e; ++i) init_st[size_t(s) * stride_e + i] = f2bf(unif(dr, -1.0f, 1.0f));
+                }
+                tok_out[size_t(cu[s + 1] - 1)] = int32_t(s);
+            }
+
+            DevBuf din, dwq, dwk, dwv, dcu, dsin, dtot, dst_p, doq_p, dok_p, dov_p;
+            PROP_OK(din.upload(dev, st, in_qkv));
+            PROP_OK(dwq.upload(dev, st, wq));
+            PROP_OK(dwk.upload(dev, st, wk));
+            PROP_OK(dwv.upload(dev, st, wv));
+            PROP_OK(dcu.upload(dev, st, cu));
+            PROP_OK(dsin.upload(dev, st, seq_in));
+            PROP_OK(dtot.upload(dev, st, tok_out));
+            PROP_OK(dst_p.upload(dev, st, init_st));
+            PROP_OK(doq_p.alloc_fill(dev, st, uint64_t(T) * in.qd * 2u, 0xFF));
+            PROP_OK(dok_p.alloc_fill(dev, st, uint64_t(T) * in.kd * 2u, 0xFF));
+            PROP_OK(dov_p.alloc_fill(dev, st, uint64_t(T) * in.vd * 2u, 0xFF));
+
+            SlotStateView sv_p{dst_p.view(), stride_b};
+            PROP_OK(launch_gdp_conv1d_silu_split(st, din.view(), dwq.view(), dwk.view(), dwv.view(), doq_p.view(),
+                                                 dok_p.view(), dov_p.view(), sv_p, dcu.view(), dsin.view(), dtot.view(),
+                                                 T, in.nseq, in.qd, in.kd, in.vd, 4u));
+            std::vector<uint16_t> pq, pk, pv, pst;
+            PROP_OK(doq_p.download(st, &pq, size_t(T) * in.qd));
+            PROP_OK(dok_p.download(st, &pk, size_t(T) * in.kd));
+            PROP_OK(dov_p.download(st, &pv, size_t(T) * in.vd));
+            PROP_OK(dst_p.download(st, &pst, init_st.size()));
+
+            // Serial 1-token-at-a-time per sequence
+            DevBuf dst_s, dcu1, doq1, dok1, dov1;
+            PROP_OK(dst_s.upload(dev, st, init_st));
+            PROP_OK(dcu1.upload(dev, st, std::vector<int32_t>{0, 1}));
+            PROP_OK(doq1.alloc_fill(dev, st, uint64_t(in.qd) * 2u, 0xFF));
+            PROP_OK(dok1.alloc_fill(dev, st, uint64_t(in.kd) * 2u, 0xFF));
+            PROP_OK(dov1.alloc_fill(dev, st, uint64_t(in.vd) * 2u, 0xFF));
+            SlotStateView         sv_s{dst_s.view(), stride_b};
+            std::vector<uint16_t> sq(size_t(T) * in.qd), sk(size_t(T) * in.kd), sv_o(size_t(T) * in.vd);
+            for (uint32_t s = 0; s < in.nseq; ++s) {
+                DevBuf dtot1;
+                PROP_OK(dtot1.upload(dev, st, std::vector<int32_t>{int32_t(s)}));
+                for (int32_t t = cu[s]; t < cu[s + 1]; ++t) {
+                    DevBuf dsin1;
+                    PROP_OK(dsin1.upload(dev, st, std::vector<int32_t>{(t == cu[s]) ? seq_in[s] : int32_t(s)}));
+                    PROP_OK(launch_gdp_conv1d_silu_split(st, din.view(uint64_t(t) * C * 2u, uint64_t(C) * 2u),
+                                                         dwq.view(), dwk.view(), dwv.view(), doq1.view(), dok1.view(),
+                                                         dov1.view(), sv_s, dcu1.view(), dsin1.view(), dtot1.view(), 1u,
+                                                         1u, in.qd, in.kd, in.vd, 4u));
+                    std::vector<uint16_t> tq, tk, tv;
+                    PROP_OK(doq1.download(st, &tq, in.qd));
+                    PROP_OK(dok1.download(st, &tk, in.kd));
+                    PROP_OK(dov1.download(st, &tv, in.vd));
+                    std::copy(tq.begin(), tq.end(), sq.begin() + size_t(t) * in.qd);
+                    std::copy(tk.begin(), tk.end(), sk.begin() + size_t(t) * in.kd);
+                    std::copy(tv.begin(), tv.end(), sv_o.begin() + size_t(t) * in.vd);
+                }
+            }
+            std::vector<uint16_t> sst;
+            PROP_OK(dst_s.download(st, &sst, init_st.size()));
+            if (pq != sq || pk != sk || pv != sv_o || pst != sst) {
+                if (why != nullptr) *why = "conv1d parallel(T>=64) != serial 1-by-1 (output or final state)";
+                return false;
+            }
+            return true;
+        },
+        [](const In& in) {
+            uint32_t T = 0;
+            for (uint32_t l : in.lens) T += l;
+            return "T=" + std::to_string(T) + " nseq=" + std::to_string(in.nseq) + " C=" +
+                   std::to_string(in.qd + in.kd + in.vd);
+        });
+}
+
+// =====================================================================================================================
+// Property 4: MXFP4 MoE small-dedup == SIMT (0-bit identical across randomized duplicate expert histograms, T=2..16)
+// =====================================================================================================================
+bool prop_moe_dedup_eq_simt(CudaDevice& dev, CudaStream& st, const Config& cfg) {
+    struct In {
+        uint32_t T = 4, E = 16, topk = 4, k_in = 64, n_inter = 64, skew_mode = 0;
+        uint64_t data_seed = 0;
+    };
+    return stator::prop::check<In>(
+        "mxfp4_moe_small_dedup_eq_simt", cfg,
+        [](Rng& r) {
+            static const std::vector<uint32_t> kDims = {64u, 128u, 256u};
+            In in;
+            in.T         = static_cast<uint32_t>(r.range(2u, 16u));
+            in.E         = static_cast<uint32_t>(r.range(4u, 32u));
+            in.topk      = static_cast<uint32_t>(r.range(1u, std::min<uint32_t>(6u, in.E)));
+            in.k_in      = r.pick(kDims);
+            in.n_inter   = r.pick(kDims);
+            in.skew_mode = static_cast<uint32_t>(r.below(3u)); // 0=hot single, 1=heavy collisions, 2=uniform + OOB
+            in.data_seed = r.next_u64();
+            return in;
+        },
+        [&](const In& in, std::string* why) -> bool {
+            Rng                  dr(in.data_seed);
+            std::vector<uint8_t> w1p, w1s, w2p, w2s;
+            rand_mxfp4_raw(dr, uint64_t(in.E) * in.n_inter, in.k_in, &w1p, &w1s);
+            rand_mxfp4_raw(dr, uint64_t(in.E) * in.k_in, in.n_inter, &w2p, &w2s);
+            const auto           x = rand_bf16(dr, size_t(in.T) * in.k_in, -0.5f, 0.5f);
+            std::vector<int32_t> ids(size_t(in.T) * in.topk);
+            std::vector<float>   wts(size_t(in.T) * in.topk);
+            const uint32_t       hot = static_cast<uint32_t>(dr.below(in.E));
+            for (uint32_t t = 0; t < in.T; ++t) {
+                for (uint32_t k = 0; k < in.topk; ++k) {
+                    int32_t e = 0;
+                    if (in.skew_mode == 0u) e = int32_t(hot);
+                    else if (in.skew_mode == 1u) e = int32_t(dr.below(std::min<uint32_t>(in.E, 3u)));
+                    else e = dr.chance(1, 10) ? -1 : int32_t(dr.below(in.E));
+                    ids[size_t(t) * in.topk + k] = e;
+                    wts[size_t(t) * in.topk + k] = unif(dr, 0.1f, 1.5f);
+                }
+            }
+            DevBuf dw1p, dw1s, dw2p, dw2s, dx, dids, dwts, dws, dded, do_s, do_d;
+            PROP_OK(dw1p.upload(dev, st, w1p));
+            PROP_OK(dw1s.upload(dev, st, w1s));
+            PROP_OK(dw2p.upload(dev, st, w2p));
+            PROP_OK(dw2s.upload(dev, st, w2s));
+            PROP_OK(dx.upload(dev, st, x));
+            PROP_OK(dids.upload(dev, st, ids));
+            PROP_OK(dwts.upload(dev, st, wts));
+            PROP_OK(dws.alloc(dev, nc_mxfp4_moe_workspace_bytes(in.T, in.topk, in.n_inter, in.k_in)));
+            PROP_OK(dded.alloc(dev, nc_mxfp4_moe_small_dedup_scratch_bytes(in.T, in.topk)));
+            PROP_OK(do_s.alloc_fill(dev, st, uint64_t(in.T) * in.k_in * 2u, 0xFF));
+            PROP_OK(do_d.alloc_fill(dev, st, uint64_t(in.T) * in.k_in * 2u, 0xFF));
+
+            PROP_OK(nc_mxfp4_moe_forward(st, dx.view(), dw1p.view(), dw1s.view(), dw2p.view(), dw2s.view(),
+                                         dids.view(), dwts.view(), dws.view(), do_s.view(), in.T, in.E, in.topk,
+                                         in.k_in, in.n_inter, 16.0f));
+            nc_set_moe_dedup_override_for_test(1);
+            const Status sd = nc_mxfp4_moe_small_dedup(st, dx.view(), dw1p.view(), dw1s.view(), dw2p.view(),
+                                                       dw2s.view(), dids.view(), dwts.view(), dws.view(), dded.view(),
+                                                       do_d.view(), in.T, in.E, in.topk, in.k_in, in.n_inter, 16.0f);
+            nc_set_moe_dedup_override_for_test(-1);
+            PROP_OK(sd);
+            std::vector<uint16_t> os, od;
+            PROP_OK(do_s.download(st, &os, size_t(in.T) * in.k_in));
+            PROP_OK(do_d.download(st, &od, size_t(in.T) * in.k_in));
+            if (os != od) {
+                if (why != nullptr) *why = "nc_mxfp4_moe_small_dedup != nc_mxfp4_moe_forward";
+                return false;
+            }
+            return true;
+        },
+        [](const In& in) {
+            return "T=" + std::to_string(in.T) + " E=" + std::to_string(in.E) + " topk=" + std::to_string(in.topk) +
+                   " skew=" + std::to_string(in.skew_mode);
+        });
+}
+
+// =====================================================================================================================
+// Property 5: Router top-K tie-break & weight normalization
+// =====================================================================================================================
+bool prop_router_invariants(CudaDevice& dev, CudaStream& st, const Config& cfg) {
+    struct In {
+        uint32_t T = 4, E = 64, topk = 8;
+        float    rscale         = 3.16f;
+        bool     bias_on_logits = false;
+        uint64_t data_seed      = 0;
+    };
+    return stator::prop::check<In>(
+        "router_topk_tiebreak_and_norm", cfg,
+        [](Rng& r) {
+            In in;
+            in.T              = static_cast<uint32_t>(r.range(1u, 8u));
+            in.E              = static_cast<uint32_t>(r.range(4u, 512u));
+            in.topk           = static_cast<uint32_t>(r.range(1u, std::min<uint32_t>(16u, in.E)));
+            in.rscale         = unif(r, 0.5f, 4.0f);
+            in.bias_on_logits = r.chance(1, 2);
+            in.data_seed      = r.next_u64();
+            return in;
+        },
+        [&](const In& in, std::string* why) -> bool {
+            Rng                dr(in.data_seed);
+            std::vector<float> lg(size_t(in.T) * in.E);
+            std::vector<float> bias = rand_f32(dr, in.E, -0.05f, 0.05f);
+            // Quantize logits/biases on half the trials so exact ties occur frequently!
+            const bool force_ties = dr.chance(1, 2);
+            if (force_ties) {
+                std::fill(bias.begin(), bias.end(), 0.0f);
+                for (float& v : lg) v = static_cast<float>(int32_t(dr.below(7u)) - 3);
+            } else {
+                lg = rand_f32(dr, size_t(in.T) * in.E, -3.0f, 3.0f);
+            }
+            DevBuf dlg, db, dids, dwts;
+            PROP_OK(dlg.upload(dev, st, lg));
+            PROP_OK(db.upload(dev, st, bias));
+            PROP_OK(dids.alloc_fill(dev, st, uint64_t(in.T) * in.topk * 4u, 0xFF));
+            PROP_OK(dwts.alloc_fill(dev, st, uint64_t(in.T) * in.topk * 4u, 0xFF));
+            PROP_OK(nc_moe_router_topk(st, dlg.view(), db.view(), dids.view(), dwts.view(), in.T, in.E, in.topk,
+                                       in.rscale, in.bias_on_logits));
+            std::vector<int32_t> gids;
+            std::vector<float>   gwts;
+            PROP_OK(dids.download(st, &gids, size_t(in.T) * in.topk));
+            PROP_OK(dwts.download(st, &gwts, size_t(in.T) * in.topk));
+
+            for (uint32_t t = 0; t < in.T; ++t) {
+                auto key_of = [&](uint32_t e) -> float {
+                    const float x = lg[size_t(t) * in.E + e];
+                    const float s = 1.0f / (1.0f + std::exp(-x));
+                    return (in.bias_on_logits ? x : s) + bias[e];
+                };
+                std::vector<uint8_t> seen(in.E, 0u);
+                double               wsum = 0.0;
+                for (uint32_t k = 0; k < in.topk; ++k) {
+                    const int32_t id = gids[size_t(t) * in.topk + k];
+                    if (id < 0 || id >= int32_t(in.E) || seen[size_t(id)] != 0u) {
+                        if (why != nullptr) *why = "invalid or duplicate expert id";
+                        return false;
+                    }
+                    seen[size_t(id)] = 1u;
+                    wsum += double(gwts[size_t(t) * in.topk + k]);
+                    if (k > 0u) {
+                        const int32_t prev = gids[size_t(t) * in.topk + k - 1u];
+                        const float   kp   = key_of(static_cast<uint32_t>(prev));
+                        const float   kc   = key_of(static_cast<uint32_t>(id));
+                        if (kp < kc - 1e-6f || (force_ties && kp == kc && prev > id)) {
+                            if (why != nullptr) *why = "router order / lower-id tie-break violated";
+                            return false;
+                        }
+                    }
+                }
+                if (std::abs(wsum - double(in.rscale)) > 1e-4 * double(in.rscale)) {
+                    if (why != nullptr) *why = "weight sum != routed_scale";
+                    return false;
+                }
+            }
+            return true;
+        },
+        [](const In& in) {
+            return "T=" + std::to_string(in.T) + " E=" + std::to_string(in.E) + " topk=" + std::to_string(in.topk) +
+                   " bias_logits=" + std::to_string(in.bias_on_logits);
+        });
+}
+
+// =====================================================================================================================
+// Property 6: Argmax NaN / -inf / exact tie-break
+// =====================================================================================================================
+bool prop_argmax_invariants(CudaDevice& dev, CudaStream& st, const Config& cfg) {
+    struct In {
+        uint32_t rows = 4, cols = 128, ld = 128;
+        uint64_t data_seed = 0;
+    };
+    return stator::prop::check<In>(
+        "argmax_nan_ninf_tiebreak", cfg,
+        [](Rng& r) {
+            In in;
+            in.rows      = static_cast<uint32_t>(r.range(1u, 8u));
+            in.cols      = static_cast<uint32_t>(r.range(1u, 1100u));
+            in.ld        = in.cols + static_cast<uint32_t>(r.below(17u));
+            in.data_seed = r.next_u64();
+            return in;
+        },
+        [&](const In& in, std::string* why) -> bool {
+            Rng                dr(in.data_seed);
+            const float        ninf = -std::numeric_limits<float>::infinity();
+            const float        qnan = std::numeric_limits<float>::quiet_NaN();
+            const float        snan = u2f(0x7FA00001u);
+            std::vector<float> lg(size_t(in.rows) * in.ld, 0.0f);
+            for (uint32_t r = 0; r < in.rows; ++r) {
+                const uint32_t mode = static_cast<uint32_t>(dr.below(4u));
+                for (uint32_t c = 0; c < in.cols; ++c) {
+                    if (mode == 0u) {
+                        lg[size_t(r) * in.ld + c] = dr.chance(1, 2) ? qnan : ninf; // all NaN/-inf
+                    } else if (mode == 1u) {
+                        lg[size_t(r) * in.ld + c] = static_cast<float>(int32_t(dr.below(5u)) - 2); // heavy ties
+                    } else {
+                        const uint32_t k = static_cast<uint32_t>(dr.below(10u));
+                        if (k == 0u) lg[size_t(r) * in.ld + c] = qnan;
+                        else if (k == 1u) lg[size_t(r) * in.ld + c] = snan;
+                        else if (k == 2u) lg[size_t(r) * in.ld + c] = ninf;
+                        else lg[size_t(r) * in.ld + c] = unif(dr, -10.0f, 10.0f);
+                    }
+                }
+                for (uint32_t c = in.cols; c < in.ld; ++c) lg[size_t(r) * in.ld + c] = 1e20f; // padding trap
+            }
+
+            DevBuf dlg, dids, dvals;
+            PROP_OK(dlg.upload(dev, st, lg));
+            PROP_OK(dids.alloc_fill(dev, st, uint64_t(in.rows) * 4u, 0xFF));
+            PROP_OK(dvals.alloc_fill(dev, st, uint64_t(in.rows) * 4u, 0xFF));
+            PROP_OK(launch_nc_argmax_f32(st, dlg.view(), in.rows, in.cols, in.ld, dids.view(), dvals.view()));
+            std::vector<int32_t> gids;
+            std::vector<float>   gvals;
+            PROP_OK(dids.download(st, &gids, in.rows));
+            PROP_OK(dvals.download(st, &gvals, in.rows));
+
+            for (uint32_t r = 0; r < in.rows; ++r) {
+                int32_t best_id  = 0;
+                float   best_val = ninf;
+                for (uint32_t c = 0; c < in.cols; ++c) {
+                    const float raw = lg[size_t(r) * in.ld + c];
+                    const float v   = std::isnan(raw) ? ninf : raw;
+                    if (v > best_val) {
+                        best_val = v;
+                        best_id  = int32_t(c);
+                    }
+                }
+                if (gids[r] != best_id || f2u(gvals[r]) != f2u(best_val)) {
+                    if (why != nullptr) {
+                        *why = "row " + std::to_string(r) + " got (" + std::to_string(gids[r]) + ", " +
+                               std::to_string(gvals[r]) + ") want (" + std::to_string(best_id) + ", " +
+                               std::to_string(best_val) + ")";
+                    }
+                    return false;
+                }
+            }
+            return true;
+        },
+        [](const In& in) {
+            return "rows=" + std::to_string(in.rows) + " cols=" + std::to_string(in.cols) +
+                   " ld=" + std::to_string(in.ld);
+        });
+}
+
+bool prop_fp8_quantize_nonfinite_and_zero(CudaDevice& dev, CudaStream& st, const Config& cfg) {
+    struct In {
+        uint32_t              rows = 0, cols = 0;
+        std::vector<uint16_t> w;
+        std::vector<uint8_t>  expect_zero;
+    };
+    return stator::prop::check<In>(
+        "fp8_quantize_rows_nonfinite_and_zero", cfg,
+        [](Rng& r) {
+            In in;
+            in.rows = 2u + static_cast<uint32_t>(r.below(8u));
+            in.cols = 16u * (1u + static_cast<uint32_t>(r.below(16u)));
+            in.w.resize(size_t(in.rows) * in.cols);
+            in.expect_zero.assign(in.rows, 0u);
+            for (uint32_t row = 0; row < in.rows; ++row) {
+                const uint32_t mode = static_cast<uint32_t>(r.below(5u));
+                if (mode == 0u) {
+                    // all-zero row (+0 / -0)
+                    for (uint32_t c = 0; c < in.cols; ++c) in.w[size_t(row) * in.cols + c] = (r.below(2u) ? 0x8000u : 0u);
+                    in.expect_zero[row] = 1u;
+                } else {
+                    for (uint32_t c = 0; c < in.cols; ++c) {
+                        in.w[size_t(row) * in.cols + c] = f2bf(unif(r, -4.0f, 4.0f));
+                    }
+                    if (mode == 1u || mode == 2u) {
+                        // inject NaN or +-Inf at a random column
+                        const uint32_t col = static_cast<uint32_t>(r.below(in.cols));
+                        in.w[size_t(row) * in.cols + col] = (mode == 1u) ? uint16_t(0x7FC0u) : uint16_t(0x7F80u);
+                        in.expect_zero[row] = 1u;
+                    }
+                }
+            }
+            return in;
+        },
+        [&](const In& in, std::string* why) -> bool {
+            DevBuf dw, dq, dsc;
+            PROP_OK(dw.upload(dev, st, in.w));
+            PROP_OK(dq.alloc_fill(dev, st, uint64_t(in.rows) * in.cols, 0xFF));
+            PROP_OK(dsc.alloc_fill(dev, st, uint64_t(in.rows) * 4u, 0xFF));
+            PROP_OK(launch_nc_fp8_quantize_rows(st, dw.view(), dq.view(), dsc.view(), in.rows, in.cols));
+            std::vector<uint8_t> gq;
+            std::vector<float>   gsc;
+            PROP_OK(dq.download(st, &gq, size_t(in.rows) * in.cols));
+            PROP_OK(dsc.download(st, &gsc, in.rows));
+            for (uint32_t row = 0; row < in.rows; ++row) {
+                if (in.expect_zero[row]) {
+                    if (gsc[row] != 0.0f) {
+                        if (why) *why = "non-finite/zero row had non-zero scale";
+                        return false;
+                    }
+                    for (uint32_t c = 0; c < in.cols; ++c) {
+                        if (gq[size_t(row) * in.cols + c] != 0u) {
+                            if (why) *why = "non-finite/zero row had non-zero q byte";
+                            return false;
+                        }
+                    }
+                } else {
+                    if (!(gsc[row] > 0.0f) || !std::isfinite(gsc[row])) {
+                        if (why) *why = "finite non-zero row had invalid scale";
+                        return false;
+                    }
+                }
+            }
+            return true;
+        },
+        [](const In& in) { return "rows=" + std::to_string(in.rows) + " cols=" + std::to_string(in.cols); });
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    const Config cfg = stator::prop::config_from_args(argc, argv, /*default_trials=*/24u);
+
+    int               dev_count = 0;
+    const cudaError_t derr      = cudaGetDeviceCount(&dev_count);
+    if (derr != cudaSuccess || dev_count <= 0) {
+        std::printf("SKIP: no CUDA device\n");
+        return 77;
+    }
+
+    std::unique_ptr<CudaDevice> dev;
+    if (!CudaDevice::create(&dev).ok() || !dev || dev->caps().sm_major == 0) {
+        std::printf("SKIP: no CUDA device\n");
+        return 77;
+    }
+    std::unique_ptr<CudaStream> st;
+    if (!CudaStream::create(*dev, &st).ok() || !st) {
+        std::fprintf(stderr, "FAIL: CudaStream::create failed\n");
+        return 1;
+    }
+
+    stator::prop::print_banner("prop_nc_kernels", cfg);
+    bool ok = true;
+    ok      = prop_gemv_rows_exact(*dev, *st, cfg) && ok;
+    ok      = prop_wide_rows_exact(*dev, *st, cfg) && ok;
+    ok      = prop_moe_rows_exact(*dev, *st, cfg) && ok;
+    ok      = prop_mqa_splitk_rows_exact(*dev, *st, cfg) && ok;
+    ok      = prop_gdp_hh_rows_exact(*dev, *st, cfg) && ok;
+    ok      = prop_wide_fused_eq_unfused(*dev, *st, cfg) && ok;
+    ok      = prop_conv1d_parallel_eq_serial(*dev, *st, cfg) && ok;
+    ok      = prop_moe_dedup_eq_simt(*dev, *st, cfg) && ok;
+    ok      = prop_router_invariants(*dev, *st, cfg) && ok;
+    ok      = prop_argmax_invariants(*dev, *st, cfg) && ok;
+    ok      = prop_fp8_quantize_nonfinite_and_zero(*dev, *st, cfg) && ok;
+    return ok ? 0 : 1;
+}

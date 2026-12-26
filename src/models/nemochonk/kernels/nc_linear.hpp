@@ -1,0 +1,154 @@
+#pragma once
+
+// src/models/nemochonk/kernels/nc_linear.hpp — NemoChonk trunk linear ops, FP8 E4M3FN quantize/dequant,
+// grouped multi-segment decode GEMV (M <= 16), BF16 residual add, device greedy argmax, and device-side MTP
+// draft chaining (sm_121a warp-32 CUDA).
+//
+// PURE C++20 (ZERO <cuda_runtime.h>, ZERO device code). Kernels live in nc_linear_exact.cu (IEEE-strict TU:
+// compiles without fast math, using explicit __f*_rn IEEE intrinsics).
+//
+// FP8 format: OCP E4M3FN (`cvt.rn.satfinite.e4m3x2.f32` / `cvt.rn.f16x2.e4m3x2` on sm_89+, exact software
+// fallback below): 1 sign, 4 exponent (bias 7), 3 mantissa, no infinities, 0x7F / 0xFF = NaN, max finite 448.
+// Weights are quantized per output row:
+//   scale[n] = amax_n / 448 (F32), q[n, k] = e4m3(clamp(w[n, k] * (448 / amax_n), +-448)) (RNE);
+//   amax_n == 0 (or non-finite) -> scale = 0, q = 0. Dequantized value = f32(q) * scale[n].
+//
+// Conventions: BF16 = raw uint16_t bit patterns (RNE on store, NaN -> quiet NaN); every launcher validates shapes,
+// sizes, and alignment on the host and returns Status::Err(InvalidArgument) instead of aborting; zero-size work
+// is a no-op returning Status::Ok(). All launchers are CUDA-Graph capturable (fixed grids from host-known shapes,
+// no host reads of device data, no allocations, zero host syncs).
+
+#include "stator/cuda_ctx.hpp"
+#include "stator/types.hpp"
+
+#include <cstdint>
+
+namespace stator::nemochonk {
+
+// ============================================================================
+// 1. Load-time per-row FP8 E4M3FN quantization & BF16 dequant
+// ============================================================================
+// w_bf16 [rows, cols] -> q_fp8 [rows, cols] U8 + scale_f32 [rows]. cols % 16 == 0; w 16 B, q 16 B, scale 4 B aligned.
+Status launch_nc_fp8_quantize_rows(CudaStream& stream, BufferView w_bf16, BufferView q_fp8, BufferView scale_f32,
+                                   uint32_t rows, uint32_t cols);
+
+// out_bf16[r, c] = bf16_rne(f32(q[r, c]) * scale[r]). cols % 16 == 0; q / out 16 B, scale 4 B aligned.
+Status launch_nc_fp8_dequant_bf16(CudaStream& stream, BufferView q_fp8, BufferView scale_f32, BufferView out_bf16,
+                                  uint32_t rows, uint32_t cols);
+
+// ============================================================================
+// 2. Grouped multi-segment decode GEMV (M <= 16, 0-bit rows-exact)
+// ============================================================================
+// One launch computes up to kNcGemvMaxSegs independent products over M activation rows:
+//   out_s[m, n] = sum_k W_s[n, k] * x_s[m, k] (* scale_s[n] for FP8 weights), FP32 accumulate,
+// stored BF16 (RNE) or F32 at out_s + m * ldc_s + n (so a segment can write a column slice of a wider row, e.g.
+// q | k | v of a packed qkv). Each segment may bring its own activation x_s [M, K_s] (BF16, row stride K_s);
+// otherwise it uses the launch's x / K.
+// A row of K_s is owned by L lanes (L = 32 if K_s >= 1536, 16 if K_s >= 512, else 8; a function of K_s only) in
+// 16-element chunks c = g, g + L, ... (fixed __fmaf_rn chain), then a fixed xor butterfly over the L lanes: the
+// arithmetic of one output element depends neither on M nor on the grouping / tiling, so R = 1 and R = 16 rows
+// are bit-identical.
+inline constexpr uint32_t kNcGemvMaxRows = 16u;
+inline constexpr uint32_t kNcGemvMaxSegs = 10u;
+
+struct NcGemvSeg {
+    BufferView w;              // FP8 [N, K] U8 (fp8 = true) or BF16 [N, K]
+    BufferView scale;          // F32 [N] (FP8 only)
+    BufferView out;            // BF16 / F32; must hold (M - 1) * ldc + N elements
+    uint32_t   n       = 0;
+    uint32_t   ldc     = 0;    // 0 => n
+    bool       fp8     = false;
+    bool       out_f32 = false;
+    BufferView x;              // optional per-segment activation [M, k] (invalid => the launch x)
+    uint32_t   k       = 0;    // per-segment K (0 => the launch K); % 16 == 0
+};
+
+// Requires 1 <= M <= 16, K % 16 == 0, 1 <= nseg <= kNcGemvMaxSegs; x / w 16 B aligned, out 2 B (BF16) / 4 B (F32).
+// The launch x may be invalid when every segment brings its own.
+Status launch_nc_gemv(CudaStream& stream, BufferView x_bf16, uint32_t M, uint32_t K, const NcGemvSeg* segs,
+                      uint32_t nseg);
+
+// Rollback & tuning knobs for the streamed software-pipelined GEMV variant (default on; STATOR_NO_NC_GEMV_W4=1
+// switches to the unpipelined legacy variant; 0-bit-diff by construction). Test overrides: -1 = env/default.
+bool     nc_gemv_w4_enabled() noexcept;
+void     nc_set_gemv_w4_override_for_test(int mode) noexcept;
+void     nc_set_gemv_w4_rw_override_for_test(int rw) noexcept;
+uint32_t nc_gemv_w4_rows_per_lane(uint32_t M, uint64_t total_rows, bool all_fp8) noexcept;
+
+// ============================================================================
+// 3. Residual adds (single-stream MTP layer)
+// ============================================================================
+// out[i] = bf16_rne(f32(a[i]) + (f32(b[i]) + f32(c[i])))   (c invalid: out[i] = bf16_rne(f32(a[i]) + f32(b[i])))
+// FP32, IEEE-strict, element-wise (out may alias a). uint4 path when n % 8 == 0 and every pointer is 16 B aligned.
+Status launch_nc_add_bf16(CudaStream& stream, BufferView a_bf16, BufferView b_bf16, BufferView c_bf16,
+                          BufferView out_bf16, uint64_t n);
+
+// ============================================================================
+// 4. Device greedy argmax
+// ============================================================================
+// Per row r < rows of logits_f32 [rows, ld] (first `cols` entries): (id, value) of the maximum with NaN treated as
+// -inf and the LOWEST index winning ties (an all -inf / NaN row returns id 0, value -inf). out_ids I32 [rows],
+// out_vals F32 [rows]. One 512-thread block per row.
+Status launch_nc_argmax_f32(CudaStream& stream, BufferView logits_f32, uint32_t rows, uint32_t cols, uint32_t ld,
+                            BufferView out_ids_i32, BufferView out_vals_f32);
+
+// ============================================================================
+// 5. Device-side MTP draft chaining
+// ============================================================================
+inline constexpr uint32_t kNcMtpChainMaxSeqs  = 64u;
+inline constexpr uint32_t kNcMtpChainMaxRanks = 2u;
+
+// Row-source code of one destination row (I32):
+//   code >= 0 -> row `code` of `hn` (trunk forward's normed hidden rows)
+//   code <  0 -> row `-code - 1` of `hnext` (previous MTP step's next-depth h)
+constexpr int32_t nc_mtp_src_hn(uint32_t row) noexcept { return static_cast<int32_t>(row); }
+constexpr int32_t nc_mtp_src_hnext(uint32_t row) noexcept { return -static_cast<int32_t>(row) - 1; }
+
+// dst[t, :] = source row of src_code[t] for t < rows (BF16 [*, dim] rows, bit-exact copy). A code whose row is >=
+// the source's row count (hn_rows / hnext_rows; an invalid source view counts as 0 rows) writes a ZERO row.
+// dst must not overlap hn / hnext / src_code. Requires dim > 0, rows <= 65536.
+Status launch_nc_mtp_gather_h(CudaStream& stream, BufferView hn_bf16, uint32_t hn_rows, BufferView hnext_bf16,
+                              uint32_t hnext_rows, BufferView src_code_i32, BufferView dst_bf16, uint32_t rows,
+                              uint32_t dim);
+
+// Writes this rank's per-row argmax candidates into the cross-rank exchange buffer xchg F32 [n_ranks][S][2]:
+//   xchg[rank][i] = (am_vals[i], float(vocab_begin + am_ids[i])), every other rank's slab = +0.0f.
+// One AllReduce (F32 in / out, n_ranks * S * 2 elements) then gives every rank every candidate EXACTLY
+// (x + 0 == x; ids < 2^24 are exact in F32). Requires 1 <= S <= 64, rank < n_ranks <= 2, vocab_begin < 2^24.
+Status launch_nc_mtp_argmax_pack(CudaStream& stream, BufferView am_ids_i32, BufferView am_vals_f32, uint32_t S,
+                                 uint32_t rank, uint32_t n_ranks, uint32_t vocab_begin, BufferView xchg_f32);
+
+// Chain advance between draft depth `depth` and `depth + 1`:
+//   gid[i]: merge of xchg[0..n_ranks-1][i] (lower rank wins ties, strict val_r > best) if xchg valid,
+//           else vocab_begin + am_ids[i].
+//   out_drafts[depth * S + i] = gid[i]                                           (always)
+//   if depth + 1 < chain_depth:
+//     tok_ids_next[i] = gid[i]
+//     last(i)         = depth == 0 ? cu_seqlens[i + 1] - 1 : i  (cu_seqlens invalid at depth 0 => i)
+//     tok_pos_next[i] = depth == 0 ? tok_pos[last(i)] + 1 : tok_pos_next[i] + 1
+//     hin[i, :]       = hnext[last(i), :]                       (bit-exact BF16 row copy)
+// At the final depth (depth == chain_depth - 1), only out_drafts is written.
+struct NcMtpChainArgs {
+    // Draft-id source.
+    BufferView am_ids;                // I32 [S] rank-local argmax ids (single-rank mode)
+    uint32_t   vocab_begin  = 0;      // single-rank mode: global id = vocab_begin + am_ids[i]
+    BufferView xchg;                  // F32 [n_ranks][S][2] all-reduced candidates (valid => merge mode)
+    uint32_t   n_ranks      = 1;      // merge mode: 1..2
+    // Outputs / state.
+    BufferView out_drafts;            // I32 [chain_depth * S]
+    BufferView tok_ids_next;          // I32 [S]   next chained step's token_ids
+    BufferView tok_pos;               // I32 [prev_rows] positions of the step just run (depth 0 only)
+    BufferView tok_pos_next;          // I32 [S]   next chained step's tok_pos
+    BufferView cu_seqlens;            // I32 [S + 1] of the step just run (depth 0 only; invalid => one row per seq)
+    BufferView hnext;                 // BF16 [prev_rows, dim]  mtp_hnext of the step just run
+    BufferView hin;                   // BF16 [S, dim]          mtp_hin of the next chained step
+    uint32_t   S            = 0;      // sequences (1..64)
+    uint32_t   dim          = 0;
+    uint32_t   prev_rows    = 0;      // rows (T) of the step just run (depth >= 1: S)
+    uint32_t   depth        = 0;      // draft depth just produced (0 .. chain_depth - 1)
+    uint32_t   chain_depth  = 1;      // total drafts per sequence (>= 1; out_drafts holds chain_depth * S)
+};
+
+Status launch_nc_mtp_chain_advance(CudaStream& stream, const NcMtpChainArgs& a);
+
+} // namespace stator::nemochonk

@@ -32,6 +32,7 @@ std::string_view armature_family_id(ModelFamily f) noexcept {
         case ModelFamily::Qwen4:       return armature::families::kQwen4;
         case ModelFamily::DeepSeekV41: return armature::families::kDeepSeekV41;
         case ModelFamily::MuseGlimmer: return armature::families::kMuseGlimmer;
+        case ModelFamily::NemoChonk:   return armature::families::kNemoChonk;
         case ModelFamily::Unknown:     return armature::families::kUnknown;
     }
     return armature::families::kUnknown;

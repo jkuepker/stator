@@ -14,6 +14,7 @@ namespace armature {
 namespace bpe {}
 namespace dsv41_tok {}
 namespace muse_glimmer_tok {}
+namespace nemochonk_tok {}
 namespace qwen4_tok {}
 namespace inkling2_tok {}
 } // namespace armature
@@ -23,6 +24,7 @@ namespace stator {
 namespace bpe              = armature::bpe;
 namespace dsv41_tok        = armature::dsv41_tok;
 namespace muse_glimmer_tok = armature::muse_glimmer_tok;
+namespace nemochonk_tok    = armature::nemochonk_tok;
 namespace qwen4_tok        = armature::qwen4_tok;
 namespace inkling2_tok     = armature::inkling2_tok;
 
@@ -47,6 +49,11 @@ using armature::create_deepseek_v41_reasoning_parser;
 using armature::load_muse_glimmer_tokenizer;
 using armature::create_muse_glimmer_chat_template;
 using armature::create_muse_glimmer_reasoning_parser;
+
+using armature::load_nemochonk_tokenizer;
+using armature::load_nemochonk_tokenizer_from_json;
+using armature::create_nemochonk_chat_template;
+using armature::create_nemochonk_reasoning_parser;
 
 namespace detail {
 using armature::detail::format_python_float;

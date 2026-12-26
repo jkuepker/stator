@@ -116,8 +116,10 @@ int main() {
     {
         const ModelBackend* ink = ModelRegistry::find(ModelFamily::Inkling2);
         const ModelBackend* qw  = ModelRegistry::find(ModelFamily::Qwen4);
+        const ModelBackend* nc  = ModelRegistry::find(ModelFamily::NemoChonk);
         CHECK(ink != nullptr);
         CHECK(qw != nullptr);
+        CHECK(nc != nullptr && nc->family() == ModelFamily::NemoChonk && nc->family_name() == "nemochonk");
         CHECK(ModelRegistry::find(ModelFamily::Unknown) == nullptr);
         CHECK(ModelRegistry::find(static_cast<ModelFamily>(99)) == nullptr);
         CHECK(ink == ModelRegistry::find(ModelFamily::Inkling2));

@@ -57,7 +57,7 @@ void print_usage(const char* argv0) {
         "\n"
         "Model & Runtime:\n"
         "  --model <path>              Path to packed .stator / .dynamo bundle (v1 or v2) (required)\n"
-        "  --family <f>                auto|inkling2|qwen4|deepseek_v41|muse_glimmer (default: auto = from bundle header)\n"
+        "  --family <f>                auto|inkling2|qwen4|deepseek_v41|muse_glimmer|nemochonk (default: auto = from bundle header)\n"
         "  --tokenizer-dir <path>      Tokenizer directory (default: family candidates next to the bundle, then HF cache)\n"
         "  --served-model-name <name>  Model ID reported on /v1/models (default: family default)\n"
         "  --quant <tier>              Weight tier label: native|p12|fp8|nvfp4|turbo (default: fp8)\n"
@@ -255,7 +255,7 @@ fs::path hf_hub_dir() {
 bool has_tokenizer_files(const fs::path& dir) {
     std::error_code ec;
     for (const char* rel : {"tiktoken/tokenizer.model", "tokenizer.model", "tiktoken.model",
-                            "tokenizer.json", "tokenizer-compat/tokenizer.json"}) {
+                            "tokenizer.json", "tokenizer-compat/tokenizer.json", "tekken.json"}) {
         if (fs::exists(dir / rel, ec)) return true;
     }
     return false;
@@ -359,8 +359,10 @@ int main(int argc, char** argv) {
                 forced_family = stator::ModelFamily::DeepSeekV41;
             } else if (val == "muse_glimmer" || val == "muse-glimmer") {
                 forced_family = stator::ModelFamily::MuseGlimmer;
+            } else if (val == "nemochonk" || val == "nemo_chonk" || val == "chonk") {
+                forced_family = stator::ModelFamily::NemoChonk;
             } else {
-                fmt::print(stderr, "Error: unknown --family (expected auto|inkling2|qwen4|deepseek_v41|muse_glimmer): {}\n", val);
+                fmt::print(stderr, "Error: unknown --family (expected auto|inkling2|qwen4|deepseek_v41|muse_glimmer|nemochonk): {}\n", val);
                 return 2;
             }
         } else if (flag == "--engram-path") {

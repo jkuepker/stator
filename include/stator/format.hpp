@@ -25,7 +25,7 @@ namespace stator {
 
 static_assert(sizeof(ModelFamily) == 2, "ModelFamily occupies header bytes 18..19");
 
-// STATOR01 numbering (DYNAMO01 differs for values >= 4): 4 = deepseek_v41, 5 = muse_glimmer.
+// STATOR01 numbering (DYNAMO01 differs for values >= 4): 4 = deepseek_v41, 5 = muse_glimmer, 6 = nemochonk.
 enum class TokenizerKind : uint8_t {
     Unknown              = 0,
     InklingTiktokenO200k = 1,
@@ -33,6 +33,7 @@ enum class TokenizerKind : uint8_t {
     Qwen4HfTokenizerJson = 3,
     DeepSeekV41HfJson    = 4,
     MuseGlimmerHfJson    = 5,
+    NemoChonkTekken      = 6,
 };
 
 using armature::format::kStatorMagic;

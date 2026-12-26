@@ -33,6 +33,7 @@ inline std::string tokenizer_kind_name(TokenizerKind kind) {
         case TokenizerKind::Qwen4HfTokenizerJson: return std::string(armature::tokenizers::kHfBpeQwen4);
         case TokenizerKind::DeepSeekV41HfJson:    return std::string(armature::tokenizers::kHfBpeDeepSeekV41);
         case TokenizerKind::MuseGlimmerHfJson:    return std::string(armature::tokenizers::kHfBpeMuseGlimmer);
+        case TokenizerKind::NemoChonkTekken:      return std::string(armature::tokenizers::kHfBpeNemoChonk);
         case TokenizerKind::Unknown:              return {};
     }
     return {};
@@ -44,6 +45,7 @@ inline TokenizerKind tokenizer_kind_from_name(std::string_view name) noexcept {
     if (name == armature::tokenizers::kHfBpeQwen4)       return TokenizerKind::Qwen4HfTokenizerJson;
     if (name == armature::tokenizers::kHfBpeDeepSeekV41) return TokenizerKind::DeepSeekV41HfJson;
     if (name == armature::tokenizers::kHfBpeMuseGlimmer) return TokenizerKind::MuseGlimmerHfJson;
+    if (name == armature::tokenizers::kHfBpeNemoChonk)   return TokenizerKind::NemoChonkTekken;
     return TokenizerKind::Unknown;
 }
 
