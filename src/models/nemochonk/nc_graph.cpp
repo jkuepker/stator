@@ -1499,7 +1499,12 @@ struct NemoChonkEngine::Impl {
                     if (sw.n_stops > 0u) {
                         std::memcpy(req.sampling.stop_token_ids.data(), payload.data() + off, sw.n_stops * 4u);
                     }
-                    (void)execute_request(req, nullptr);
+                    const Status st_f = execute_request(req, nullptr);
+                    if (!st_f.ok()) {
+                        std::fprintf(stderr, "[nemochonk rank %u] follower execute_request error: %s\n",
+                                     tp_rank, st_f.message.c_str());
+                        std::fflush(stderr);
+                    }
                 } else if (kind == TpCmdKind::Logprobs) {
                     std::vector<int32_t> ids(h.payload_len / 4u);
                     if (!ids.empty()) std::memcpy(ids.data(), payload.data(), ids.size() * 4u);
@@ -1558,11 +1563,16 @@ struct NemoChonkEngine::Impl {
                     (void)comm->broadcast_bytes(payload.data(), payload.size());
                 }
                 const Status st = execute_request(item.req, item.cb);
-                if (!st.ok() && item.cb) {
-                    TokenStreamEvent ev{};
-                    ev.finish_reason = FinishReason::Error;
-                    ev.error_message = st.message;
-                    item.cb(ev);
+                if (!st.ok()) {
+                    std::fprintf(stderr, "[nemochonk rank %u] execute_request error: %s\n",
+                                 tp_rank, st.message.c_str());
+                    std::fflush(stderr);
+                    if (item.cb) {
+                        TokenStreamEvent ev{};
+                        ev.finish_reason = FinishReason::Error;
+                        ev.error_message = st.message;
+                        item.cb(ev);
+                    }
                 }
             }
             {
