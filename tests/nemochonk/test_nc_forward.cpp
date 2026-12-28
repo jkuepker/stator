@@ -43,6 +43,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -225,6 +226,62 @@ int32_t argmax_row(const float* row, uint32_t V) {
     return best;
 }
 
+struct ScopedEnv {
+    std::string key;
+    std::string old_val;
+    bool        had_old = false;
+
+    ScopedEnv(const char* k, const char* v) : key(k) {
+        if (const char* cur = std::getenv(k); cur != nullptr) {
+            had_old = true;
+            old_val = cur;
+        }
+        if (v != nullptr) {
+            ::setenv(k, v, 1);
+        } else {
+            ::unsetenv(k);
+        }
+    }
+    ~ScopedEnv() {
+        if (had_old) {
+            ::setenv(key.c_str(), old_val.c_str(), 1);
+        } else {
+            ::unsetenv(key.c_str());
+        }
+    }
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+};
+
+struct DiffStats {
+    float    max_abs   = 0.0f;
+    float    rmse      = 0.0f;
+    double   cosine    = 0.0;
+    uint32_t nonfinite = 0u;
+};
+
+DiffStats compare_logits(const std::vector<float>& got, const std::vector<float>& ref) {
+    DiffStats s{};
+    const size_t n = std::min(got.size(), ref.size());
+    double sum_sq = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const float a = got[i], b = ref[i];
+        if (!std::isfinite(a) || !std::isfinite(b)) {
+            ++s.nonfinite;
+            continue;
+        }
+        const float d = std::abs(a - b);
+        if (d > s.max_abs) s.max_abs = d;
+        sum_sq += double(d) * double(d);
+        dot += double(a) * double(b);
+        na += double(a) * double(a);
+        nb += double(b) * double(b);
+    }
+    s.rmse   = (n > 0u) ? static_cast<float>(std::sqrt(sum_sq / double(n))) : 0.0f;
+    s.cosine = (na > 0.0 && nb > 0.0) ? (dot / std::sqrt(na * nb)) : 0.0;
+    return s;
+}
+
 EngineConfig make_cfg(const fs::path& bundle, bool cuda_graphs = true, SpecMode spec = SpecMode::Off,
                       uint32_t max_draft_k = 3u) {
     EngineConfig c;
@@ -292,11 +349,11 @@ bool run_request(Engine& eng, const std::vector<int32_t>& prompt, const Sampling
 }
 
 // =====================================================================================================================
-// 1. G1 Golden Logit Parity (prefill + decode) & TP=2 bundle metadata sanity
+// 1. G1 Golden Logit Parity (Bf16, Fp8, E32) & TP=2 bundle metadata sanity
 // =====================================================================================================================
 void test_golden_parity(const fs::path& fx, const std::vector<int32_t>& prompt_ids,
                         const std::vector<float>& golden_prefill, const std::vector<int32_t>& golden_decode) {
-    std::printf("\n[1] G1 Golden Logit Parity (prefill + decode) & TP=2 packed bundle validation\n");
+    std::printf("\n[1] G1 Golden Logit Parity (Bf16, Fp8, E32) & TP=2 packed bundle validation\n");
 
     // Verify packed TP=2 shards parse cleanly with expected bundle_tp_size / bundle_tp_rank
     for (uint32_t r = 0; r < 2u; ++r) {
@@ -309,152 +366,450 @@ void test_golden_parity(const fs::path& fx, const std::vector<int32_t>& prompt_i
         CHECK(c.bundle_tp_size == 2u && c.bundle_tp_rank == r && c.has_mtp && c.mtp_depth == 3u);
     }
 
-    std::unique_ptr<NemoChonkEngine> eng;
-    CHECK_OK(open_engine(make_cfg(fx / "tiny_tp1.stator", /*cuda_graphs=*/false), &eng));
-    if (!eng) return;
-
-    const uint32_t V = eng->config().vocab_size;
+    uint64_t bytes_bf16 = 0, bytes_fp8 = 0, bytes_e32 = 0;
     const uint32_t P = static_cast<uint32_t>(prompt_ids.size());
 
-    NcDebugOptions opts{};
-    opts.new_tokens           = static_cast<uint32_t>(golden_decode.size());
-    opts.keep_logits          = 1u;
-    opts.record_prompt_logits = 1u;
-    NcDebugResult res;
-    CHECK_OK(eng->debug_generate(prompt_ids, opts, &res));
+    std::string fp_bf16;  // fingerprints must be salted by weight tier (AGENTS.md 3.6)
+    std::string fp_fp8;
 
-    CHECK(res.prompt_logits.size() == size_t(P) * V);
-    CHECK(golden_prefill.size() == size_t(P) * V);
+    // 1a. BF16 mode (strict FP64 golden gate + rollback flag checks)
+    {
+        ScopedEnv e_no_q("STATOR_NO_NC_TRUNK_QUANT", nullptr);
+        ScopedEnv e_no_f("STATOR_NO_NC_TRUNK_FP8", nullptr);
+        ScopedEnv e_mode("STATOR_NC_TRUNK_QUANT", "bf16");
 
-    float    max_abs   = 0.0f;
-    uint32_t nonfinite = 0u;
-    uint32_t top1_ok   = 0u;
-    for (size_t i = 0; i < res.prompt_logits.size() && i < golden_prefill.size(); ++i) {
-        if (!std::isfinite(res.prompt_logits[i])) ++nonfinite;
-        max_abs = std::max(max_abs, std::abs(res.prompt_logits[i] - golden_prefill[i]));
+        std::unique_ptr<NemoChonkEngine> eng;
+        CHECK_OK(open_engine(make_cfg(fx / "tiny_tp1.stator", /*cuda_graphs=*/false), &eng));
+        if (!eng) return;
+        CHECK(eng->server_info().weight_tier == "bf16+mxfp4_g32");
+        CHECK(!eng->report().trunk_fp8 && eng->report().trunk_quant_mode == 0u);
+        bytes_bf16 = eng->report().weight_bytes;
+        fp_bf16    = eng->server_info().system_fingerprint;
+
+        const uint32_t V = eng->config().vocab_size;
+        NcDebugOptions opts{};
+        opts.new_tokens           = static_cast<uint32_t>(golden_decode.size());
+        opts.keep_logits          = 1u;
+        opts.record_prompt_logits = 1u;
+        NcDebugResult res;
+        CHECK_OK(eng->debug_generate(prompt_ids, opts, &res));
+
+        CHECK(res.prompt_logits.size() == size_t(P) * V);
+        CHECK(golden_prefill.size() == size_t(P) * V);
+
+        const DiffStats ds = compare_logits(res.prompt_logits, golden_prefill);
+        uint32_t top1_ok = 0u;
+        for (uint32_t t = 0; t < P && (t + 1u) * V <= res.prompt_logits.size(); ++t) {
+            if (argmax_row(&res.prompt_logits[size_t(t) * V], V) ==
+                argmax_row(&golden_prefill[size_t(t) * V], V)) {
+                ++top1_ok;
+            }
+        }
+        std::printf("  [golden bf16] P=%u V=%u max_abs=%.4e rmse=%.4e cos=%.6f nonfinite=%u top1=%u/%u\n", P, V,
+                    ds.max_abs, ds.rmse, ds.cosine, ds.nonfinite, top1_ok, P);
+        CHECK(ds.nonfinite == 0u);
+        CHECK(ds.max_abs < 2e-2f);
+        CHECK(top1_ok == P);
+        CHECK(res.tokens == golden_decode);
     }
-    for (uint32_t t = 0; t < P && (t + 1u) * V <= res.prompt_logits.size(); ++t) {
-        const int32_t got  = argmax_row(&res.prompt_logits[size_t(t) * V], V);
-        const int32_t want = argmax_row(&golden_prefill[size_t(t) * V], V);
-        if (got == want) ++top1_ok;
-    }
-    std::printf("  [golden prefill] P=%u V=%u max_abs=%.4e nonfinite=%u top1=%u/%u\n", P, V, max_abs, nonfinite,
-                top1_ok, P);
-    CHECK(nonfinite == 0u);
-    CHECK(max_abs < 2e-2f);
-    CHECK(top1_ok == P);
 
-    std::printf("  [golden decode]  got=%zu want=%zu match=%s\n", res.tokens.size(), golden_decode.size(),
-                res.tokens == golden_decode ? "YES" : "NO");
-    CHECK(res.tokens == golden_decode);
+    // 1b. Rollback flags STATOR_NO_NC_TRUNK_QUANT=1 and STATOR_NO_NC_TRUNK_FP8=1 both force Bf16
+    for (const char* rb : {"STATOR_NO_NC_TRUNK_QUANT", "STATOR_NO_NC_TRUNK_FP8"}) {
+        ScopedEnv e_m("STATOR_NC_TRUNK_QUANT", "e32");
+        ScopedEnv e_rb(rb, "1");
+        std::unique_ptr<NemoChonkEngine> eng;
+        CHECK_OK(open_engine(make_cfg(fx / "tiny_tp1.stator", /*cuda_graphs=*/false), &eng));
+        if (eng) {
+            CHECK(eng->server_info().weight_tier == "bf16+mxfp4_g32");
+            CHECK(!eng->report().trunk_fp8 && eng->report().trunk_quant_mode == 0u);
+        }
+    }
+
+    // 1c. FP8 mode
+    {
+        ScopedEnv e_no_q("STATOR_NO_NC_TRUNK_QUANT", nullptr);
+        ScopedEnv e_no_f("STATOR_NO_NC_TRUNK_FP8", nullptr);
+        ScopedEnv e_mode("STATOR_NC_TRUNK_QUANT", "fp8");
+
+        std::unique_ptr<NemoChonkEngine> eng;
+        CHECK_OK(open_engine(make_cfg(fx / "tiny_tp1.stator", /*cuda_graphs=*/false), &eng));
+        if (!eng) return;
+        CHECK(eng->server_info().weight_tier == "fp8+mxfp4_g32");
+        CHECK(eng->report().trunk_fp8 && eng->report().trunk_quant_mode == 1u);
+        bytes_fp8 = eng->report().weight_bytes;
+        fp_fp8    = eng->server_info().system_fingerprint;
+        CHECK(bytes_fp8 < bytes_bf16);
+
+        const uint32_t V = eng->config().vocab_size;
+        NcDebugOptions opts{};
+        opts.new_tokens           = static_cast<uint32_t>(golden_decode.size());
+        opts.record_prompt_logits = 1u;
+        NcDebugResult res;
+        CHECK_OK(eng->debug_generate(prompt_ids, opts, &res));
+        const DiffStats ds = compare_logits(res.prompt_logits, golden_prefill);
+        uint32_t top1_ok = 0u;
+        for (uint32_t t = 0; t < P && (t + 1u) * V <= res.prompt_logits.size(); ++t) {
+            if (argmax_row(&res.prompt_logits[size_t(t) * V], V) ==
+                argmax_row(&golden_prefill[size_t(t) * V], V)) {
+                ++top1_ok;
+            }
+        }
+        std::printf("  [golden fp8]  P=%u V=%u max_abs=%.4e rmse=%.4e cos=%.6f nonfinite=%u top1=%u/%u\n", P, V,
+                    ds.max_abs, ds.rmse, ds.cosine, ds.nonfinite, top1_ok, P);
+        CHECK(ds.nonfinite == 0u);
+        CHECK(ds.rmse < 0.25f && ds.max_abs < 1.0f && ds.cosine > 0.95);
+    }
+
+    // 1d. Default E32 mode (STATOR_NC_TRUNK_QUANT unset -> E32!)
+    {
+        ScopedEnv e_no_q("STATOR_NO_NC_TRUNK_QUANT", nullptr);
+        ScopedEnv e_no_f("STATOR_NO_NC_TRUNK_FP8", nullptr);
+        ScopedEnv e_mode("STATOR_NC_TRUNK_QUANT", nullptr);
+
+        std::unique_ptr<NemoChonkEngine> eng;
+        CHECK_OK(open_engine(make_cfg(fx / "tiny_tp1.stator", /*cuda_graphs=*/false), &eng));
+        if (!eng) return;
+        CHECK(eng->server_info().weight_tier == "e32+mxfp4_g32");
+        CHECK(eng->report().trunk_fp8 && eng->report().trunk_quant_mode == 2u);
+        bytes_e32 = eng->report().weight_bytes;
+        CHECK(eng->server_info().system_fingerprint != fp_bf16);
+        CHECK(eng->server_info().system_fingerprint != fp_fp8);
+        CHECK(fp_bf16 != fp_fp8);
+        CHECK(bytes_e32 < bytes_fp8);
+
+        const uint32_t V = eng->config().vocab_size;
+        NcDebugOptions opts{};
+        opts.new_tokens           = static_cast<uint32_t>(golden_decode.size());
+        opts.record_prompt_logits = 1u;
+        NcDebugResult res;
+        CHECK_OK(eng->debug_generate(prompt_ids, opts, &res));
+        const DiffStats ds = compare_logits(res.prompt_logits, golden_prefill);
+        uint32_t top1_ok = 0u;
+        for (uint32_t t = 0; t < P && (t + 1u) * V <= res.prompt_logits.size(); ++t) {
+            if (argmax_row(&res.prompt_logits[size_t(t) * V], V) ==
+                argmax_row(&golden_prefill[size_t(t) * V], V)) {
+                ++top1_ok;
+            }
+        }
+        std::printf("  [golden e32]  P=%u V=%u max_abs=%.4e rmse=%.4e cos=%.6f nonfinite=%u top1=%u/%u "
+                    "bytes=(bf16:%llu fp8:%llu e32:%llu)\n",
+                    P, V, ds.max_abs, ds.rmse, ds.cosine, ds.nonfinite, top1_ok, P,
+                    static_cast<unsigned long long>(bytes_bf16), static_cast<unsigned long long>(bytes_fp8),
+                    static_cast<unsigned long long>(bytes_e32));
+        CHECK(ds.nonfinite == 0u);
+        CHECK(ds.rmse < 0.50f && ds.max_abs < 2.0f && ds.cosine > 0.93);
+    }
 }
 
 // =====================================================================================================================
-// 2. Prefill == Token-by-Token Decode
+// 2. Prefill (chunk=4 & chunk=24 > kNcGemvMaxRows) == Token-by-Token Decode across Bf16 / Fp8 / E32
 // =====================================================================================================================
 void test_prefill_vs_token_by_token(const fs::path& fx, const std::vector<int32_t>& prompt_ids) {
-    std::printf("\n[2] Prefill (chunk=4) == Token-by-Token Decode\n");
-    std::unique_ptr<NemoChonkEngine> eng;
-    CHECK_OK(open_engine(make_cfg(fx / "tiny_tp1.stator", /*cuda_graphs=*/false), &eng));
-    if (!eng) return;
+    std::printf("\n[2] Prefill (chunk=4 & chunk=24 dequant-GEMM) == Token-by-Token Decode (Bf16, Fp8, E32)\n");
+    for (const char* mode : {"bf16", "fp8", "e32"}) {
+        ScopedEnv e_no_q("STATOR_NO_NC_TRUNK_QUANT", nullptr);
+        ScopedEnv e_no_f("STATOR_NO_NC_TRUNK_FP8", nullptr);
+        ScopedEnv e_mode("STATOR_NC_TRUNK_QUANT", mode);
 
-    NcDebugOptions o_chunk{};
-    o_chunk.prefill_chunk        = 4u;
-    o_chunk.new_tokens           = 8u;
-    o_chunk.record_prompt_logits = 1u;
-    NcDebugResult r_chunk;
-    CHECK_OK(eng->debug_generate(prompt_ids, o_chunk, &r_chunk));
+        std::unique_ptr<NemoChonkEngine> eng;
+        CHECK_OK(open_engine(make_cfg(fx / "tiny_tp1.stator", /*cuda_graphs=*/false), &eng));
+        if (!eng) return;
 
-    NcDebugOptions o_tok{};
-    o_tok.token_by_token       = 1u;
-    o_tok.new_tokens           = 8u;
-    o_tok.record_prompt_logits = 1u;
-    NcDebugResult r_tok;
-    CHECK_OK(eng->debug_generate(prompt_ids, o_tok, &r_tok));
+        NcDebugOptions o_tok{};
+        o_tok.token_by_token       = 1u;
+        o_tok.new_tokens           = 8u;
+        o_tok.record_prompt_logits = 1u;
+        NcDebugResult r_tok;
+        CHECK_OK(eng->debug_generate(prompt_ids, o_tok, &r_tok));
 
-    CHECK(r_chunk.prompt_logits.size() == r_tok.prompt_logits.size());
-    float    max_abs   = 0.0f;
-    uint32_t nonfinite = 0u;
-    for (size_t i = 0; i < r_chunk.prompt_logits.size() && i < r_tok.prompt_logits.size(); ++i) {
-        if (!std::isfinite(r_chunk.prompt_logits[i]) || !std::isfinite(r_tok.prompt_logits[i])) ++nonfinite;
-        max_abs = std::max(max_abs, std::abs(r_chunk.prompt_logits[i] - r_tok.prompt_logits[i]));
+        for (uint32_t chunk : {4u, 24u}) {
+            NcDebugOptions o_chunk{};
+            o_chunk.prefill_chunk        = chunk;
+            o_chunk.new_tokens           = 8u;
+            o_chunk.record_prompt_logits = 1u;
+            NcDebugResult r_chunk;
+            CHECK_OK(eng->debug_generate(prompt_ids, o_chunk, &r_chunk));
+
+            CHECK(r_chunk.prompt_logits.size() == r_tok.prompt_logits.size());
+            const DiffStats ds = compare_logits(r_chunk.prompt_logits, r_tok.prompt_logits);
+            const uint32_t  V  = eng->config().vocab_size;
+            const uint32_t  P  = static_cast<uint32_t>(prompt_ids.size());
+            uint32_t        hi_rows = 0u;
+            for (uint32_t t = 0; t < P; ++t) {
+                float rmax = 0.0f;
+                for (uint32_t v = 0; v < V; ++v) {
+                    const float d = std::abs(r_chunk.prompt_logits[size_t(t) * V + v] -
+                                             r_tok.prompt_logits[size_t(t) * V + v]);
+                    if (d > rmax) rmax = d;
+                }
+                if (rmax > 3e-2f) ++hi_rows;
+            }
+            std::printf("  [%s chunk=%2u vs 1-by-1] max_abs=%.4e rmse=%.4e cos=%.6f hi_rows=%u/%u nonfinite=%u tokens_match=%s\n",
+                        mode, chunk, ds.max_abs, ds.rmse, ds.cosine, hi_rows, P, ds.nonfinite,
+                        r_chunk.tokens == r_tok.tokens ? "YES" : "NO");
+            CHECK(ds.nonfinite == 0u);
+            if (chunk == 4u) {
+                CHECK(ds.max_abs == 0.0f);
+                CHECK(r_chunk.tokens == r_tok.tokens);
+            } else if (std::strcmp(mode, "bf16") == 0) {
+                CHECK(ds.max_abs < 3e-2f);
+            } else {
+                // M > 16 prefill uses BF16-dequantized weights + cuBLASLt vs FP32 dequant in decode GEMV, so
+                // a single token near a MoE router tie can shift while overall cosine remains > 0.995.
+                CHECK(ds.cosine > 0.995 && ds.rmse < 0.10f);
+                CHECK(r_chunk.tokens == r_tok.tokens);
+            }
+        }
     }
-    std::printf("  [chunk=4 vs 1-by-1] max_abs=%.4e nonfinite=%u tokens_match=%s\n", max_abs, nonfinite,
-                r_chunk.tokens == r_tok.tokens ? "YES" : "NO");
-    CHECK(nonfinite == 0u);
-    CHECK(max_abs < 2e-2f);
-    CHECK(r_chunk.tokens == r_tok.tokens);
 }
 
 // =====================================================================================================================
-// 3. CUDA Graph == Eager (0-bit identical)
+// 3. CUDA Graph == Eager (0-bit identical) in Bf16 and E32
 // =====================================================================================================================
 void test_cuda_graph_vs_eager(const fs::path& fx, const std::vector<int32_t>& prompt_ids) {
-    std::printf("\n[3] CUDA Graph == Eager (0-bit identical)\n");
-    std::unique_ptr<NemoChonkEngine> eng_g, eng_e;
-    CHECK_OK(open_engine(make_cfg(fx / "tiny_tp1.stator", /*cuda_graphs=*/true), &eng_g));
-    CHECK_OK(open_engine(make_cfg(fx / "tiny_tp1.stator", /*cuda_graphs=*/false), &eng_e));
-    if (!eng_g || !eng_e) return;
+    std::printf("\n[3] CUDA Graph == Eager (0-bit identical, Bf16 & E32)\n");
+    for (const char* mode : {"bf16", "e32"}) {
+        ScopedEnv e_no_q("STATOR_NO_NC_TRUNK_QUANT", nullptr);
+        ScopedEnv e_no_f("STATOR_NO_NC_TRUNK_FP8", nullptr);
+        ScopedEnv e_mode("STATOR_NC_TRUNK_QUANT", mode);
 
-    const bool env_no_graphs =
-        (std::getenv("STATOR_NO_NC_CUDA_GRAPHS") != nullptr &&
-         std::strcmp(std::getenv("STATOR_NO_NC_CUDA_GRAPHS"), "1") == 0);
-    CHECK(eng_g->server_info().cuda_graphs_on == !env_no_graphs);
-    CHECK(!eng_e->server_info().cuda_graphs_on);
+        std::unique_ptr<NemoChonkEngine> eng_g, eng_e;
+        CHECK_OK(open_engine(make_cfg(fx / "tiny_tp1.stator", /*cuda_graphs=*/true), &eng_g));
+        CHECK_OK(open_engine(make_cfg(fx / "tiny_tp1.stator", /*cuda_graphs=*/false), &eng_e));
+        if (!eng_g || !eng_e) return;
 
-    NcDebugOptions opts{};
-    opts.new_tokens  = 8u;
-    opts.keep_logits = 1u;
-    NcDebugResult rg, re;
-    CHECK_OK(eng_g->debug_generate(prompt_ids, opts, &rg));
-    CHECK_OK(eng_e->debug_generate(prompt_ids, opts, &re));
+        const bool env_no_graphs =
+            (std::getenv("STATOR_NO_NC_CUDA_GRAPHS") != nullptr &&
+             std::strcmp(std::getenv("STATOR_NO_NC_CUDA_GRAPHS"), "1") == 0);
+        CHECK(eng_g->server_info().cuda_graphs_on == !env_no_graphs);
+        CHECK(!eng_e->server_info().cuda_graphs_on);
 
-    const size_t bd = bit_diff(rg.first_logits, re.first_logits);
-    std::printf("  [graph vs eager] cuda_graphs_on=(%d,%d) tokens_match=%s first_logits_bit_diff=%zu\n",
-                int(eng_g->server_info().cuda_graphs_on), int(eng_e->server_info().cuda_graphs_on),
-                rg.tokens == re.tokens ? "YES" : "NO", bd);
-    CHECK(rg.tokens == re.tokens);
-    CHECK(!rg.first_logits.empty() && bd == 0u);
+        NcDebugOptions opts{};
+        opts.new_tokens  = 8u;
+        opts.keep_logits = 1u;
+        NcDebugResult rg, re;
+        CHECK_OK(eng_g->debug_generate(prompt_ids, opts, &rg));
+        CHECK_OK(eng_e->debug_generate(prompt_ids, opts, &re));
+
+        const size_t bd = bit_diff(rg.first_logits, re.first_logits);
+        std::printf("  [%s graph vs eager] cuda_graphs_on=(%d,%d) tokens_match=%s first_logits_bit_diff=%zu\n", mode,
+                    int(eng_g->server_info().cuda_graphs_on), int(eng_e->server_info().cuda_graphs_on),
+                    rg.tokens == re.tokens ? "YES" : "NO", bd);
+        CHECK(rg.tokens == re.tokens);
+        CHECK(!rg.first_logits.empty() && bd == 0u);
+    }
 }
 
 // =====================================================================================================================
-// 4. G1 T=0 Speculative MTP Parity (0-bit identical)
+// 4. G1 T=0 Speculative MTP Parity, Fused MTP CUDA Graph == Eager, and STATOR_NO_NC_MTP_CHAIN == Chained
 // =====================================================================================================================
 void test_mtp_spec_parity(const fs::path& fx, const std::vector<int32_t>& prompt_ids) {
-    std::printf("\n[4] G1 T=0 Speculative MTP Parity (SpecMode::Off == SpecMode::Mtp)\n");
-    std::unique_ptr<NemoChonkEngine> off, on;
-    CHECK_OK(open_engine(make_cfg(fx / "tiny_tp1.stator", /*cuda_graphs=*/true, SpecMode::Off, 0u), &off));
-    CHECK_OK(open_engine(make_cfg(fx / "tiny_tp1.stator", /*cuda_graphs=*/true, SpecMode::Mtp, 3u), &on));
-    if (!off || !on) return;
+    std::printf("\n[4] G1 T=0 MTP Parity (Bf16, Fp8, E32) + Fused MTP Graph & MTP Chain Rollback\n");
+    for (const char* mode : {"bf16", "fp8", "e32"}) {
+        ScopedEnv e_no_q("STATOR_NO_NC_TRUNK_QUANT", nullptr);
+        ScopedEnv e_no_f("STATOR_NO_NC_TRUNK_FP8", nullptr);
+        ScopedEnv e_no_mg("STATOR_NO_NC_MTP_GRAPH", nullptr);
+        ScopedEnv e_no_mc("STATOR_NO_NC_MTP_CHAIN", nullptr);
+        ScopedEnv e_mode("STATOR_NC_TRUNK_QUANT", mode);
 
-    NcDebugOptions o_off{};
-    o_off.new_tokens = 12u;
-    o_off.use_spec   = 0u;
-    NcDebugResult r_off;
-    CHECK_OK(off->debug_generate(prompt_ids, o_off, &r_off));
+        std::unique_ptr<NemoChonkEngine> off, on_graph;
+        CHECK_OK(open_engine(make_cfg(fx / "tiny_tp1.stator", /*cuda_graphs=*/true, SpecMode::Off, 0u), &off));
+        CHECK_OK(open_engine(make_cfg(fx / "tiny_tp1.stator", /*cuda_graphs=*/true, SpecMode::Mtp, 3u), &on_graph));
+        if (!off || !on_graph) return;
 
-    NcDebugOptions o_on{};
-    o_on.new_tokens = 12u;
-    o_on.use_spec   = 1u;
-    NcDebugResult r_on;
-    CHECK_OK(on->debug_generate(prompt_ids, o_on, &r_on));
+        NcDebugOptions o_off{};
+        o_off.new_tokens = 12u;
+        o_off.use_spec   = 0u;
+        NcDebugResult r_off;
+        CHECK_OK(off->debug_generate(prompt_ids, o_off, &r_off));
 
-    std::printf("  [T=0 MTP] tokens_match=%s drafts=%llu draft_tokens=%llu accepted=%llu\n",
-                r_off.tokens == r_on.tokens ? "YES" : "NO",
-                static_cast<unsigned long long>(r_on.spec_drafts),
-                static_cast<unsigned long long>(r_on.spec_draft_tokens),
-                static_cast<unsigned long long>(r_on.spec_accepted));
-    CHECK(r_off.tokens.size() == 12u && r_off.tokens == r_on.tokens);
-    CHECK(r_on.spec_drafts > 0u);
-    CHECK(r_on.spec_draft_tokens > 0u);
+        NcDebugOptions o_on{};
+        o_on.new_tokens = 12u;
+        o_on.use_spec   = 1u;
+        NcDebugResult r_graph;
+        CHECK_OK(on_graph->debug_generate(prompt_ids, o_on, &r_graph));
+        const NcEngineReport rep_graph = on_graph->report();
+
+        std::printf("  [T=0 MTP %s] tokens_match=%s drafts=%llu draft_tokens=%llu accepted=%llu graphs=%llu/%llu\n",
+                    mode, r_off.tokens == r_graph.tokens ? "YES" : "NO",
+                    static_cast<unsigned long long>(r_graph.spec_drafts),
+                    static_cast<unsigned long long>(r_graph.spec_draft_tokens),
+                    static_cast<unsigned long long>(r_graph.spec_accepted),
+                    static_cast<unsigned long long>(rep_graph.graph_captures),
+                    static_cast<unsigned long long>(rep_graph.graph_launches));
+        CHECK(r_off.tokens.size() == 12u && r_off.tokens == r_graph.tokens);
+        CHECK(r_graph.spec_drafts > 0u && r_graph.spec_draft_tokens > 0u);
+
+        // Fused MTP CUDA Graph == Eager (STATOR_NO_NC_MTP_GRAPH=1) 0-bit identical
+        {
+            ScopedEnv e_eager("STATOR_NO_NC_MTP_GRAPH", "1");
+            std::unique_ptr<NemoChonkEngine> on_eager;
+            CHECK_OK(open_engine(make_cfg(fx / "tiny_tp1.stator", /*cuda_graphs=*/true, SpecMode::Mtp, 3u), &on_eager));
+            if (on_eager) {
+                NcDebugResult r_eager;
+                CHECK_OK(on_eager->debug_generate(prompt_ids, o_on, &r_eager));
+                const NcEngineReport rep_eager = on_eager->report();
+                std::printf("  [MTP graph vs eager %s] tokens_match=%s drafts=(%llu,%llu) accepted=(%llu,%llu) "
+                            "captures=(%llu,%llu)\n",
+                            mode, r_graph.tokens == r_eager.tokens ? "YES" : "NO",
+                            static_cast<unsigned long long>(r_graph.spec_drafts),
+                            static_cast<unsigned long long>(r_eager.spec_drafts),
+                            static_cast<unsigned long long>(r_graph.spec_accepted),
+                            static_cast<unsigned long long>(r_eager.spec_accepted),
+                            static_cast<unsigned long long>(rep_graph.graph_captures),
+                            static_cast<unsigned long long>(rep_eager.graph_captures));
+                CHECK(r_graph.tokens == r_eager.tokens);
+                CHECK(r_graph.spec_drafts == r_eager.spec_drafts);
+                CHECK(r_graph.spec_draft_tokens == r_eager.spec_draft_tokens);
+                CHECK(r_graph.spec_accepted == r_eager.spec_accepted);
+                if (rep_graph.cuda_graphs_on) {
+                    CHECK(rep_graph.graph_captures > rep_eager.graph_captures);
+                }
+            }
+        }
+
+        // STATOR_NO_NC_MTP_CHAIN=1 == chained 0-bit identical
+        {
+            ScopedEnv e_nochain("STATOR_NO_NC_MTP_CHAIN", "1");
+            std::unique_ptr<NemoChonkEngine> on_nochain;
+            CHECK_OK(
+                open_engine(make_cfg(fx / "tiny_tp1.stator", /*cuda_graphs=*/true, SpecMode::Mtp, 3u), &on_nochain));
+            if (on_nochain) {
+                NcDebugResult r_nc;
+                CHECK_OK(on_nochain->debug_generate(prompt_ids, o_on, &r_nc));
+                std::printf("  [MTP no-chain %s] tokens_match=%s drafts=(%llu,%llu) accepted=(%llu,%llu)\n", mode,
+                            r_graph.tokens == r_nc.tokens ? "YES" : "NO",
+                            static_cast<unsigned long long>(r_graph.spec_drafts),
+                            static_cast<unsigned long long>(r_nc.spec_drafts),
+                            static_cast<unsigned long long>(r_graph.spec_accepted),
+                            static_cast<unsigned long long>(r_nc.spec_accepted));
+                CHECK(r_graph.tokens == r_nc.tokens);
+                CHECK(r_graph.spec_drafts == r_nc.spec_drafts);
+                CHECK(r_graph.spec_draft_tokens == r_nc.spec_draft_tokens);
+                CHECK(r_graph.spec_accepted == r_nc.spec_accepted);
+            }
+        }
+    }
 }
 
 // =====================================================================================================================
-// 5. Engine Serving Contract
+// 5. TP=1 & TP=2 Loopback Parity in E32 and Fp8 (incl. TP=2 MTP Graph & Chain Rollback)
 // =====================================================================================================================
-void test_serving_contract(const fs::path& fx, const std::vector<int32_t>& prompt_ids,
-                           const std::vector<float>& golden_prefill) {
-    std::printf("\n[5] Engine Serving Contract (start, submit greedy/T>0, logprobs, slots, metrics, server_info, stop)\n");
+Status run_tp2_loopback_debug(const fs::path& fx, uint16_t port, bool cuda_graphs, SpecMode spec, uint32_t draft_k,
+                              const std::vector<int32_t>& prompt_ids, const NcDebugOptions& opts, NcDebugResult* out,
+                              std::string* out_tier = nullptr) {
+    EngineConfig c0 = make_cfg(fx / "tiny_tp2_r0.stator", cuda_graphs, spec, draft_k);
+    EngineConfig c1 = make_cfg(fx / "tiny_tp2_r1.stator", cuda_graphs, spec, draft_k);
+    c0.tp_size = 2u; c0.tp_rank = 0u; c0.tp_loopback = true; c0.tp_master_addr = "127.0.0.1"; c0.tp_master_port = port;
+    c1.tp_size = 2u; c1.tp_rank = 1u; c1.tp_loopback = true; c1.tp_master_addr = "127.0.0.1"; c1.tp_master_port = port;
+
+    std::unique_ptr<NemoChonkEngine> e0, e1;
+    Status s0 = Status::Ok(), s1 = Status::Ok();
+    std::thread t1([&] { s1 = open_engine(c1, &e1); });
+    s0 = open_engine(c0, &e0);
+    t1.join();
+    if (!s0.ok()) return s0;
+    if (!s1.ok()) return s1;
+
+    Status st = e0->start();
+    if (st.ok()) st = e1->start();
+    if (st.ok()) {
+        if (out_tier) *out_tier = e0->server_info().weight_tier;
+        st = e0->debug_generate(prompt_ids, opts, out);
+    }
+    e0->stop();
+    e1->stop();
+    return st;
+}
+
+void test_tp2_loopback_quant_parity(const fs::path& fx, const std::vector<int32_t>& prompt_ids) {
+    std::printf("\n[5] TP=1 & TP=2 Loopback Parity (E32 & Fp8 + TP=2 MTP Graph/Chain)\n");
+    uint16_t next_port = 29710u;
+
+    for (const char* mode : {"e32", "fp8"}) {
+        ScopedEnv e_no_q("STATOR_NO_NC_TRUNK_QUANT", nullptr);
+        ScopedEnv e_no_f("STATOR_NO_NC_TRUNK_FP8", nullptr);
+        ScopedEnv e_no_mg("STATOR_NO_NC_MTP_GRAPH", nullptr);
+        ScopedEnv e_no_mc("STATOR_NO_NC_MTP_CHAIN", nullptr);
+        ScopedEnv e_mode("STATOR_NC_TRUNK_QUANT", mode);
+
+        std::unique_ptr<NemoChonkEngine> eng1;
+        CHECK_OK(open_engine(make_cfg(fx / "tiny_tp1.stator", /*cuda_graphs=*/true), &eng1));
+        if (!eng1) return;
+
+        NcDebugOptions o_cmp{};
+        o_cmp.new_tokens           = 8u;
+        o_cmp.keep_logits          = 1u;
+        o_cmp.record_prompt_logits = 1u;
+        NcDebugResult r1, r2;
+        CHECK_OK(eng1->debug_generate(prompt_ids, o_cmp, &r1));
+
+        std::string tier2;
+        CHECK_OK(run_tp2_loopback_debug(fx, next_port++, /*cuda_graphs=*/true, SpecMode::Off, 0u, prompt_ids, o_cmp,
+                                        &r2, &tier2));
+        CHECK(tier2 == eng1->server_info().weight_tier);
+
+        const DiffStats ds = compare_logits(r2.prompt_logits, r1.prompt_logits);
+        std::printf("  [TP1 vs TP2 %s] tier=%s max_abs=%.4e rmse=%.4e cos=%.6f nonfinite=%u\n", mode, tier2.c_str(),
+                    ds.max_abs, ds.rmse, ds.cosine, ds.nonfinite);
+        CHECK(ds.nonfinite == 0u);
+        if (std::strcmp(mode, "e32") == 0) {
+            // INT4-g32 groups of 32 align identically across ColSplit TP shards.
+            CHECK(ds.max_abs < 0.25f && ds.cosine > 0.999);
+        } else {
+            // Per-row FP8 computes separate amax per ColSplit half-row, so rounding differs slightly across TP=1/2.
+            CHECK(ds.rmse < 0.15f && ds.cosine > 0.99);
+        }
+    }
+
+    // TP=2 loopback E32: spec=off == spec=mtp == MTP-eager == MTP-nochain (0-bit identical tokens!)
+    {
+        ScopedEnv e_no_q("STATOR_NO_NC_TRUNK_QUANT", nullptr);
+        ScopedEnv e_no_f("STATOR_NO_NC_TRUNK_FP8", nullptr);
+        ScopedEnv e_no_mg("STATOR_NO_NC_MTP_GRAPH", nullptr);
+        ScopedEnv e_no_mc("STATOR_NO_NC_MTP_CHAIN", nullptr);
+        ScopedEnv e_mode("STATOR_NC_TRUNK_QUANT", "e32");
+
+        NcDebugOptions o_off{};
+        o_off.new_tokens = 10u;
+        o_off.use_spec   = 0u;
+        NcDebugOptions o_on{};
+        o_on.new_tokens = 10u;
+        o_on.use_spec   = 1u;
+
+        NcDebugResult r_off, r_mtp_g, r_mtp_e, r_mtp_nc;
+        CHECK_OK(run_tp2_loopback_debug(fx, next_port++, true, SpecMode::Off, 0u, prompt_ids, o_off, &r_off));
+        CHECK_OK(run_tp2_loopback_debug(fx, next_port++, true, SpecMode::Mtp, 3u, prompt_ids, o_on, &r_mtp_g));
+        {
+            ScopedEnv e_eager("STATOR_NO_NC_MTP_GRAPH", "1");
+            CHECK_OK(run_tp2_loopback_debug(fx, next_port++, true, SpecMode::Mtp, 3u, prompt_ids, o_on, &r_mtp_e));
+        }
+        {
+            ScopedEnv e_nc("STATOR_NO_NC_MTP_CHAIN", "1");
+            CHECK_OK(run_tp2_loopback_debug(fx, next_port++, true, SpecMode::Mtp, 3u, prompt_ids, o_on, &r_mtp_nc));
+        }
+        std::printf("  [TP2 E32 MTP] off==graph:%s graph==eager:%s graph==nochain:%s drafts=%llu\n",
+                    r_off.tokens == r_mtp_g.tokens ? "YES" : "NO",
+                    r_mtp_g.tokens == r_mtp_e.tokens ? "YES" : "NO",
+                    r_mtp_g.tokens == r_mtp_nc.tokens ? "YES" : "NO",
+                    static_cast<unsigned long long>(r_mtp_g.spec_drafts));
+        CHECK(r_off.tokens.size() == 10u && r_off.tokens == r_mtp_g.tokens);
+        CHECK(r_mtp_g.tokens == r_mtp_e.tokens);
+        CHECK(r_mtp_g.tokens == r_mtp_nc.tokens);
+        CHECK(r_mtp_g.spec_drafts > 0u && r_mtp_g.spec_drafts == r_mtp_e.spec_drafts &&
+              r_mtp_g.spec_drafts == r_mtp_nc.spec_drafts);
+    }
+}
+
+// =====================================================================================================================
+// 6. Engine Serving Contract (default E32 mode)
+// =====================================================================================================================
+void test_serving_contract(const fs::path& fx, const std::vector<int32_t>& prompt_ids) {
+    std::printf("\n[6] Engine Serving Contract (default E32: start, submit greedy/T>0, logprobs, slots, metrics, stop)\n");
+    ScopedEnv e_no_q("STATOR_NO_NC_TRUNK_QUANT", nullptr);
+    ScopedEnv e_no_f("STATOR_NO_NC_TRUNK_FP8", nullptr);
+    ScopedEnv e_mode("STATOR_NC_TRUNK_QUANT", nullptr);
+
     const EngineConfig               cfg = make_cfg(fx / "tiny_tp1.stator", /*cuda_graphs=*/true, SpecMode::Off, 0u);
     std::unique_ptr<NemoChonkEngine> eng;
     CHECK_OK(open_engine(cfg, &eng));
@@ -462,16 +817,17 @@ void test_serving_contract(const fs::path& fx, const std::vector<int32_t>& promp
 
     const uint32_t V = eng->config().vocab_size;
 
-    // Debug reference for greedy submit comparison
+    // Debug reference for greedy submit + prompt_logprobs comparison
     NcDebugOptions dg{};
-    dg.new_tokens = 8u;
+    dg.new_tokens           = 8u;
+    dg.record_prompt_logits = 1u;
     NcDebugResult ref_g;
     CHECK_OK(eng->debug_generate(prompt_ids, dg, &ref_g));
 
     CHECK_OK(eng->start());
     CHECK(eng->is_ready());
 
-    // 5a. submit() greedy
+    // 6a. submit() greedy
     SamplingParams greedy;
     greedy.temperature = 0.0f;
     greedy.max_tokens  = 8u;
@@ -485,7 +841,7 @@ void test_serving_contract(const fs::path& fx, const std::vector<int32_t>& promp
     CHECK(c_greedy.metrics.prompt_tokens == prompt_ids.size());
     CHECK(c_greedy.metrics.completion_tokens == 8u);
 
-    // 5b. submit() T > 0 seeded reproducibility
+    // 6b. submit() T > 0 seeded reproducibility
     SamplingParams sp;
     sp.temperature = 0.8f;
     sp.top_p       = 0.9f;
@@ -503,7 +859,7 @@ void test_serving_contract(const fs::path& fx, const std::vector<int32_t>& promp
     CHECK(s1.fr == FinishReason::Length && s1.toks.size() == 10u);
     CHECK(s1.toks == s2.toks && range_ok);
 
-    // 5c. eval_prompt_logprobs()
+    // 6c. eval_prompt_logprobs() (exercises quantized lm_head strip GEMV for P=24 > 16!)
     PromptLogprobsResult lp;
     CHECK_OK(eng->eval_prompt_logprobs(prompt_ids, 5u, &lp));
     CHECK(lp.rows.size() == prompt_ids.size() && lp.rows[0].empty());
@@ -511,8 +867,8 @@ void test_serving_contract(const fs::path& fx, const std::vector<int32_t>& promp
     for (size_t j = 1u; j < lp.rows.size(); ++j) {
         const auto& row = lp.rows[j];
         if (row.size() >= 5u && row[0].rank == 1) ++lp_well_formed;
-        if (!row.empty() && golden_prefill.size() == prompt_ids.size() * V) {
-            const float*  g_row = &golden_prefill[(j - 1u) * V];
+        if (!row.empty() && ref_g.prompt_logits.size() == prompt_ids.size() * V) {
+            const float*  g_row = &ref_g.prompt_logits[(j - 1u) * V];
             const int32_t want  = argmax_row(g_row, V);
             if (row[0].token_id == want || (g_row[want] - g_row[row[0].token_id] < 2e-2f)) ++lp_top1;
         }
@@ -522,7 +878,7 @@ void test_serving_contract(const fs::path& fx, const std::vector<int32_t>& promp
     CHECK(lp_well_formed == prompt_ids.size() - 1u);
     CHECK(lp_top1 == prompt_ids.size() - 1u);
 
-    // 5d. slots_status(), metrics_snapshot(), server_info()
+    // 6d. slots_status(), metrics_snapshot(), server_info()
     const auto slots = eng->slots_status();
     CHECK(slots.size() == cfg.max_num_seqs);
     bool all_idle = true;
@@ -537,6 +893,7 @@ void test_serving_contract(const fs::path& fx, const std::vector<int32_t>& promp
 
     const ServerInfo si = eng->server_info();
     CHECK(si.model_family == "nemochonk");
+    CHECK(si.weight_tier == "e32+mxfp4_g32");
     CHECK(si.bundle_format_version == kFormatVersionV2);
     CHECK(si.spec_mode == "off");
     CHECK(si.tp_size == 1u);
@@ -609,7 +966,8 @@ int main(int argc, char** argv) {
     test_prefill_vs_token_by_token(scratch, prompt_ids);
     test_cuda_graph_vs_eager(scratch, prompt_ids);
     test_mtp_spec_parity(scratch, prompt_ids);
-    test_serving_contract(scratch, prompt_ids, golden_prefill);
+    test_tp2_loopback_quant_parity(scratch, prompt_ids);
+    test_serving_contract(scratch, prompt_ids);
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
     std::printf("\n%s: test_nc_forward %d checks, %d failures (%.1f s)\n", g_fail ? "FAIL" : "PASS", g_checks, g_fail,

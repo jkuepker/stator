@@ -49,6 +49,13 @@ inline uint16_t f2bf(float f) {
     return static_cast<uint16_t>(u >> 16);
 }
 
+inline float bf2f(uint16_t b) {
+    const uint32_t u = uint32_t(b) << 16;
+    float          f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
 inline uint32_t f2u(float f) {
     uint32_t u = 0;
     std::memcpy(&u, &f, 4);
@@ -199,9 +206,9 @@ bool prop_gemv_rows_exact(CudaDevice& dev, CudaStream& st, const Config& cfg) {
 
             NcGemvSeg segs_r[2] = {
                 {in.fp8_0 ? dw0q.view() : dw0b.view(), in.fp8_0 ? ds0.view() : BufferView{}, do0_r.view(), in.N0,
-                 in.LDC0, in.fp8_0, in.f32_0, {}, 0u},
+                 in.LDC0, in.fp8_0, false, in.f32_0, {}, 0u},
                 {in.fp8_1 ? dw1q.view() : dw1b.view(), in.fp8_1 ? ds1.view() : BufferView{}, do1_r.view(), in.N1,
-                 in.LDC1, in.fp8_1, in.f32_1, {}, 0u},
+                 in.LDC1, in.fp8_1, false, in.f32_1, {}, 0u},
             };
             PROP_OK(launch_nc_gemv(st, dx.view(), in.R, in.K, segs_r, 2u));
             std::vector<uint8_t> r_o0, r_o1;
@@ -1205,6 +1212,322 @@ bool prop_fp8_quantize_nonfinite_and_zero(CudaDevice& dev, CudaStream& st, const
         [](const In& in) { return "rows=" + std::to_string(in.rows) + " cols=" + std::to_string(in.cols); });
 }
 
+// =====================================================================================================================
+// Property 8: INT4-g32 quantize/dequant invariants (0-bit ref match, NaN/Inf/zero -> 0, MSE <= naive s=1.00)
+// =====================================================================================================================
+bool prop_int4_quantize_dequant_invariants(CudaDevice& dev, CudaStream& st, const Config& cfg) {
+    struct In {
+        uint32_t              rows = 0, cols = 0;
+        std::vector<uint16_t> w;
+        std::vector<uint8_t>  expect_zero_grp;
+    };
+    return stator::prop::check<In>(
+        "int4_g32_quantize_dequant_invariants", cfg,
+        [](Rng& r) {
+            static const std::vector<uint32_t> kCols = {32u, 64u, 128u, 256u, 768u};
+            In in;
+            in.rows = 2u + static_cast<uint32_t>(r.below(6u));
+            in.cols = r.pick(kCols);
+            const size_t groups = size_t(in.rows) * (in.cols / 32u);
+            in.w.resize(size_t(in.rows) * in.cols);
+            in.expect_zero_grp.assign(groups, 0u);
+            for (size_t g = 0; g < groups; ++g) {
+                const uint32_t mode = static_cast<uint32_t>(r.below(6u));
+                if (mode == 0u) {
+                    // all-zero (+0 / -0)
+                    for (uint32_t j = 0; j < 32u; ++j) in.w[g * 32u + j] = r.below(2u) ? uint16_t(0x8000u) : uint16_t(0u);
+                    in.expect_zero_grp[g] = 1u;
+                } else {
+                    for (uint32_t j = 0; j < 32u; ++j) in.w[g * 32u + j] = f2bf(unif(r, -2.5f, 2.5f));
+                    if (mode == 1u) {
+                        // inject NaN or +-Inf
+                        const uint32_t pos = static_cast<uint32_t>(r.below(32u));
+                        const uint32_t kind = static_cast<uint32_t>(r.below(3u));
+                        in.w[g * 32u + pos] = kind == 0u ? uint16_t(0x7FC0u)
+                                                         : (kind == 1u ? uint16_t(0x7F80u) : uint16_t(0xFF80u));
+                        in.expect_zero_grp[g] = 1u;
+                    } else if (mode == 2u) {
+                        // outlier-heavy group
+                        for (uint32_t j = 0; j < 32u; ++j) in.w[g * 32u + j] = f2bf(unif(r, -0.2f, 0.2f));
+                        in.w[g * 32u + r.below(32u)] = f2bf(r.chance(1, 2) ? 3.0f : -3.0f);
+                    }
+                }
+            }
+            return in;
+        },
+        [&](const In& in, std::string* why) -> bool {
+            const size_t groups = size_t(in.rows) * (in.cols / 32u);
+            DevBuf       dw, dq, dm, ddeq;
+            PROP_OK(dw.upload(dev, st, in.w));
+            PROP_OK(dq.alloc_fill(dev, st, uint64_t(in.rows) * (in.cols / 2u), 0xFF));
+            PROP_OK(dm.alloc_fill(dev, st, uint64_t(groups) * 4u, 0xFF));
+            PROP_OK(ddeq.alloc_fill(dev, st, uint64_t(in.rows) * in.cols * 2u, 0xFF));
+            PROP_OK(launch_nc_int4_quantize_g32(st, dw.view(), dq.view(), dm.view(), in.rows, in.cols));
+            PROP_OK(launch_nc_int4_dequant_bf16(st, dq.view(), dm.view(), ddeq.view(), in.rows, in.cols));
+
+            std::vector<uint8_t>  gq;
+            std::vector<uint32_t> gm;
+            std::vector<uint16_t> gdeq;
+            PROP_OK(dq.download(st, &gq, size_t(in.rows) * (in.cols / 2u)));
+            PROP_OK(dm.download(st, &gm, groups));
+            PROP_OK(ddeq.download(st, &gdeq, size_t(in.rows) * in.cols));
+
+            static constexpr float kClips[7] = {1.00f, 0.96f, 0.92f, 0.88f, 0.84f, 0.80f, 0.76f};
+            for (size_t g = 0; g < groups; ++g) {
+                if (in.expect_zero_grp[g] != 0u) {
+                    if (gm[g] != 0u) {
+                        if (why) *why = "zero/non-finite group had non-zero meta";
+                        return false;
+                    }
+                    for (uint32_t b = 0; b < 16u; ++b) {
+                        if (gq[g * 16u + b] != 0u) {
+                            if (why) *why = "zero/non-finite group had non-zero q byte";
+                            return false;
+                        }
+                    }
+                    for (uint32_t j = 0; j < 32u; ++j) {
+                        if (gdeq[g * 32u + j] != 0u) {
+                            if (why) *why = "zero/non-finite group dequant not 0";
+                            return false;
+                        }
+                    }
+                    continue;
+                }
+                // Compute exact CPU reference for this group
+                float wf[32];
+                float lo = 0.0f, hi = 0.0f;
+                bool  all_z = true;
+                for (uint32_t j = 0; j < 32u; ++j) {
+                    wf[j] = bf2f(in.w[g * 32u + j]);
+                    if (wf[j] != 0.0f) all_z = false;
+                    lo = std::fmin(lo, wf[j]);
+                    hi = std::fmax(hi, wf[j]);
+                }
+                if (all_z) continue;
+                float    best_err   = std::numeric_limits<float>::infinity();
+                uint32_t best_sbf16 = 0u, best_zp = 0u;
+                uint32_t best_q[32]{};
+                for (uint32_t ci = 0u; ci < 7u; ++ci) {
+                    const float    s          = kClips[ci];
+                    const float    lo_s       = lo * s;
+                    const float    hi_s       = hi * s;
+                    const float    raw_scale  = std::fmax((hi_s - lo_s) / 15.0f, 1e-8f);
+                    const uint32_t scale_bf16 = f2bf(raw_scale);
+                    const float    scale      = bf2f(static_cast<uint16_t>(scale_bf16));
+                    const int      zp_i = static_cast<int>(std::fmin(std::fmax(std::rintf(-lo_s / scale), 0.0f), 15.0f));
+                    uint32_t       qc[32];
+                    float          e[32];
+                    for (uint32_t j = 0; j < 32u; ++j) {
+                        const float q_f = std::fmin(std::fmax(std::rintf(wf[j] / scale), -16.0f), 16.0f);
+                        int         q_i = static_cast<int>(q_f) + zp_i;
+                        if (q_i < 0) q_i = 0;
+                        if (q_i > 15) q_i = 15;
+                        qc[j]            = static_cast<uint32_t>(q_i);
+                        const float diff = static_cast<float>(q_i - zp_i) * scale - wf[j];
+                        e[j]             = diff * diff;
+                    }
+                    for (uint32_t m = 16u; m >= 1u; m >>= 1u) {
+                        float nxt[32];
+                        for (uint32_t j = 0; j < 32u; ++j) nxt[j] = e[j] + e[j ^ m];
+                        for (uint32_t j = 0; j < 32u; ++j) e[j] = nxt[j];
+                    }
+                    if (ci == 0u || e[0] < best_err) {
+                        best_err   = e[0];
+                        best_sbf16 = scale_bf16;
+                        best_zp    = static_cast<uint32_t>(zp_i);
+                        for (uint32_t j = 0; j < 32u; ++j) best_q[j] = qc[j];
+                    }
+                }
+                const uint32_t want_m = best_sbf16 | (best_zp << 16);
+                if (gm[g] != want_m) {
+                    if (why) *why = "meta_u32 mismatch vs exact CPU reference";
+                    return false;
+                }
+                const float sc_f = bf2f(static_cast<uint16_t>(want_m & 0xFFFFu));
+                const float zp_f = static_cast<float>((want_m >> 16) & 0xFu);
+                for (uint32_t b = 0; b < 16u; ++b) {
+                    const uint8_t want_b = static_cast<uint8_t>(best_q[2u * b] | (best_q[2u * b + 1u] << 4));
+                    if (gq[g * 16u + b] != want_b) {
+                        if (why) *why = "packed q_int4 byte mismatch vs CPU reference";
+                        return false;
+                    }
+                    const uint16_t d0 = f2bf((static_cast<float>(best_q[2u * b]) - zp_f) * sc_f);
+                    const uint16_t d1 = f2bf((static_cast<float>(best_q[2u * b + 1u]) - zp_f) * sc_f);
+                    if (gdeq[g * 32u + 2u * b] != d0 || gdeq[g * 32u + 2u * b + 1u] != d1) {
+                        if (why) *why = "dequant_bf16 mismatch vs CPU reference";
+                        return false;
+                    }
+                }
+            }
+            return true;
+        },
+        [](const In& in) { return "rows=" + std::to_string(in.rows) + " cols=" + std::to_string(in.cols); });
+}
+
+// =====================================================================================================================
+// Property 9: INT4-g32 GEMV rows-exact (G0, R=2..16), W4 == legacy, and mixed-quant (INT4+FP8+BF16) == separate
+// =====================================================================================================================
+bool prop_int4_gemv_rows_exact_and_mixed(CudaDevice& dev, CudaStream& st, const Config& cfg) {
+    struct SegSpec {
+        uint32_t fmt     = 0;  // 0=BF16, 1=FP8, 2=INT4-g32
+        uint32_t n       = 16;
+        uint32_t ldc     = 16;
+        uint32_t k       = 64;
+        bool     out_f32 = false;
+        bool     alt_x   = false;
+    };
+    struct In {
+        uint32_t             R = 2, K = 256, nseg = 3;
+        std::vector<SegSpec> segs;
+        uint64_t             data_seed = 0;
+    };
+    return stator::prop::check<In>(
+        "int4_g32_gemv_g0_w4_and_mixed_segments", cfg,
+        [](Rng& r) {
+            static const std::vector<uint32_t> kKs = {32u, 64u, 256u, 512u, 768u, 1536u, 2048u, 3072u};
+            static const std::vector<uint32_t> kRs = {2u, 3u, 4u, 6u, 8u, 12u, 16u};
+            In in;
+            in.R    = r.pick(kRs);
+            in.K    = r.pick(kKs);
+            in.nseg = static_cast<uint32_t>(r.range(3u, 6u));
+            in.segs.resize(in.nseg);
+            for (uint32_t i = 0; i < in.nseg; ++i) {
+                SegSpec& s = in.segs[i];
+                // Ensure first 3 segments cover INT4, FP8, BF16 in shuffled order
+                s.fmt     = (i < 3u) ? (2u - i) : static_cast<uint32_t>(r.below(3u));
+                s.n       = static_cast<uint32_t>(r.range(8u, 48u));
+                s.ldc     = s.n + static_cast<uint32_t>(r.below(13u));
+                s.alt_x   = r.chance(1, 3);
+                s.k       = s.alt_x ? r.pick(kKs) : in.K;
+                s.out_f32 = r.chance(1, 2);
+            }
+            in.data_seed = r.next_u64();
+            return in;
+        },
+        [&](const In& in, std::string* why) -> bool {
+            Rng dr(in.data_seed);
+            const auto x_main = rand_bf16(dr, size_t(in.R) * in.K, -0.4f, 0.4f);
+            DevBuf     dx_main;
+            PROP_OK(dx_main.upload(dev, st, x_main));
+
+            std::vector<std::vector<uint16_t>> x_alts(in.nseg);
+            std::vector<DevBuf>                dx_alt(in.nseg), dw(in.nseg), dsc(in.nseg);
+            std::vector<DevBuf>                do_w4(in.nseg), do_lg(in.nseg), do_sep(in.nseg), do_1(in.nseg);
+            std::vector<NcGemvSeg>             segs_w4(in.nseg), segs_lg(in.nseg), segs_sep(in.nseg);
+
+            for (uint32_t i = 0; i < in.nseg; ++i) {
+                const SegSpec& s = in.segs[i];
+                if (s.alt_x) {
+                    x_alts[i] = rand_bf16(dr, size_t(in.R) * s.k, -0.4f, 0.4f);
+                    PROP_OK(dx_alt[i].upload(dev, st, x_alts[i]));
+                }
+                const auto w_bf = rand_bf16(dr, size_t(s.n) * s.k, -0.3f, 0.3f);
+                DevBuf     dw_tmp;
+                PROP_OK(dw_tmp.upload(dev, st, w_bf));
+                if (s.fmt == 2u) {
+                    PROP_OK(dw[i].alloc(dev, uint64_t(s.n) * (s.k / 2u)));
+                    PROP_OK(dsc[i].alloc(dev, uint64_t(s.n) * (s.k / 32u) * 4u));
+                    PROP_OK(launch_nc_int4_quantize_g32(st, dw_tmp.view(), dw[i].view(), dsc[i].view(), s.n, s.k));
+                } else if (s.fmt == 1u) {
+                    PROP_OK(dw[i].alloc(dev, uint64_t(s.n) * s.k));
+                    PROP_OK(dsc[i].alloc(dev, uint64_t(s.n) * 4u));
+                    PROP_OK(launch_nc_fp8_quantize_rows(st, dw_tmp.view(), dw[i].view(), dsc[i].view(), s.n, s.k));
+                } else {
+                    PROP_OK(dw[i].upload(dev, st, w_bf));
+                }
+                const uint64_t eb = s.out_f32 ? 4u : 2u;
+                PROP_OK(do_w4[i].alloc_fill(dev, st, uint64_t(in.R) * s.ldc * eb, 0xA5));
+                PROP_OK(do_lg[i].alloc_fill(dev, st, uint64_t(in.R) * s.ldc * eb, 0xA5));
+                PROP_OK(do_sep[i].alloc_fill(dev, st, uint64_t(in.R) * s.ldc * eb, 0xA5));
+                PROP_OK(do_1[i].alloc_fill(dev, st, uint64_t(s.ldc) * eb, 0xA5));
+
+                NcGemvSeg g{};
+                g.w        = dw[i].view();
+                g.scale    = (s.fmt != 0u) ? dsc[i].view() : BufferView{};
+                g.n        = s.n;
+                g.ldc      = s.ldc;
+                g.fp8      = (s.fmt == 1u);
+                g.int4_g32 = (s.fmt == 2u);
+                g.out_f32  = s.out_f32;
+                g.x        = s.alt_x ? dx_alt[i].view() : BufferView{};
+                g.k        = s.alt_x ? s.k : 0u;
+
+                segs_w4[i]      = g;
+                segs_w4[i].out  = do_w4[i].view();
+                segs_lg[i]      = g;
+                segs_lg[i].out  = do_lg[i].view();
+                segs_sep[i]     = g;
+                segs_sep[i].out = do_sep[i].view();
+            }
+
+            nc_set_gemv_w4_override_for_test(1);
+            const Status sw4 = launch_nc_gemv(st, dx_main.view(), in.R, in.K, segs_w4.data(), in.nseg);
+            nc_set_gemv_w4_override_for_test(0);
+            const Status slg = launch_nc_gemv(st, dx_main.view(), in.R, in.K, segs_lg.data(), in.nseg);
+            nc_set_gemv_w4_override_for_test(-1);
+            PROP_OK(sw4);
+            PROP_OK(slg);
+            for (uint32_t i = 0; i < in.nseg; ++i) {
+                PROP_OK(launch_nc_gemv(st, dx_main.view(), in.R, in.K, &segs_sep[i], 1u));
+            }
+
+            // Compare W4 == legacy == separate, and check padding sentinels intact
+            std::vector<std::vector<uint8_t>> w4_bytes(in.nseg);
+            for (uint32_t i = 0; i < in.nseg; ++i) {
+                const SegSpec&       s  = in.segs[i];
+                const uint64_t       eb = s.out_f32 ? 4u : 2u;
+                const size_t         nb = size_t(uint64_t(in.R) * s.ldc * eb);
+                std::vector<uint8_t> lg_b, sep_b;
+                PROP_OK(do_w4[i].download(st, &w4_bytes[i], nb));
+                PROP_OK(do_lg[i].download(st, &lg_b, nb));
+                PROP_OK(do_sep[i].download(st, &sep_b, nb));
+                if (w4_bytes[i] != lg_b) {
+                    if (why) *why = "seg " + std::to_string(i) + " W4 != legacy";
+                    return false;
+                }
+                if (w4_bytes[i] != sep_b) {
+                    if (why) *why = "seg " + std::to_string(i) + " mixed batch != separate launch";
+                    return false;
+                }
+                for (uint32_t t = 0; t < in.R; ++t) {
+                    for (uint64_t c = uint64_t(s.n) * eb; c < uint64_t(s.ldc) * eb; ++c) {
+                        if (w4_bytes[i][size_t(uint64_t(t) * s.ldc * eb + c)] != 0xA5u) {
+                            if (why) *why = "seg " + std::to_string(i) + " clobbered ldc padding";
+                            return false;
+                        }
+                    }
+                }
+            }
+
+            // Check G0 rows-exact on row 0 and last row (R - 1) vs R = 1 launch
+            for (uint32_t t : {0u, in.R - 1u}) {
+                std::vector<NcGemvSeg> segs_1(in.nseg);
+                for (uint32_t i = 0; i < in.nseg; ++i) {
+                    const SegSpec& s = in.segs[i];
+                    segs_1[i]        = segs_w4[i];
+                    segs_1[i].out    = do_1[i].view();
+                    if (s.alt_x) segs_1[i].x = dx_alt[i].view(uint64_t(t) * s.k * 2u, uint64_t(s.k) * 2u);
+                }
+                PROP_OK(launch_nc_gemv(st, dx_main.view(uint64_t(t) * in.K * 2u, uint64_t(in.K) * 2u), 1u, in.K,
+                                       segs_1.data(), in.nseg));
+                for (uint32_t i = 0; i < in.nseg; ++i) {
+                    const SegSpec&       s  = in.segs[i];
+                    const uint64_t       eb = s.out_f32 ? 4u : 2u;
+                    std::vector<uint8_t> o1;
+                    PROP_OK(do_1[i].download(st, &o1, size_t(uint64_t(s.ldc) * eb)));
+                    if (std::memcmp(&w4_bytes[i][size_t(uint64_t(t) * s.ldc * eb)], o1.data(), size_t(s.n * eb)) != 0) {
+                        if (why) *why = "seg " + std::to_string(i) + " row " + std::to_string(t) + " G0 mismatch";
+                        return false;
+                    }
+                }
+            }
+            return true;
+        },
+        [](const In& in) {
+            return "R=" + std::to_string(in.R) + " K=" + std::to_string(in.K) + " nseg=" + std::to_string(in.nseg);
+        });
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1241,5 +1564,7 @@ int main(int argc, char** argv) {
     ok      = prop_router_invariants(*dev, *st, cfg) && ok;
     ok      = prop_argmax_invariants(*dev, *st, cfg) && ok;
     ok      = prop_fp8_quantize_nonfinite_and_zero(*dev, *st, cfg) && ok;
+    ok      = prop_int4_quantize_dequant_invariants(*dev, *st, cfg) && ok;
+    ok      = prop_int4_gemv_rows_exact_and_mixed(*dev, *st, cfg) && ok;
     return ok ? 0 : 1;
 }

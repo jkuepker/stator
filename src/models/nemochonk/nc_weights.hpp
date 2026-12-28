@@ -75,10 +75,22 @@ struct NcWideResidualViews {
     BufferView retention_logits;  // F32 [num_residuals]
 };
 
+enum class NcTrunkQuantMode : uint8_t {
+    Bf16 = 0,
+    Fp8  = 1,
+    E32  = 2,
+};
+
 struct NcQuantView {
     BufferView q;      // U8 FP8 E4M3FN [N, K]
     BufferView scale;  // F32 [N]
     bool valid() const noexcept { return q.valid() && scale.valid(); }
+};
+
+struct NcInt4View {
+    BufferView q;      // U8 packed INT4 [N, K / 2] (8 x uint4 per uint32)
+    BufferView meta;   // U32 [N, K / 32] (low 16b BF16 scale, bits 16..19 uint4 zp)
+    bool valid() const noexcept { return q.valid() && meta.valid(); }
 };
 
 enum NcLin : uint32_t {
@@ -160,8 +172,9 @@ struct NcBlockWeights {
     BufferView shared_w1;                // BF16 [shared_hidden_local, dim]
     BufferView shared_w2;                // BF16 [dim, shared_hidden_local]
 
-    // Optional load-time FP8 per-row overlays (populated when trunk_fp8 is active)
+    // Optional load-time quantized overlays (populated when trunk_quant != Bf16; corresponding BF16 views stay invalid)
     std::array<NcQuantView, kNcLinCount> q{};
+    std::array<NcInt4View, kNcLinCount>  q4{};
 };
 
 struct NcMtpWeights {
@@ -175,11 +188,13 @@ struct NcMtpWeights {
     //   TP = 2: lin[0] = [dim, dim] cols [rank*dim, (rank+1)*dim), lin[1] invalid
     std::array<BufferView, 2>  lin{};
     std::array<NcQuantView, 2> lin_q{};
+    std::array<NcInt4View, 2>  lin_q4{};
 };
 
 struct NcWeightOptions {
-    bool allow_direct_io = true;
-    bool load_mtp        = true;
+    bool             allow_direct_io = true;
+    bool             load_mtp        = true;
+    NcTrunkQuantMode trunk_quant     = NcTrunkQuantMode::Bf16;
 };
 
 class NcWeights {
@@ -191,8 +206,9 @@ public:
     NcWeights& operator=(const NcWeights&) = delete;
 
     BufferView                  embed;           // BF16 [vocab_local, dim]
-    BufferView                  output;          // BF16 [vocab_local, dim]
+    BufferView                  output;          // BF16 [vocab_local, dim] (invalid when output_q / output_q4 valid)
     NcQuantView                 output_q;        // optional FP8 lm_head [vocab_local, dim]
+    NcInt4View                  output_q4;       // optional INT4-g32 lm_head [vocab_local, dim]
     BufferView                  final_norm;      // BF16 [dim]
     BufferView                  readout_logits;  // F32  [num_residuals]
     std::vector<NcBlockWeights> blocks;
@@ -203,16 +219,20 @@ public:
     bool               has_mtp() const noexcept { return mtp.valid; }
     const Hash256&     model_fp() const noexcept { return model_fp_; }
     uint64_t           device_bytes() const noexcept { return slab_.size; }
+    uint64_t           max_dequant_bf16_bytes() const noexcept { return max_dequant_bf16_bytes_; }
+    NcTrunkQuantMode   trunk_quant() const noexcept { return trunk_quant_; }
     const NcReadStats& read_stats() const noexcept { return stats_; }
 
 private:
     NcWeights() = default;
 
-    CudaBuffer  slab_;
-    Hash256     model_fp_{};
-    NcReadStats stats_{};
-    uint32_t    vocab_begin_ = 0;
-    uint32_t    vocab_end_   = 0;
+    CudaBuffer       slab_;
+    Hash256          model_fp_{};
+    NcReadStats      stats_{};
+    uint32_t         vocab_begin_            = 0;
+    uint32_t         vocab_end_              = 0;
+    uint64_t         max_dequant_bf16_bytes_ = 0;
+    NcTrunkQuantMode trunk_quant_            = NcTrunkQuantMode::Bf16;
 };
 
 } // namespace stator::nemochonk

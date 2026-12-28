@@ -3,6 +3,8 @@
 
 #include "nc_weights.hpp"
 
+#include "kernels/nc_linear.hpp"
+
 #include "format/bundle_mmap.hpp"
 
 #include <algorithm>
@@ -28,12 +30,13 @@ namespace {
         if (!_st.ok()) return _st; \
     } while (0)
 
-constexpr uint64_t kDirectAlign     = 4096;
+constexpr uint64_t kDirectAlign        = 4096;
 [[maybe_unused]] constexpr uint64_t kBounceBytes = 8ull << 20;
-constexpr uint64_t kMaxBufferedRead = 64ull << 20;
-constexpr uint64_t kMaxJsonBytes    = 64ull << 20;
-constexpr uint64_t kViewAlign       = 256;
-constexpr uint64_t kSlabAlign       = 4096;
+constexpr uint64_t kMaxBufferedRead    = 64ull << 20;
+constexpr uint64_t kMaxQuantStageBytes = 64ull << 20;  // 64 MiB peak device staging for strip quantization
+constexpr uint64_t kMaxJsonBytes       = 64ull << 20;
+constexpr uint64_t kViewAlign          = 256;
+constexpr uint64_t kSlabAlign          = 4096;
 
 constexpr uint64_t align_up(uint64_t v, uint64_t a) noexcept { return (v + a - 1u) / a * a; }
 
@@ -72,16 +75,59 @@ void gather_byte_cols(const uint8_t* src, uint64_t rows, uint64_t src_row_bytes,
 }
 
 enum class ShardOp : uint8_t { Replicate = 0, RowSplit = 1, ColSplit = 2 };
+enum class QuantTarget : uint8_t { None = 0, Fp8 = 1, Int4G32 = 2 };
+
+// Exact tonyd2wild E32 / FP8 layer-by-layer quantization map.
+QuantTarget lin_quant_target(NcTrunkQuantMode mode, NcLin lin) noexcept {
+    if (mode == NcTrunkQuantMode::Bf16) return QuantTarget::None;
+    if (mode == NcTrunkQuantMode::Fp8) return QuantTarget::Fp8;
+    switch (lin) {
+        case kNcLinGdpWq:
+        case kNcLinGdpWk:
+        case kNcLinGdpWv:
+        case kNcLinGdpWoGate:
+        case kNcLinGdpWo:
+        case kNcLinFfnW1:
+        case kNcLinFfnW2:
+        case kNcLinSharedW1:
+        case kNcLinSharedW2:
+            return QuantTarget::Int4G32;
+        case kNcLinDsaWq:
+        case kNcLinDsaWk:
+        case kNcLinDsaWv:
+        case kNcLinDsaWo:
+        case kNcLinIdxWqB:
+        case kNcLinIdxWk:
+        case kNcLinMoeDown:
+        case kNcLinMoeUp:
+            return QuantTarget::Fp8;
+        case kNcLinCount:
+            break;
+    }
+    return QuantTarget::None;
+}
+
+QuantTarget int4_in_e32_target(NcTrunkQuantMode mode) noexcept {
+    if (mode == NcTrunkQuantMode::E32) return QuantTarget::Int4G32;
+    if (mode == NcTrunkQuantMode::Fp8) return QuantTarget::Fp8;
+    return QuantTarget::None;
+}
 
 struct LoadItem {
     std::string             name;
-    const StatorTensorDesc* desc     = nullptr;
-    BufferView*             dst_view = nullptr;
-    BufferView*             aux_view = nullptr;  // for MXFP4 experts (scales)
-    ShardOp                 shard    = ShardOp::Replicate;
-    bool                    to_f32   = false;
-    bool                    is_mxfp4 = false;
-    uint32_t                col_half = UINT32_MAX;  // 0 or 1 for TP=1 mtp_linear column split
+    const StatorTensorDesc* desc             = nullptr;
+    BufferView*             dst_view         = nullptr;
+    BufferView*             aux_view         = nullptr;  // for MXFP4 experts (scales)
+    NcQuantView*            fp8_dst          = nullptr;  // for load-time FP8 per-row quantization
+    NcInt4View*             int4_dst         = nullptr;  // for load-time INT4-g32 quantization
+    ShardOp                 shard            = ShardOp::Replicate;
+    QuantTarget             quant            = QuantTarget::None;
+    bool                    to_f32           = false;
+    bool                    is_mxfp4         = false;
+    bool                    is_lm_head       = false;
+    uint32_t                col_half         = UINT32_MAX;  // 0 or 1 for TP=1 mtp_linear column split
+    uint32_t                rows_local       = 0;
+    uint32_t                cols_local       = 0;
     uint64_t                data_bytes_local = 0;
     uint64_t                aux_bytes_local  = 0;
     uint64_t                slab_off         = 0;
@@ -267,6 +313,7 @@ Status NcWeights::load(CudaDevice& dev, CudaStream& stream, const std::string& b
     w->model_fp_    = reader->info().model_fp;
     w->vocab_begin_ = cfg.vocab_begin();
     w->vocab_end_   = cfg.vocab_end();
+    w->trunk_quant_ = opts.trunk_quant;
     w->blocks.resize(cfg.blocks.size());
 
     std::vector<LoadItem> items;
@@ -302,6 +349,87 @@ Status NcWeights::load(CudaDevice& dev, CudaStream& stream, const std::string& b
         return Status::Ok();
     };
 
+    auto require_quant_tensor = [&](const std::string& name, BufferView* bf16_dst, NcQuantView* fp8_dst,
+                                    NcInt4View* int4_dst, QuantTarget want_q, ShardOp sh,
+                                    uint32_t col_half = UINT32_MAX, bool is_lm_head = false) -> Status {
+        const StatorTensorDesc* d = reader->find(name);
+        if (d == nullptr) return werr("missing required tensor: " + name);
+        const DType dt = dtype_of(*d);
+
+        LoadItem it{};
+        it.name       = name;
+        it.desc       = d;
+        it.dst_view   = bf16_dst;
+        it.fp8_dst    = fp8_dst;
+        it.int4_dst   = int4_dst;
+        it.shard      = sh;
+        it.col_half   = col_half;
+        it.is_lm_head = is_lm_head;
+
+        uint64_t r_loc = 0;
+        uint64_t c_loc = 0;
+        if (d->ndim == 2u) {
+            r_loc = d->shape[0];
+            c_loc = d->shape[1];
+            if (col_half != UINT32_MAX) {
+                if ((c_loc % 2u) != 0u) return werr("col_half tensor cols odd: " + name);
+                c_loc /= 2u;
+            } else if (sh == ShardOp::RowSplit && slice_tp > 1u) {
+                if ((r_loc % slice_tp) != 0u) return werr("RowSplit tensor rows not divisible by tp: " + name);
+                r_loc /= slice_tp;
+            } else if (sh == ShardOp::ColSplit && slice_tp > 1u) {
+                if ((c_loc % slice_tp) != 0u) return werr("ColSplit tensor cols not divisible by tp: " + name);
+                c_loc /= slice_tp;
+            }
+        }
+
+        // Guard dims cleanly: fall back to BF16 if a synthetic test tensor does not satisfy group alignment.
+        QuantTarget eff_q = QuantTarget::None;
+        if (d->ndim == 2u && dt == DType::BF16 && r_loc > 0u && c_loc > 0u &&
+            r_loc <= UINT32_MAX && c_loc <= UINT32_MAX) {
+            if (want_q == QuantTarget::Int4G32 && int4_dst != nullptr && (c_loc % kNcInt4GroupSize) == 0u) {
+                eff_q = QuantTarget::Int4G32;
+            } else if (want_q == QuantTarget::Fp8 && fp8_dst != nullptr && (c_loc % 16u) == 0u) {
+                eff_q = QuantTarget::Fp8;
+            }
+        }
+
+        it.quant      = eff_q;
+        it.rows_local = static_cast<uint32_t>(r_loc);
+        it.cols_local = static_cast<uint32_t>(c_loc);
+        if (eff_q == QuantTarget::Int4G32) {
+            it.data_bytes_local = r_loc * (c_loc / 2u);
+            it.aux_bytes_local  = r_loc * (c_loc / kNcInt4GroupSize) * 4u;
+            if (!is_lm_head) {
+                w->max_dequant_bf16_bytes_ = std::max(w->max_dequant_bf16_bytes_, r_loc * c_loc * 2u);
+            }
+        } else if (eff_q == QuantTarget::Fp8) {
+            it.data_bytes_local = r_loc * c_loc;
+            it.aux_bytes_local  = r_loc * 4u;
+            if (!is_lm_head) {
+                w->max_dequant_bf16_bytes_ = std::max(w->max_dequant_bf16_bytes_, r_loc * c_loc * 2u);
+            }
+        } else {
+            const uint64_t src_bytes = d->byte_length;
+            if (col_half != UINT32_MAX) {
+                if ((src_bytes % 2u) != 0u) return werr("col_half tensor byte_length odd: " + name);
+                it.data_bytes_local = src_bytes / 2u;
+            } else if (sh == ShardOp::Replicate || slice_tp == 1u) {
+                it.data_bytes_local = src_bytes;
+            } else {
+                if ((src_bytes % slice_tp) != 0u) return werr("sharded tensor not divisible by tp: " + name);
+                it.data_bytes_local = src_bytes / slice_tp;
+            }
+        }
+        items.push_back(std::move(it));
+        return Status::Ok();
+    };
+
+    auto require_linear = [&](const std::string& name, BufferView* bf16_dst, NcBlockWeights& B, NcLin lin,
+                              ShardOp sh) -> Status {
+        return require_quant_tensor(name, bf16_dst, &B.q[lin], &B.q4[lin], lin_quant_target(opts.trunk_quant, lin), sh);
+    };
+
     auto require_mxfp4 = [&](const std::string& name, BufferView* blocks_dst, BufferView* scales_dst,
                              ShardOp sh) -> Status {
         const StatorTensorDesc* d = reader->find(name);
@@ -323,7 +451,9 @@ Status NcWeights::load(CudaDevice& dev, CudaStream& stream, const std::string& b
 
     // Global tensors
     NCW_TRY(require_tensor("tok_embeddings.weight", &w->embed, ShardOp::RowSplit));
-    NCW_TRY(require_tensor("output.weight", &w->output, ShardOp::RowSplit));
+    NCW_TRY(require_quant_tensor("output.weight", &w->output, &w->output_q, &w->output_q4,
+                                 int4_in_e32_target(opts.trunk_quant), ShardOp::RowSplit, UINT32_MAX,
+                                 /*is_lm_head=*/true));
     NCW_TRY(require_tensor("norm.weight", &w->final_norm, ShardOp::Replicate));
     NCW_TRY(require_tensor("wide_residual_readout.read_logit", &w->readout_logits, ShardOp::Replicate, true));
 
@@ -334,22 +464,24 @@ Status NcWeights::load(CudaDevice& dev, CudaStream& stream, const std::string& b
         return Status::Ok();
     };
 
-    auto bind_dsa_and_moe = [&](const std::string& p, NcBlockWeights& B, bool has_wide_res) -> Status {
+    auto bind_dsa = [&](const std::string& p, NcBlockWeights& B, bool has_wide_res) -> Status {
         NCW_TRY(require_tensor(p + "attention_norm.weight", &B.attention_norm, ShardOp::Replicate));
         if (has_wide_res) NCW_TRY(bind_wr(p + "attention_connection.", &B.attn_wr));
-        NCW_TRY(require_tensor(p + "attention.wq.weight", &B.dsa_wq, ShardOp::RowSplit));
-        NCW_TRY(require_tensor(p + "attention.wk.weight", &B.dsa_wk, ShardOp::Replicate));
-        NCW_TRY(require_tensor(p + "attention.wv.weight", &B.dsa_wv, ShardOp::Replicate));
-        NCW_TRY(require_tensor(p + "attention.wo.weight", &B.dsa_wo, ShardOp::ColSplit));
-        NCW_TRY(require_tensor(p + "attention.indexer.wq_b.weight", &B.idx_wq_b, ShardOp::Replicate));
-        NCW_TRY(require_tensor(p + "attention.indexer.wk.weight", &B.idx_wk, ShardOp::Replicate));
+        NCW_TRY(require_linear(p + "attention.wq.weight", &B.dsa_wq, B, kNcLinDsaWq, ShardOp::RowSplit));
+        NCW_TRY(require_linear(p + "attention.wk.weight", &B.dsa_wk, B, kNcLinDsaWk, ShardOp::Replicate));
+        NCW_TRY(require_linear(p + "attention.wv.weight", &B.dsa_wv, B, kNcLinDsaWv, ShardOp::Replicate));
+        NCW_TRY(require_linear(p + "attention.wo.weight", &B.dsa_wo, B, kNcLinDsaWo, ShardOp::ColSplit));
+        NCW_TRY(require_linear(p + "attention.indexer.wq_b.weight", &B.idx_wq_b, B, kNcLinIdxWqB, ShardOp::Replicate));
+        NCW_TRY(require_linear(p + "attention.indexer.wk.weight", &B.idx_wk, B, kNcLinIdxWk, ShardOp::Replicate));
         NCW_TRY(require_tensor(p + "attention.indexer.weights_proj.weight", &B.idx_weights_proj, ShardOp::Replicate));
         NCW_TRY(require_tensor(p + "attention.indexer.q_input_norm.weight", &B.idx_q_norm_w, ShardOp::Replicate));
         NCW_TRY(require_tensor(p + "attention.indexer.q_input_norm.bias", &B.idx_q_norm_b, ShardOp::Replicate));
         NCW_TRY(require_tensor(p + "attention.indexer.k_norm.weight", &B.idx_k_norm_w, ShardOp::Replicate));
         NCW_TRY(require_tensor(p + "attention.indexer.k_norm.bias", &B.idx_k_norm_b, ShardOp::Replicate));
+        return Status::Ok();
+    };
 
-        // Shortcut MoE
+    auto bind_moe = [&](const std::string& p, NcBlockWeights& B, bool has_wide_res) -> Status {
         NCW_TRY(require_tensor(p + "ffn_norm.weight", &B.ffn_norm, ShardOp::Replicate));
         if (has_wide_res) {
             NCW_TRY(bind_wr(p + "ffn_connection.", &B.ffn_wr));
@@ -358,13 +490,22 @@ Status NcWeights::load(CudaDevice& dev, CudaStream& stream, const std::string& b
         NCW_TRY(require_tensor(p + "shortcut_moe_pre_norm.weight", &B.moe_pre_norm, ShardOp::Replicate));
         NCW_TRY(require_tensor(p + "gate.weight", &B.moe_gate, ShardOp::Replicate));
         NCW_TRY(require_tensor(p + "router_biases", &B.moe_router_bias, ShardOp::Replicate, true));
-        NCW_TRY(require_tensor(p + "routed_expert_down_proj.weight", &B.moe_down_proj, ShardOp::Replicate));
+        NCW_TRY(require_linear(p + "routed_expert_down_proj.weight", &B.moe_down_proj, B, kNcLinMoeDown,
+                               ShardOp::Replicate));
         NCW_TRY(require_tensor(p + "routed_expert_norm.weight", &B.moe_expert_norm, ShardOp::Replicate));
-        NCW_TRY(require_tensor(p + "routed_expert_up_proj.weight", &B.moe_up_proj, ShardOp::Replicate));
+        NCW_TRY(require_linear(p + "routed_expert_up_proj.weight", &B.moe_up_proj, B, kNcLinMoeUp, ShardOp::Replicate));
         NCW_TRY(require_mxfp4(p + "experts.w1", &B.moe_w1_blocks, &B.moe_w1_scales, ShardOp::RowSplit));
         NCW_TRY(require_mxfp4(p + "experts.w2", &B.moe_w2_blocks, &B.moe_w2_scales, ShardOp::ColSplit));
-        NCW_TRY(require_tensor(p + "shared_experts.w1.weight", &B.shared_w1, ShardOp::RowSplit));
-        NCW_TRY(require_tensor(p + "shared_experts.w2.weight", &B.shared_w2, ShardOp::ColSplit));
+        NCW_TRY(require_linear(p + "shared_experts.w1.weight", &B.shared_w1, B, kNcLinSharedW1, ShardOp::RowSplit));
+        NCW_TRY(require_linear(p + "shared_experts.w2.weight", &B.shared_w2, B, kNcLinSharedW2, ShardOp::ColSplit));
+        return Status::Ok();
+    };
+
+    auto bind_dense = [&](const std::string& fp, NcBlockWeights& B) -> Status {
+        NCW_TRY(require_tensor(fp + "ffn_norm.weight", &B.ffn_norm, ShardOp::Replicate));
+        NCW_TRY(bind_wr(fp + "ffn_connection.", &B.ffn_wr));
+        NCW_TRY(require_linear(fp + "ffn.ffn.w1.weight", &B.ffn_w1, B, kNcLinFfnW1, ShardOp::RowSplit));
+        NCW_TRY(require_linear(fp + "ffn.ffn.w2.weight", &B.ffn_w2, B, kNcLinFfnW2, ShardOp::ColSplit));
         return Status::Ok();
     };
 
@@ -378,10 +519,11 @@ Status NcWeights::load(CudaDevice& dev, CudaStream& stream, const std::string& b
         if (spec.is_gdp()) {
             NCW_TRY(require_tensor(mp + "attention_norm.weight", &B.attention_norm, ShardOp::Replicate));
             NCW_TRY(bind_wr(mp + "attention_connection.", &B.attn_wr));
-            NCW_TRY(require_tensor(mp + "attention.wq.weight", &B.gdp_wq, ShardOp::RowSplit));
-            NCW_TRY(require_tensor(mp + "attention.wk.weight", &B.gdp_wk, ShardOp::RowSplit));
-            NCW_TRY(require_tensor(mp + "attention.wv.weight", &B.gdp_wv, ShardOp::RowSplit));
-            NCW_TRY(require_tensor(mp + "attention.wo_gate.weight", &B.gdp_wo_gate, ShardOp::RowSplit));
+            NCW_TRY(require_linear(mp + "attention.wq.weight", &B.gdp_wq, B, kNcLinGdpWq, ShardOp::RowSplit));
+            NCW_TRY(require_linear(mp + "attention.wk.weight", &B.gdp_wk, B, kNcLinGdpWk, ShardOp::RowSplit));
+            NCW_TRY(require_linear(mp + "attention.wv.weight", &B.gdp_wv, B, kNcLinGdpWv, ShardOp::RowSplit));
+            NCW_TRY(require_linear(mp + "attention.wo_gate.weight", &B.gdp_wo_gate, B, kNcLinGdpWoGate,
+                                   ShardOp::RowSplit));
             NCW_TRY(require_tensor(mp + "attention.w_decay.weight", &B.gdp_w_decay, ShardOp::RowSplit));
             NCW_TRY(require_tensor(mp + "attention.w_beta.weight", &B.gdp_w_beta, ShardOp::RowSplit));
             NCW_TRY(require_tensor(mp + "attention.q_conv1d.weight", &B.gdp_q_conv, ShardOp::RowSplit));
@@ -394,55 +536,16 @@ Status NcWeights::load(CudaDevice& dev, CudaStream& stream, const std::string& b
             if (on_desc == nullptr) return werr("missing " + mp + "attention.o_norm.weight");
             const ShardOp on_sh = (on_desc->shape[0] == cfg.gdp_v_head_dim) ? ShardOp::Replicate : ShardOp::RowSplit;
             NCW_TRY(require_tensor(mp + "attention.o_norm.weight", &B.gdp_o_norm, on_sh));
-            NCW_TRY(require_tensor(mp + "attention.wo.weight", &B.gdp_wo, ShardOp::ColSplit));
-
-            if (spec.is_dense()) {
-                const std::string fp = "layers." + std::to_string(spec.ffn_sublayer) + ".";
-                NCW_TRY(require_tensor(fp + "ffn_norm.weight", &B.ffn_norm, ShardOp::Replicate));
-                NCW_TRY(bind_wr(fp + "ffn_connection.", &B.ffn_wr));
-                NCW_TRY(require_tensor(fp + "ffn.ffn.w1.weight", &B.ffn_w1, ShardOp::RowSplit));
-                NCW_TRY(require_tensor(fp + "ffn.ffn.w2.weight", &B.ffn_w2, ShardOp::ColSplit));
-            } else if (spec.is_moe()) {
-                NCW_TRY(require_tensor(mp + "ffn_norm.weight", &B.ffn_norm, ShardOp::Replicate));
-                NCW_TRY(bind_wr(mp + "ffn_connection.", &B.ffn_wr));
-                NCW_TRY(require_tensor(mp + "shortcut_moe_reader.read_logit", &B.moe_reader_logits, ShardOp::Replicate, true));
-                NCW_TRY(require_tensor(mp + "shortcut_moe_pre_norm.weight", &B.moe_pre_norm, ShardOp::Replicate));
-                NCW_TRY(require_tensor(mp + "gate.weight", &B.moe_gate, ShardOp::Replicate));
-                NCW_TRY(require_tensor(mp + "router_biases", &B.moe_router_bias, ShardOp::Replicate, true));
-                NCW_TRY(require_tensor(mp + "routed_expert_down_proj.weight", &B.moe_down_proj, ShardOp::Replicate));
-                NCW_TRY(require_tensor(mp + "routed_expert_norm.weight", &B.moe_expert_norm, ShardOp::Replicate));
-                NCW_TRY(require_tensor(mp + "routed_expert_up_proj.weight", &B.moe_up_proj, ShardOp::Replicate));
-                NCW_TRY(require_mxfp4(mp + "experts.w1", &B.moe_w1_blocks, &B.moe_w1_scales, ShardOp::RowSplit));
-                NCW_TRY(require_mxfp4(mp + "experts.w2", &B.moe_w2_blocks, &B.moe_w2_scales, ShardOp::ColSplit));
-                NCW_TRY(require_tensor(mp + "shared_experts.w1.weight", &B.shared_w1, ShardOp::RowSplit));
-                NCW_TRY(require_tensor(mp + "shared_experts.w2.weight", &B.shared_w2, ShardOp::ColSplit));
-            }
+            NCW_TRY(require_linear(mp + "attention.wo.weight", &B.gdp_wo, B, kNcLinGdpWo, ShardOp::ColSplit));
         } else {
-            // DSA block (optionally followed by Shortcut MoE or Dense FFN)
-            if (spec.is_moe()) {
-                NCW_TRY(bind_dsa_and_moe(mp, B, true));
-            } else {
-                NCW_TRY(require_tensor(mp + "attention_norm.weight", &B.attention_norm, ShardOp::Replicate));
-                NCW_TRY(bind_wr(mp + "attention_connection.", &B.attn_wr));
-                NCW_TRY(require_tensor(mp + "attention.wq.weight", &B.dsa_wq, ShardOp::RowSplit));
-                NCW_TRY(require_tensor(mp + "attention.wk.weight", &B.dsa_wk, ShardOp::Replicate));
-                NCW_TRY(require_tensor(mp + "attention.wv.weight", &B.dsa_wv, ShardOp::Replicate));
-                NCW_TRY(require_tensor(mp + "attention.wo.weight", &B.dsa_wo, ShardOp::ColSplit));
-                NCW_TRY(require_tensor(mp + "attention.indexer.wq_b.weight", &B.idx_wq_b, ShardOp::Replicate));
-                NCW_TRY(require_tensor(mp + "attention.indexer.wk.weight", &B.idx_wk, ShardOp::Replicate));
-                NCW_TRY(require_tensor(mp + "attention.indexer.weights_proj.weight", &B.idx_weights_proj, ShardOp::Replicate));
-                NCW_TRY(require_tensor(mp + "attention.indexer.q_input_norm.weight", &B.idx_q_norm_w, ShardOp::Replicate));
-                NCW_TRY(require_tensor(mp + "attention.indexer.q_input_norm.bias", &B.idx_q_norm_b, ShardOp::Replicate));
-                NCW_TRY(require_tensor(mp + "attention.indexer.k_norm.weight", &B.idx_k_norm_w, ShardOp::Replicate));
-                NCW_TRY(require_tensor(mp + "attention.indexer.k_norm.bias", &B.idx_k_norm_b, ShardOp::Replicate));
-                if (spec.is_dense()) {
-                    const std::string fp = "layers." + std::to_string(spec.ffn_sublayer) + ".";
-                    NCW_TRY(require_tensor(fp + "ffn_norm.weight", &B.ffn_norm, ShardOp::Replicate));
-                    NCW_TRY(bind_wr(fp + "ffn_connection.", &B.ffn_wr));
-                    NCW_TRY(require_tensor(fp + "ffn.ffn.w1.weight", &B.ffn_w1, ShardOp::RowSplit));
-                    NCW_TRY(require_tensor(fp + "ffn.ffn.w2.weight", &B.ffn_w2, ShardOp::ColSplit));
-                }
-            }
+            NCW_TRY(bind_dsa(mp, B, /*has_wide_res=*/true));
+        }
+
+        if (spec.is_dense()) {
+            const std::string fp = "layers." + std::to_string(spec.ffn_sublayer) + ".";
+            NCW_TRY(bind_dense(fp, B));
+        } else if (spec.is_moe()) {
+            NCW_TRY(bind_moe(mp, B, /*has_wide_res=*/true));
         }
     }
 
@@ -454,18 +557,24 @@ Status NcWeights::load(CudaDevice& dev, CudaStream& stream, const std::string& b
         NCW_TRY(require_tensor("mtp_norm_e.weight", &w->mtp.norm_e, ShardOp::Replicate));
         NCW_TRY(require_tensor("mtp_norm_h.weight", &w->mtp.norm_h, ShardOp::Replicate));
         NCW_TRY(require_tensor("mtp_norm.weight", &w->mtp.norm, ShardOp::Replicate));
+        const QuantTarget mtp_lin_q = int4_in_e32_target(opts.trunk_quant);
         if (cfg.tp_size == 1u) {
             // Split [dim, 2*dim] into two [dim, dim] column halves so MTP body uses uniform [dim, dim] GEMMs.
-            NCW_TRY(require_tensor("mtp_linear.weight", &w->mtp.lin[0], ShardOp::ColSplit, false, 0u));
-            NCW_TRY(require_tensor("mtp_linear.weight", &w->mtp.lin[1], ShardOp::ColSplit, false, 1u));
+            NCW_TRY(require_quant_tensor("mtp_linear.weight", &w->mtp.lin[0], &w->mtp.lin_q[0], &w->mtp.lin_q4[0],
+                                         mtp_lin_q, ShardOp::ColSplit, 0u));
+            NCW_TRY(require_quant_tensor("mtp_linear.weight", &w->mtp.lin[1], &w->mtp.lin_q[1], &w->mtp.lin_q4[1],
+                                         mtp_lin_q, ShardOp::ColSplit, 1u));
         } else {
-            NCW_TRY(require_tensor("mtp_linear.weight", &w->mtp.lin[0], ShardOp::ColSplit));
+            NCW_TRY(require_quant_tensor("mtp_linear.weight", &w->mtp.lin[0], &w->mtp.lin_q[0], &w->mtp.lin_q4[0],
+                                         mtp_lin_q, ShardOp::ColSplit));
         }
-        NCW_TRY(bind_dsa_and_moe("mtp_layers.0.", w->mtp.blk, /*has_wide_res=*/false));
+        NCW_TRY(bind_dsa("mtp_layers.0.", w->mtp.blk, /*has_wide_res=*/false));
+        NCW_TRY(bind_moe("mtp_layers.0.", w->mtp.blk, /*has_wide_res=*/false));
     }
 
-    // Plan consolidated device slab offsets
-    uint64_t slab_bytes = 0;
+    // Plan consolidated device slab offsets (quantized tensors allocate ONLY q + scale/meta, zero BF16 bytes!)
+    uint64_t slab_bytes        = 0;
+    uint64_t quant_stage_bytes = 0;
     for (LoadItem& it : items) {
         it.slab_off = slab_bytes;
         slab_bytes  = align_up(slab_bytes + it.data_bytes_local, kViewAlign);
@@ -473,11 +582,23 @@ Status NcWeights::load(CudaDevice& dev, CudaStream& stream, const std::string& b
             it.aux_slab_off = slab_bytes;
             slab_bytes      = align_up(slab_bytes + it.aux_bytes_local, kViewAlign);
         }
+        if (it.quant != QuantTarget::None) {
+            const uint64_t rowb  = uint64_t(it.cols_local) * 2u;
+            const uint64_t fullb = uint64_t(it.rows_local) * rowb;
+            const uint64_t need  = std::max(rowb, std::min(fullb, kMaxQuantStageBytes));
+            quant_stage_bytes    = std::max(quant_stage_bytes, need);
+        }
     }
     slab_bytes = align_up(slab_bytes, kSlabAlign);
     NCW_TRY(dev.alloc_device(slab_bytes, kSlabAlign, &w->slab_));
 
-    // Stream each tensor from disk -> host temporary -> H2D -> sync -> free temporary
+    // Single temporary device staging buffer for load-time strip quantization (<= 64 MiB; freed on scope exit)
+    CudaBuffer quant_stage;
+    if (quant_stage_bytes > 0u) {
+        NCW_TRY(dev.alloc_device(align_up(quant_stage_bytes, kSlabAlign), kSlabAlign, &quant_stage));
+    }
+
+    // Stream each tensor from disk -> host temporary -> H2D (+ optional strip quantize) -> sync -> free temporary
     std::vector<uint8_t> tmp_src;
     std::vector<uint8_t> tmp_dst;
     uint64_t peak_host = 0;
@@ -488,6 +609,86 @@ Status NcWeights::load(CudaDevice& dev, CudaStream& stream, const std::string& b
 
     for (LoadItem& it : items) {
         const StatorTensorDesc& d = *it.desc;
+
+        if (it.quant != QuantTarget::None) {
+            // Quantized linear: leave BF16 view invalid (zero dead BF16 bytes!), bind quantized views in w->slab_.
+            *it.dst_view = BufferView{};
+            if (it.quant == QuantTarget::Fp8) {
+                it.fp8_dst->q     = w->slab_.view(it.slab_off, it.data_bytes_local);
+                it.fp8_dst->scale = w->slab_.view(it.aux_slab_off, it.aux_bytes_local);
+            } else {
+                it.int4_dst->q    = w->slab_.view(it.slab_off, it.data_bytes_local);
+                it.int4_dst->meta = w->slab_.view(it.aux_slab_off, it.aux_bytes_local);
+            }
+
+            const uint64_t foff      = reader->data_file_offset(d);
+            const uint64_t loc_rowb  = uint64_t(it.cols_local) * 2u;
+            const bool     col_slice = (it.col_half != UINT32_MAX) || (it.shard == ShardOp::ColSplit && slice_tp > 1u);
+
+            auto quantize_strip = [&](uint32_t row0, uint32_t take_rows) -> Status {
+                const uint64_t   strip_bytes = uint64_t(take_rows) * loc_rowb;
+                const BufferView stage_view  = quant_stage.view(0u, strip_bytes);
+                NCW_TRY(stream.copy_h2d_async(stage_view, tmp_dst.data(), strip_bytes));
+                if (it.quant == QuantTarget::Fp8) {
+                    const BufferView q_sl = w->slab_.view(it.slab_off + uint64_t(row0) * it.cols_local,
+                                                          uint64_t(take_rows) * it.cols_local);
+                    const BufferView s_sl = w->slab_.view(it.aux_slab_off + uint64_t(row0) * 4u,
+                                                          uint64_t(take_rows) * 4u);
+                    NCW_TRY(launch_nc_fp8_quantize_rows(stream, stage_view, q_sl, s_sl, take_rows, it.cols_local));
+                } else {
+                    const uint64_t   q_rowb = uint64_t(it.cols_local) / 2u;
+                    const uint64_t   m_rowb = (uint64_t(it.cols_local) / kNcInt4GroupSize) * 4u;
+                    const BufferView q_sl   = w->slab_.view(it.slab_off + uint64_t(row0) * q_rowb,
+                                                            uint64_t(take_rows) * q_rowb);
+                    const BufferView m_sl   = w->slab_.view(it.aux_slab_off + uint64_t(row0) * m_rowb,
+                                                            uint64_t(take_rows) * m_rowb);
+                    NCW_TRY(launch_nc_int4_quantize_g32(stream, stage_view, q_sl, m_sl, take_rows, it.cols_local));
+                }
+                return stream.synchronize();
+            };
+
+            if (col_slice) {
+                const uint32_t part_i         = (it.col_half != UINT32_MAX) ? it.col_half : slice_rank;
+                const uint64_t full_rowb      = d.shape[1] * 2u;
+                const uint32_t max_rows_stage = static_cast<uint32_t>(std::max<uint64_t>(1u, quant_stage.size / loc_rowb));
+                const uint32_t max_rows_src   = static_cast<uint32_t>(std::max<uint64_t>(1u, kMaxQuantStageBytes / full_rowb));
+                const uint32_t strip_rows     = std::max<uint32_t>(1u, std::min(max_rows_stage, max_rows_src));
+                const uint32_t first_take     = std::min(strip_rows, it.rows_local);
+                tmp_src.resize(static_cast<size_t>(uint64_t(first_take) * full_rowb));
+                tmp_dst.resize(static_cast<size_t>(uint64_t(first_take) * loc_rowb));
+                note_peak(tmp_src.size() + tmp_dst.size());
+                uint32_t row0 = 0;
+                while (row0 < it.rows_local) {
+                    const uint32_t take = std::min(strip_rows, it.rows_local - row0);
+                    NCW_TRY(reader->read(foff + uint64_t(row0) * full_rowb, uint64_t(take) * full_rowb, tmp_src.data()));
+                    gather_byte_cols(tmp_src.data(), take, full_rowb, uint64_t(part_i) * loc_rowb, loc_rowb,
+                                     tmp_dst.data());
+                    NCW_TRY(quantize_strip(row0, take));
+                    row0 += take;
+                }
+            } else {
+                const uint64_t raw_len    = (it.shard == ShardOp::RowSplit && slice_tp > 1u)
+                                                ? (d.byte_length / slice_tp)
+                                                : d.byte_length;
+                const uint64_t raw_off    = (it.shard == ShardOp::RowSplit && slice_tp > 1u)
+                                                ? (slice_rank * raw_len)
+                                                : 0u;
+                const uint32_t strip_rows = static_cast<uint32_t>(std::max<uint64_t>(1u, quant_stage.size / loc_rowb));
+                const uint32_t first_take = std::min(strip_rows, it.rows_local);
+                tmp_dst.resize(static_cast<size_t>(uint64_t(first_take) * loc_rowb));
+                note_peak(tmp_dst.size());
+                uint32_t row0 = 0;
+                while (row0 < it.rows_local) {
+                    const uint32_t take = std::min(strip_rows, it.rows_local - row0);
+                    NCW_TRY(reader->read(foff + raw_off + uint64_t(row0) * loc_rowb, uint64_t(take) * loc_rowb,
+                                         tmp_dst.data()));
+                    NCW_TRY(quantize_strip(row0, take));
+                    row0 += take;
+                }
+            }
+            continue;
+        }
+
         *it.dst_view = w->slab_.view(it.slab_off, it.data_bytes_local);
         if (it.aux_view != nullptr) {
             *it.aux_view = w->slab_.view(it.aux_slab_off, it.aux_bytes_local);

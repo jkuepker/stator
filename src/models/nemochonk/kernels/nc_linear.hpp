@@ -1,6 +1,6 @@
 #pragma once
 
-// src/models/nemochonk/kernels/nc_linear.hpp — NemoChonk trunk linear ops, FP8 E4M3FN quantize/dequant,
+// src/models/nemochonk/kernels/nc_linear.hpp — NemoChonk trunk linear ops, FP8 E4M3FN & INT4-g32 quantize/dequant,
 // grouped multi-segment decode GEMV (M <= 16), BF16 residual add, device greedy argmax, and device-side MTP
 // draft chaining (sm_121a warp-32 CUDA).
 //
@@ -37,6 +37,24 @@ Status launch_nc_fp8_dequant_bf16(CudaStream& stream, BufferView q_fp8, BufferVi
                                   uint32_t rows, uint32_t cols);
 
 // ============================================================================
+// 1b. Load-time MSE-clipped asymmetric INT4-g32 quantization & BF16 dequant
+// ============================================================================
+inline constexpr uint32_t kNcInt4GroupSize = 32u;
+
+// Load-time MSE-clipped asymmetric INT4-g32 quantization (tonyd2wild E32 algorithm):
+// Per output row, groups of 32 along K (cols % 32 == 0).
+// q_int4: packed U8 [rows, cols / 2] (8 x uint4 per uint32 along K, nibble j at bits [4j..4j+3], 16 B aligned).
+// meta_u32: U32 [rows, cols / 32] (4 B aligned): low 16 bits = BF16 scale, bits 16..19 = uint4 zero_point [0..15].
+// Dequant: w_hat = (float(q) - float(zp)) * f32(scale_bf16).
+// w_bf16 16 B aligned, q_int4 16 B aligned, meta_u32 4 B aligned.
+Status launch_nc_int4_quantize_g32(CudaStream& stream, BufferView w_bf16, BufferView q_int4, BufferView meta_u32,
+                                   uint32_t rows, uint32_t cols);
+
+// out_bf16[r, c] = bf16_rne((float(q) - float(zp)) * scale). cols % 32 == 0; q_int4 / out_bf16 16 B, meta_u32 4 B aligned.
+Status launch_nc_int4_dequant_bf16(CudaStream& stream, BufferView q_int4, BufferView meta_u32, BufferView out_bf16,
+                                   uint32_t rows, uint32_t cols);
+
+// ============================================================================
 // 2. Grouped multi-segment decode GEMV (M <= 16, 0-bit rows-exact)
 // ============================================================================
 // One launch computes up to kNcGemvMaxSegs independent products over M activation rows:
@@ -52,19 +70,21 @@ inline constexpr uint32_t kNcGemvMaxRows = 16u;
 inline constexpr uint32_t kNcGemvMaxSegs = 10u;
 
 struct NcGemvSeg {
-    BufferView w;              // FP8 [N, K] U8 (fp8 = true) or BF16 [N, K]
-    BufferView scale;          // F32 [N] (FP8 only)
+    BufferView w;              // FP8 [N, K] U8 (fp8 = true), INT4-g32 [N, K/2] U8 (int4_g32 = true), or BF16 [N, K]
+    BufferView scale;          // F32 [N] (FP8) or meta_u32 U32 [N, K/32] (INT4-g32)
     BufferView out;            // BF16 / F32; must hold (M - 1) * ldc + N elements
-    uint32_t   n       = 0;
-    uint32_t   ldc     = 0;    // 0 => n
-    bool       fp8     = false;
-    bool       out_f32 = false;
+    uint32_t   n        = 0;
+    uint32_t   ldc      = 0;   // 0 => n
+    bool       fp8      = false;
+    bool       int4_g32 = false;  // w = q_int4 [N, K/2] U8, scale = meta_u32 [N, K/32] U32; mutually exclusive with fp8
+    bool       out_f32  = false;
     BufferView x;              // optional per-segment activation [M, k] (invalid => the launch x)
-    uint32_t   k       = 0;    // per-segment K (0 => the launch K); % 16 == 0
+    uint32_t   k        = 0;   // per-segment K (0 => the launch K); % 16 == 0 (% 32 == 0 when int4_g32)
 };
 
-// Requires 1 <= M <= 16, K % 16 == 0, 1 <= nseg <= kNcGemvMaxSegs; x / w 16 B aligned, out 2 B (BF16) / 4 B (F32).
-// The launch x may be invalid when every segment brings its own.
+// Requires 1 <= M <= 16, K % 16 == 0 (K % 32 == 0 for INT4-g32), 1 <= nseg <= kNcGemvMaxSegs; x / w 16 B aligned,
+// scale 4 B aligned, out 2 B (BF16) / 4 B (F32). The launch x may be invalid when every segment brings its own.
+// Segments may mix BF16, FP8, and INT4-g32 formats (partitioned on host into up to 3 homogeneous launches).
 Status launch_nc_gemv(CudaStream& stream, BufferView x_bf16, uint32_t M, uint32_t K, const NcGemvSeg* segs,
                       uint32_t nseg);
 

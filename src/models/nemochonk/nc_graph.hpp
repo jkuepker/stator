@@ -42,17 +42,18 @@ struct NcDebugResult {
 };
 
 struct NcEngineReport {
-    uint32_t slots          = 0;
-    uint64_t weight_bytes   = 0;
-    uint64_t state_bytes    = 0;
-    uint64_t scratch_bytes  = 0;
-    uint32_t max_tokens     = 0;
-    bool     mtp_on         = false;
-    uint32_t mtp_depth      = 0;
-    bool     trunk_fp8      = false;
-    bool     cuda_graphs_on = false;
-    uint64_t graph_captures = 0;
-    uint64_t graph_launches = 0;
+    uint32_t slots            = 0;
+    uint64_t weight_bytes     = 0;
+    uint64_t state_bytes      = 0;
+    uint64_t scratch_bytes    = 0;
+    uint32_t max_tokens       = 0;
+    bool     mtp_on           = false;
+    uint32_t mtp_depth        = 0;
+    bool     trunk_fp8        = false;
+    uint8_t  trunk_quant_mode = 0;
+    bool     cuda_graphs_on   = false;
+    uint64_t graph_captures   = 0;
+    uint64_t graph_launches   = 0;
 };
 
 class NemoChonkEngine final : public Engine {

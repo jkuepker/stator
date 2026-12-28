@@ -63,6 +63,96 @@ uint32_t env_u32(const char* name, uint32_t dflt) noexcept {
     return static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
 }
 
+Status parse_trunk_quant_env(NcTrunkQuantMode* out) {
+    if (env_flag("STATOR_NO_NC_TRUNK_QUANT") || env_flag("STATOR_NO_NC_TRUNK_FP8")) {
+        *out = NcTrunkQuantMode::Bf16;
+        return Status::Ok();
+    }
+    const char* v = std::getenv("STATOR_NC_TRUNK_QUANT");
+    if (v == nullptr || v[0] == '\0') {
+        *out = NcTrunkQuantMode::E32;
+        return Status::Ok();
+    }
+    std::string s(v);
+    for (char& c : s) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    if (s == "bf16" || s == "none" || s == "off" || s == "0") {
+        *out = NcTrunkQuantMode::Bf16;
+        return Status::Ok();
+    }
+    if (s == "fp8") {
+        *out = NcTrunkQuantMode::Fp8;
+        return Status::Ok();
+    }
+    if (s == "e32") {
+        *out = NcTrunkQuantMode::E32;
+        return Status::Ok();
+    }
+    return Status::Err(ErrorCode::InvalidArgument,
+                       "nemochonk: invalid STATOR_NC_TRUNK_QUANT='" + std::string(v) + "' (expected bf16|fp8|e32)");
+}
+
+const char* trunk_quant_weight_tier(NcTrunkQuantMode m) noexcept {
+    switch (m) {
+        case NcTrunkQuantMode::E32:  return "e32+mxfp4_g32";
+        case NcTrunkQuantMode::Fp8:  return "fp8+mxfp4_g32";
+        case NcTrunkQuantMode::Bf16: return "bf16+mxfp4_g32";
+    }
+    return "bf16+mxfp4_g32";
+}
+
+const char* trunk_quant_short_name(NcTrunkQuantMode m) noexcept {
+    switch (m) {
+        case NcTrunkQuantMode::E32:  return "e32";
+        case NcTrunkQuantMode::Fp8:  return "fp8";
+        case NcTrunkQuantMode::Bf16: return "bf16";
+    }
+    return "bf16";
+}
+
+struct NcLinearRef {
+    BufferView  bf16;
+    NcQuantView fp8;
+    NcInt4View  int4;
+};
+
+NcLinearRef lin_ref(const NcBlockWeights& B, const BufferView& bf16, NcLin idx) noexcept {
+    return NcLinearRef{bf16, B.q[idx], B.q4[idx]};
+}
+
+NcLinearRef lin_ref_bf16(const BufferView& bf16) noexcept {
+    return NcLinearRef{bf16, NcQuantView{}, NcInt4View{}};
+}
+
+NcLinearRef lin_ref_output(const NcWeights& w) noexcept {
+    return NcLinearRef{w.output, w.output_q, w.output_q4};
+}
+
+NcLinearRef lin_ref_mtp(const NcMtpWeights& m, uint32_t i) noexcept {
+    return NcLinearRef{m.lin[i], m.lin_q[i], m.lin_q4[i]};
+}
+
+void fill_seg(NcGemvSeg* seg, const NcLinearRef& ref, const BufferView& out, uint32_t N, uint32_t ldc = 0,
+              bool out_f32 = false) noexcept {
+    *seg         = NcGemvSeg{};
+    seg->out     = out;
+    seg->n       = N;
+    seg->ldc     = ldc;
+    seg->out_f32 = out_f32;
+    if (ref.int4.valid()) {
+        seg->w        = ref.int4.q;
+        seg->scale    = ref.int4.meta;
+        seg->int4_g32 = true;
+    } else if (ref.fp8.valid()) {
+        seg->w     = ref.fp8.q;
+        seg->scale = ref.fp8.scale;
+        seg->fp8   = true;
+    } else {
+        seg->w = ref.bf16;
+    }
+}
+
 constexpr uint32_t kTpMagic = 0x4E435450u;  // "NCTP"
 
 enum class TpCmdKind : uint32_t {
@@ -275,17 +365,20 @@ struct NemoChonkEngine::Impl {
     std::unique_ptr<NcStatePool>       pool;
 
     // Runtime latched flags (zero getenv on hot path)
-    bool     tp            = false;
-    uint32_t tp_rank       = 0;
-    uint32_t tp_size       = 1;
-    bool     graphs_on     = false;
-    bool     fuse_ar       = true;
-    bool     use_moe_mma   = true;
-    bool     use_mtp_chain = true;
-    bool     mtp_on        = false;
-    uint32_t mtp_depth     = 0;
-    uint32_t max_tokens    = 2048;
-    uint32_t idx_max_stride = 0;
+    bool             tp            = false;
+    uint32_t         tp_rank       = 0;
+    uint32_t         tp_size       = 1;
+    NcTrunkQuantMode trunk_quant   = NcTrunkQuantMode::E32;
+    bool             graphs_on     = false;
+    bool             mtp_graph_on  = false;
+    bool             fuse_ar       = true;
+    bool             use_moe_mma   = true;
+    bool             use_mtp_chain = true;
+    bool             mtp_on        = false;
+    bool             profile_on    = false;
+    uint32_t         mtp_depth     = 0;
+    uint32_t         max_tokens    = 2048;
+    uint32_t         idx_max_stride = 0;
 
     // Scratch buffers (allocated once at create())
     StepBlobLayout blob_layout{};
@@ -354,10 +447,45 @@ struct NemoChonkEngine::Impl {
     CudaBuffer     xchg_buf;          // F32 [2 * max_T * 2]
     CudaBuffer     am_pinned;         // pinned host for argmax / xchg D2H
     CudaBuffer     lt_ws_buf;         // 32 MiB cuBLASLt workspace
+    CudaBuffer     dequant_buf;       // reusable prefill BF16 dequant scratch (0 B in Bf16 mode; excludes lm_head)
 
     uint64_t       scratch_bytes = 0;
     uint64_t       graph_captures = 0;
     uint64_t       graph_launches = 0;
+
+    // Optional lightweight phase timing (STATOR_NC_PROFILE=1)
+    double         prof_prefill_ms    = 0.0;
+    double         prof_decode_ms     = 0.0;
+    double         prof_mtp_ms        = 0.0;
+    uint64_t       prof_prefill_toks  = 0;
+    uint64_t       prof_decode_steps  = 0;
+    uint64_t       prof_mtp_steps     = 0;
+
+    void reset_prof() noexcept {
+        prof_prefill_ms   = 0.0;
+        prof_decode_ms    = 0.0;
+        prof_mtp_ms       = 0.0;
+        prof_prefill_toks = 0;
+        prof_decode_steps = 0;
+        prof_mtp_steps    = 0;
+    }
+
+    void emit_prof(const char* tag, uint32_t gen_toks) const noexcept {
+        if (!profile_on) return;
+        const double pf_tps = (prof_prefill_ms > 0.0) ? (double(prof_prefill_toks) * 1000.0 / prof_prefill_ms) : 0.0;
+        const double dc_ms  = prof_decode_ms + prof_mtp_ms;
+        const double dc_tps = (dc_ms > 0.0 && gen_toks > 0u) ? (double(gen_toks) * 1000.0 / dc_ms) : 0.0;
+        std::fprintf(stderr,
+                     "[nc-prof r%u %s] quant=%s prefill=%.2fms (%llu tok, %.1f tok/s) "
+                     "decode=%.2fms (%llu steps) mtp=%.2fms (%llu steps) gen=%u (%.1f tok/s) graphs=%llu/%llu\n",
+                     tp_rank, tag, trunk_quant_short_name(trunk_quant), prof_prefill_ms,
+                     static_cast<unsigned long long>(prof_prefill_toks), pf_tps, prof_decode_ms,
+                     static_cast<unsigned long long>(prof_decode_steps), prof_mtp_ms,
+                     static_cast<unsigned long long>(prof_mtp_steps), gen_toks, dc_tps,
+                     static_cast<unsigned long long>(graph_captures),
+                     static_cast<unsigned long long>(graph_launches));
+        std::fflush(stderr);
+    }
 
     // Worker & request queue
     struct PendingReq {
@@ -393,32 +521,51 @@ struct NemoChonkEngine::Impl {
         return st;
     }
 
-    // Linear helper: uses rows-exact nc_gemv for M <= 16 (or strict_rows_exact), cuBLASLt BF16 GEMM for M > 16.
-    Status linear_bf16(const BufferView& x, const BufferView& wt, const BufferView& out, uint32_t M, uint32_t N,
-                       uint32_t K, uint32_t ldc = 0, bool out_f32 = false, bool force_exact = false) {
+    // Unified linear projection (BF16 / FP8 per-row / INT4-g32):
+    //   - M <= 16 (or force_exact / strict_rows_exact / quantized lm_head): rows-exact launch_nc_gemv (chunked <= 16)
+    //   - M > 16 (prefill, non-lm_head): direct BF16 or dequant into reusable dequant_buf -> cuBLASLt BF16 GEMM.
+    Status linear_proj(const BufferView& x, const NcLinearRef& wt, const BufferView& out, uint32_t M, uint32_t N,
+                       uint32_t K, uint32_t ldc = 0, bool out_f32 = false, bool force_exact = false,
+                       bool is_lm_head = false) {
         if (M == 0u || N == 0u || K == 0u) return Status::Ok();
         const uint32_t eff_ldc = (ldc == 0u) ? N : ldc;
-        if (force_exact || M <= kNcGemvMaxRows || cfg.strict_rows_exact) {
+        const bool     use_gemv = force_exact || (M <= kNcGemvMaxRows) || cfg.strict_rows_exact ||
+                                  (is_lm_head && !wt.bf16.valid());
+        if (use_gemv) {
+            const uint64_t elem_b = out_f32 ? 4u : 2u;
             uint32_t off = 0;
             while (off < M) {
                 const uint32_t take = std::min<uint32_t>(kNcGemvMaxRows, M - off);
                 NcGemvSeg seg{};
-                seg.w       = wt;
-                seg.out     = out.slice(uint64_t(off) * eff_ldc * (out_f32 ? 4u : 2u),
-                                        (uint64_t(take - 1u) * eff_ldc + N) * (out_f32 ? 4u : 2u));
-                seg.n       = N;
-                seg.ldc     = eff_ldc;
-                seg.fp8     = false;
-                seg.out_f32 = out_f32;
+                const BufferView out_sl = out.slice(uint64_t(off) * eff_ldc * elem_b,
+                                                    (uint64_t(take - 1u) * eff_ldc + N) * elem_b);
+                fill_seg(&seg, wt, out_sl, N, eff_ldc, out_f32);
                 NCE_TRY(launch_nc_gemv(*stream, x.slice(uint64_t(off) * K * 2u, uint64_t(take) * K * 2u), take, K,
                                        &seg, 1u));
                 off += take;
             }
             return Status::Ok();
         }
+
+        BufferView b_bf16 = wt.bf16;
+        if (!b_bf16.valid()) {
+            const uint64_t need = uint64_t(N) * K * 2u;
+            if (!dequant_buf.valid() || dequant_buf.size < need) {
+                return Status::Err(ErrorCode::BackendError, "nemochonk: dequant_buf too small for prefill GEMM");
+            }
+            b_bf16 = dequant_buf.view(0u, need);
+            if (wt.int4.valid()) {
+                NCE_TRY(launch_nc_int4_dequant_bf16(*stream, wt.int4.q, wt.int4.meta, b_bf16, N, K));
+            } else if (wt.fp8.valid()) {
+                NCE_TRY(launch_nc_fp8_dequant_bf16(*stream, wt.fp8.q, wt.fp8.scale, b_bf16, N, K));
+            } else {
+                return Status::Err(ErrorCode::BackendError, "nemochonk: invalid linear weight view");
+            }
+        }
+
         NcGemmLtArgs ga{};
         ga.a_bf16    = x;
-        ga.b_bf16    = wt;
+        ga.b_bf16    = b_bf16;
         ga.c_out     = out;
         ga.workspace = lt_ws_buf.view();
         ga.m         = M;
@@ -441,25 +588,32 @@ struct NemoChonkEngine::Impl {
         const uint32_t topk   = mc.index_topk;
         const uint32_t q_dim  = nq_loc * hd;
 
+        const NcLinearRef r_wq  = lin_ref(B, B.dsa_wq, kNcLinDsaWq);
+        const NcLinearRef r_wk  = lin_ref(B, B.dsa_wk, kNcLinDsaWk);
+        const NcLinearRef r_wv  = lin_ref(B, B.dsa_wv, kNcLinDsaWv);
+        const NcLinearRef r_ik  = lin_ref(B, B.idx_wk, kNcLinIdxWk);
+        const NcLinearRef r_iw  = lin_ref_bf16(B.idx_weights_proj);
+
         if ((force_exact || R <= kNcGemvMaxRows || cfg.strict_rows_exact) && R <= kNcGemvMaxRows) {
             NcGemvSeg segs[5]{};
-            segs[0].w = B.dsa_wq;           segs[0].out = dsa_q_buf.view(); segs[0].n = q_dim;
-            segs[1].w = B.dsa_wk;           segs[1].out = dsa_k_buf.view(); segs[1].n = hd;
-            segs[2].w = B.dsa_wv;           segs[2].out = dsa_v_buf.view(); segs[2].n = hd;
-            segs[3].w = B.idx_wk;           segs[3].out = idx_k_buf.view(); segs[3].n = ihd;
-            segs[4].w = B.idx_weights_proj; segs[4].out = idx_w_buf.view(); segs[4].n = ih;
+            fill_seg(&segs[0], r_wq, dsa_q_buf.view(), q_dim);
+            fill_seg(&segs[1], r_wk, dsa_k_buf.view(), hd);
+            fill_seg(&segs[2], r_wv, dsa_v_buf.view(), hd);
+            fill_seg(&segs[3], r_ik, idx_k_buf.view(), ihd);
+            fill_seg(&segs[4], r_iw, idx_w_buf.view(), ih);
             NCE_TRY(launch_nc_gemv(*stream, xn, R, D, segs, 5u));
         } else {
-            NCE_TRY(linear_bf16(xn, B.dsa_wq, dsa_q_buf.view(), R, q_dim, D, 0, false, force_exact));
-            NCE_TRY(linear_bf16(xn, B.dsa_wk, dsa_k_buf.view(), R, hd, D, 0, false, force_exact));
-            NCE_TRY(linear_bf16(xn, B.dsa_wv, dsa_v_buf.view(), R, hd, D, 0, false, force_exact));
-            NCE_TRY(linear_bf16(xn, B.idx_wk, idx_k_buf.view(), R, ihd, D, 0, false, force_exact));
-            NCE_TRY(linear_bf16(xn, B.idx_weights_proj, idx_w_buf.view(), R, ih, D, 0, false, force_exact));
+            NCE_TRY(linear_proj(xn, r_wq, dsa_q_buf.view(), R, q_dim, D, 0, false, force_exact));
+            NCE_TRY(linear_proj(xn, r_wk, dsa_k_buf.view(), R, hd, D, 0, false, force_exact));
+            NCE_TRY(linear_proj(xn, r_wv, dsa_v_buf.view(), R, hd, D, 0, false, force_exact));
+            NCE_TRY(linear_proj(xn, r_ik, idx_k_buf.view(), R, ihd, D, 0, false, force_exact));
+            NCE_TRY(linear_proj(xn, r_iw, idx_w_buf.view(), R, ih, D, 0, false, force_exact));
         }
 
         NCE_TRY(launch_layernorm_bf16(*stream, xn, B.idx_q_norm_w, B.idx_q_norm_b, idx_qn_buf.view(), R, D,
                                       mc.indexer_norm_eps));
-        NCE_TRY(linear_bf16(idx_qn_buf.view(), B.idx_wq_b, idx_q_buf.view(), R, ih * ihd, D, 0, false, force_exact));
+        NCE_TRY(linear_proj(idx_qn_buf.view(), lin_ref(B, B.idx_wq_b, kNcLinIdxWqB), idx_q_buf.view(), R, ih * ihd, D,
+                            0, false, force_exact));
         NCE_TRY(launch_layernorm_bf16(*stream, idx_k_buf.view(), B.idx_k_norm_w, B.idx_k_norm_b, idx_k_buf.view(), R,
                                       ihd, mc.indexer_norm_eps));
 
@@ -494,7 +648,8 @@ struct NemoChonkEngine::Impl {
                                   kv.max_pages_per_slot, kv.page_tokens, nq_loc, hd, topk, attn_scale, kv.ks, kv.vs,
                                   splitk));
 
-        NCE_TRY(linear_bf16(dsa_out_buf.view(), B.dsa_wo, mixer_out, R, D, q_dim, 0, false, force_exact));
+        NCE_TRY(linear_proj(dsa_out_buf.view(), lin_ref(B, B.dsa_wo, kNcLinDsaWo), mixer_out, R, D, q_dim, 0, false,
+                            force_exact));
         return Status::Ok();
     }
 
@@ -507,14 +662,17 @@ struct NemoChonkEngine::Impl {
         const uint32_t lat    = mc.expert_latent_dim;
         const uint32_t I_loc  = mc.expert_hidden_local();
 
+        const NcLinearRef r_gate = lin_ref_bf16(B.moe_gate);
+        const NcLinearRef r_down = lin_ref(B, B.moe_down_proj, kNcLinMoeDown);
+
         if ((force_exact || R <= kNcGemvMaxRows || cfg.strict_rows_exact) && R <= kNcGemvMaxRows) {
             NcGemvSeg segs[2]{};
-            segs[0].w = B.moe_gate;      segs[0].out = router_logits_buf.view(); segs[0].n = E;   segs[0].out_f32 = true;
-            segs[1].w = B.moe_down_proj; segs[1].out = moe_z_buf.view();         segs[1].n = lat; segs[1].out_f32 = false;
+            fill_seg(&segs[0], r_gate, router_logits_buf.view(), E, 0, /*out_f32=*/true);
+            fill_seg(&segs[1], r_down, moe_z_buf.view(), lat, 0, /*out_f32=*/false);
             NCE_TRY(launch_nc_gemv(*stream, sc_in, R, D, segs, 2u));
         } else {
-            NCE_TRY(linear_bf16(sc_in, B.moe_gate, router_logits_buf.view(), R, E, D, 0, true, force_exact));
-            NCE_TRY(linear_bf16(sc_in, B.moe_down_proj, moe_z_buf.view(), R, lat, D, 0, false, force_exact));
+            NCE_TRY(linear_proj(sc_in, r_gate, router_logits_buf.view(), R, E, D, 0, true, force_exact));
+            NCE_TRY(linear_proj(sc_in, r_down, moe_z_buf.view(), R, lat, D, 0, false, force_exact));
         }
 
         NCE_TRY(nc_moe_router_topk(*stream, router_logits_buf.view(), B.moe_router_bias, topk_ids_buf.view(),
@@ -607,22 +765,29 @@ struct NemoChonkEngine::Impl {
 
             // Mixer
             if (B.spec.is_gdp()) {
+                const NcLinearRef r_wq   = lin_ref(B, B.gdp_wq, kNcLinGdpWq);
+                const NcLinearRef r_wk   = lin_ref(B, B.gdp_wk, kNcLinGdpWk);
+                const NcLinearRef r_wv   = lin_ref(B, B.gdp_wv, kNcLinGdpWv);
+                const NcLinearRef r_gate = lin_ref(B, B.gdp_wo_gate, kNcLinGdpWoGate);
+                const NcLinearRef r_dec  = lin_ref_bf16(B.gdp_w_decay);
+                const NcLinearRef r_beta = lin_ref_bf16(B.gdp_w_beta);
+
                 if ((force_exact || R <= kNcGemvMaxRows || cfg.strict_rows_exact) && R <= kNcGemvMaxRows) {
                     NcGemvSeg segs[6]{};
-                    segs[0].w = B.gdp_wq;      segs[0].out = gdp_qkv_buf.view();                       segs[0].n = qd;                   segs[0].ldc = conv_c;
-                    segs[1].w = B.gdp_wk;      segs[1].out = gdp_qkv_buf.view(uint64_t(qd) * 2u);      segs[1].n = kd;                   segs[1].ldc = conv_c;
-                    segs[2].w = B.gdp_wv;      segs[2].out = gdp_qkv_buf.view(uint64_t(qd + kd) * 2u); segs[2].n = vd;                   segs[2].ldc = conv_c;
-                    segs[3].w = B.gdp_wo_gate; segs[3].out = gdp_gate_buf.view();                      segs[3].n = o_dim;
-                    segs[4].w = B.gdp_w_decay; segs[4].out = gdp_decay_buf.view();                     segs[4].n = nh_loc;
-                    segs[5].w = B.gdp_w_beta;  segs[5].out = gdp_beta_buf.view();                      segs[5].n = nh_loc * mc.gdp_householder;
+                    fill_seg(&segs[0], r_wq,   gdp_qkv_buf.view(),                       qd,                       conv_c);
+                    fill_seg(&segs[1], r_wk,   gdp_qkv_buf.view(uint64_t(qd) * 2u),      kd,                       conv_c);
+                    fill_seg(&segs[2], r_wv,   gdp_qkv_buf.view(uint64_t(qd + kd) * 2u), vd,                       conv_c);
+                    fill_seg(&segs[3], r_gate, gdp_gate_buf.view(),                      o_dim);
+                    fill_seg(&segs[4], r_dec,  gdp_decay_buf.view(),                     nh_loc);
+                    fill_seg(&segs[5], r_beta, gdp_beta_buf.view(),                      nh_loc * mc.gdp_householder);
                     NCE_TRY(launch_nc_gemv(*stream, xn_buf.view(), R, D, segs, 6u));
                 } else {
-                    NCE_TRY(linear_bf16(xn_buf.view(), B.gdp_wq, gdp_qkv_buf.view(), R, qd, D, conv_c, false, force_exact));
-                    NCE_TRY(linear_bf16(xn_buf.view(), B.gdp_wk, gdp_qkv_buf.view(uint64_t(qd) * 2u), R, kd, D, conv_c, false, force_exact));
-                    NCE_TRY(linear_bf16(xn_buf.view(), B.gdp_wv, gdp_qkv_buf.view(uint64_t(qd + kd) * 2u), R, vd, D, conv_c, false, force_exact));
-                    NCE_TRY(linear_bf16(xn_buf.view(), B.gdp_wo_gate, gdp_gate_buf.view(), R, o_dim, D, 0, false, force_exact));
-                    NCE_TRY(linear_bf16(xn_buf.view(), B.gdp_w_decay, gdp_decay_buf.view(), R, nh_loc, D, 0, false, force_exact));
-                    NCE_TRY(linear_bf16(xn_buf.view(), B.gdp_w_beta, gdp_beta_buf.view(), R, nh_loc * mc.gdp_householder, D, 0, false, force_exact));
+                    NCE_TRY(linear_proj(xn_buf.view(), r_wq,   gdp_qkv_buf.view(),                       R, qd,                       D, conv_c, false, force_exact));
+                    NCE_TRY(linear_proj(xn_buf.view(), r_wk,   gdp_qkv_buf.view(uint64_t(qd) * 2u),      R, kd,                       D, conv_c, false, force_exact));
+                    NCE_TRY(linear_proj(xn_buf.view(), r_wv,   gdp_qkv_buf.view(uint64_t(qd + kd) * 2u), R, vd,                       D, conv_c, false, force_exact));
+                    NCE_TRY(linear_proj(xn_buf.view(), r_gate, gdp_gate_buf.view(),                      R, o_dim,                    D, 0,      false, force_exact));
+                    NCE_TRY(linear_proj(xn_buf.view(), r_dec,  gdp_decay_buf.view(),                     R, nh_loc,                   D, 0,      false, force_exact));
+                    NCE_TRY(linear_proj(xn_buf.view(), r_beta, gdp_beta_buf.view(),                      R, nh_loc * mc.gdp_householder, D, 0,  false, force_exact));
                 }
                 const NcRecordView cview = pool->gdp_conv(B.spec.mixer_ordinal);
                 const NcRecordView sview = pool->gdp_state(B.spec.mixer_ordinal);
@@ -638,7 +803,8 @@ struct NemoChonkEngine::Impl {
                                                     kL2NormEps));
                 NCE_TRY(launch_gdp_gated_rmsnorm(*stream, gdp_out_buf.view(), gdp_gate_buf.view(), B.gdp_o_norm,
                                                  gdp_out_buf.view(), R, nh_loc, mc.gdp_v_head_dim, mc.rms_norm_eps));
-                NCE_TRY(linear_bf16(gdp_out_buf.view(), B.gdp_wo, mixer_out_view, R, D, o_dim, 0, false, force_exact));
+                NCE_TRY(linear_proj(gdp_out_buf.view(), lin_ref(B, B.gdp_wo, kNcLinGdpWo), mixer_out_view, R, D, o_dim,
+                                    0, false, force_exact));
             } else {
                 NCE_TRY(run_dsa_mixer(B, B.spec.mixer_ordinal, xn_buf.view(), mixer_out_view, tok_slot, tok_pos, R,
                                       sparse, idx_stride, force_exact));
@@ -670,14 +836,15 @@ struct NemoChonkEngine::Impl {
 
                 NCE_TRY(launch_rmsnorm_bf16(*stream, moe_y_view, B.moe_expert_norm, moe_yn_buf.view(), R, lat,
                                             mc.rms_norm_eps));
-                NCE_TRY(linear_bf16(moe_yn_buf.view(), B.moe_up_proj, routed_out_buf.view(), R, D, lat, 0, false,
-                                    force_exact));
+                NCE_TRY(linear_proj(moe_yn_buf.view(), lin_ref(B, B.moe_up_proj, kNcLinMoeUp), routed_out_buf.view(), R,
+                                    D, lat, 0, false, force_exact));
 
-                NCE_TRY(linear_bf16(xf_buf.view(), B.shared_w1, ffn_h_buf.view(), R, Is_loc, D, 0, false, force_exact));
+                NCE_TRY(linear_proj(xf_buf.view(), lin_ref(B, B.shared_w1, kNcLinSharedW1), ffn_h_buf.view(), R, Is_loc,
+                                    D, 0, false, force_exact));
                 NCE_TRY(nc_clamped_relu2_bf16(*stream, ffn_h_buf.view(), ffn_h_buf.view(), uint64_t(R) * Is_loc,
                                               mc.tanh_clamp_scale));
-                NCE_TRY(linear_bf16(ffn_h_buf.view(), B.shared_w2, shared_out_buf.view(), R, D, Is_loc, 0, false,
-                                    force_exact));
+                NCE_TRY(linear_proj(ffn_h_buf.view(), lin_ref(B, B.shared_w2, kNcLinSharedW2), shared_out_buf.view(), R,
+                                    D, Is_loc, 0, false, force_exact));
                 if (tp) NCE_TRY(comm->all_reduce_bf16(shared_out_buf.view(0, uint64_t(R) * D * 2u), uint64_t(R) * D, *stream));
 
                 NCE_TRY(launch_wide_residual_write(*stream, streams_buf.view(), routed_out_buf.view(),
@@ -697,11 +864,12 @@ struct NemoChonkEngine::Impl {
                 NCE_TRY(launch_wide_residual_fused(*stream, streams_buf.view(), &wmix, &rffn, 1u, R, S_res, D,
                                                    mc.rms_norm_eps));
 
-                NCE_TRY(linear_bf16(xf_buf.view(), B.ffn_w1, ffn_h_buf.view(), R, H_loc, D, 0, false, force_exact));
+                NCE_TRY(linear_proj(xf_buf.view(), lin_ref(B, B.ffn_w1, kNcLinFfnW1), ffn_h_buf.view(), R, H_loc, D, 0,
+                                    false, force_exact));
                 NCE_TRY(nc_clamped_relu2_bf16(*stream, ffn_h_buf.view(), ffn_h_buf.view(), uint64_t(R) * H_loc,
                                               mc.tanh_clamp_scale));
-                NCE_TRY(linear_bf16(ffn_h_buf.view(), B.ffn_w2, shared_out_buf.view(), R, D, H_loc, 0, false,
-                                    force_exact));
+                NCE_TRY(linear_proj(ffn_h_buf.view(), lin_ref(B, B.ffn_w2, kNcLinFfnW2), shared_out_buf.view(), R, D,
+                                    H_loc, 0, false, force_exact));
                 if (tp) NCE_TRY(comm->all_reduce_bf16(shared_out_buf.view(0, uint64_t(R) * D * 2u), uint64_t(R) * D, *stream));
                 NCE_TRY(launch_wide_residual_write(*stream, streams_buf.view(), shared_out_buf.view(), BufferView{},
                                                    B.ffn_wr.write_logits, B.ffn_wr.retention_logits, mc.max_forget, R,
@@ -723,8 +891,8 @@ struct NemoChonkEngine::Impl {
         const BufferView h_head =
             all_logits ? h_final_buf.view(0u, uint64_t(R) * D * 2u)
                        : h_final_buf.view(uint64_t(R - 1u) * D * 2u, uint64_t(D) * 2u);
-        NCE_TRY(linear_bf16(h_head, w->output, logits_buf.view(), nrows, V_loc, D, V_loc, /*out_f32=*/true,
-                            force_exact));
+        NCE_TRY(linear_proj(h_head, lin_ref_output(*w), logits_buf.view(), nrows, V_loc, D, V_loc, /*out_f32=*/true,
+                            force_exact, /*is_lm_head=*/true));
 
         if (greedy_only) {
             NCE_TRY(launch_nc_argmax_f32(*stream, logits_buf.view(), nrows, V_loc, V_loc, am_ids_buf.view(),
@@ -831,8 +999,18 @@ struct NemoChonkEngine::Impl {
             NCE_TRY(stream->synchronize());
         }
 
-        gpu_step_secs_sum_ += std::chrono::duration<double>(Clock::now() - t0).count();
+        const double step_secs = std::chrono::duration<double>(Clock::now() - t0).count();
+        gpu_step_secs_sum_ += step_secs;
         gpu_step_count_ += 1u;
+        if (profile_on) {
+            if (!verify && R > 1u) {
+                prof_prefill_ms += step_secs * 1000.0;
+                prof_prefill_toks += R;
+            } else {
+                prof_decode_ms += step_secs * 1000.0;
+                prof_decode_steps += 1u;
+            }
+        }
         return Status::Ok();
     }
 
@@ -888,14 +1066,14 @@ struct NemoChonkEngine::Impl {
         NCE_TRY(launch_rmsnorm_bf16(*stream, h_in, M.norm_h, mtp_hn_buf.view(), R, D, mc.rms_norm_eps));
 
         if (!tp) {
-            NCE_TRY(linear_bf16(mtp_en_buf.view(), M.lin[0], mtp_x0_buf.view(), R, D, D, 0, false, exact));
-            NCE_TRY(linear_bf16(mtp_hn_buf.view(), M.lin[1], mtp_x0b_buf.view(), R, D, D, 0, false, exact));
+            NCE_TRY(linear_proj(mtp_en_buf.view(), lin_ref_mtp(M, 0u), mtp_x0_buf.view(), R, D, D, 0, false, exact));
+            NCE_TRY(linear_proj(mtp_hn_buf.view(), lin_ref_mtp(M, 1u), mtp_x0b_buf.view(), R, D, D, 0, false, exact));
             NCE_TRY(launch_nc_add_bf16(*stream, mtp_x0_buf.view(), mtp_x0b_buf.view(), BufferView{}, mtp_x0_buf.view(),
                                        uint64_t(R) * D));
         } else {
             // Column-split mtp_linear: rank 0 multiplies en (cols [0, D)), rank 1 multiplies hn (cols [D, 2D)).
             const BufferView& my_in = (tp_rank == 0u) ? mtp_en_buf.view() : mtp_hn_buf.view();
-            NCE_TRY(linear_bf16(my_in, M.lin[0], mtp_x0_buf.view(), R, D, D, 0, false, exact));
+            NCE_TRY(linear_proj(my_in, lin_ref_mtp(M, 0u), mtp_x0_buf.view(), R, D, D, 0, false, exact));
             NCE_TRY(comm->all_reduce_bf16(mtp_x0_buf.view(0u, uint64_t(R) * D * 2u), uint64_t(R) * D, *stream));
         }
 
@@ -927,13 +1105,16 @@ struct NemoChonkEngine::Impl {
         // routed
         NCE_TRY(launch_rmsnorm_bf16(*stream, moe_y_view, M.blk.moe_expert_norm, moe_yn_buf.view(), R, lat,
                                     mc.rms_norm_eps));
-        NCE_TRY(linear_bf16(moe_yn_buf.view(), M.blk.moe_up_proj, routed_out_buf.view(), R, D, lat, 0, false, exact));
+        NCE_TRY(linear_proj(moe_yn_buf.view(), lin_ref(M.blk, M.blk.moe_up_proj, kNcLinMoeUp), routed_out_buf.view(), R,
+                            D, lat, 0, false, exact));
         // shared
         NCE_TRY(launch_rmsnorm_bf16(*stream, mtp_h1_buf.view(), M.blk.ffn_norm, xf_buf.view(), R, D, mc.rms_norm_eps));
-        NCE_TRY(linear_bf16(xf_buf.view(), M.blk.shared_w1, ffn_h_buf.view(), R, Is_loc, D, 0, false, exact));
+        NCE_TRY(linear_proj(xf_buf.view(), lin_ref(M.blk, M.blk.shared_w1, kNcLinSharedW1), ffn_h_buf.view(), R, Is_loc,
+                            D, 0, false, exact));
         NCE_TRY(nc_clamped_relu2_bf16(*stream, ffn_h_buf.view(), ffn_h_buf.view(), uint64_t(R) * Is_loc,
                                       mc.tanh_clamp_scale));
-        NCE_TRY(linear_bf16(ffn_h_buf.view(), M.blk.shared_w2, shared_out_buf.view(), R, D, Is_loc, 0, false, exact));
+        NCE_TRY(linear_proj(ffn_h_buf.view(), lin_ref(M.blk, M.blk.shared_w2, kNcLinSharedW2), shared_out_buf.view(), R,
+                            D, Is_loc, 0, false, exact));
         if (tp) NCE_TRY(comm->all_reduce_bf16(shared_out_buf.view(0u, uint64_t(R) * D * 2u), uint64_t(R) * D, *stream));
         // h2 = h1 + routed + shared; h_next = rmsnorm(h2, M.norm)
         NCE_TRY(launch_nc_add_bf16(*stream, mtp_h1_buf.view(), routed_out_buf.view(), shared_out_buf.view(),
@@ -942,14 +1123,72 @@ struct NemoChonkEngine::Impl {
 
         if (want_draft) {
             const BufferView last_h = mtp_hnext_buf.view(uint64_t(R - 1u) * D * 2u, uint64_t(D) * 2u);
-            NCE_TRY(linear_bf16(last_h, w->output, logits_buf.view(), 1u, V_loc, D, V_loc, /*out_f32=*/true,
-                                /*force_exact=*/true));
+            NCE_TRY(linear_proj(last_h, lin_ref_output(*w), logits_buf.view(), 1u, V_loc, D, V_loc, /*out_f32=*/true,
+                                /*force_exact=*/true, /*is_lm_head=*/true));
             NCE_TRY(launch_nc_argmax_f32(*stream, logits_buf.view(), 1u, V_loc, V_loc, am_ids_buf.view(),
                                          am_vals_buf.view()));
             if (tp) {
                 NCE_TRY(launch_nc_mtp_argmax_pack(*stream, am_ids_buf.view(), am_vals_buf.view(), 1u, tp_rank, 2u,
                                                   mc.vocab_begin(), xchg_buf.view()));
                 NCE_TRY(comm->all_reduce_f32(xchg_buf.view(0u, 16u), 4u, *stream));
+            }
+        }
+        return Status::Ok();
+    }
+
+    // Record depth-0 MTP catch-up + all k_eff device-chained draft steps into `*stream` (single-CUDA-graph capturable).
+    Status record_mtp_chained(uint32_t M, uint32_t k_eff, uint32_t pos0, bool unified_ctx, bool sp_all,
+                              uint32_t st_all) {
+        const uint32_t   D        = mc.dim;
+        const uint32_t   last_pos = pos0 + M - 1u;
+        const BufferView tok_ids  = blob_dev.view(blob_layout.tok_off, uint64_t(M) * 4u);
+        const BufferView tok_pos  = blob_dev.view(blob_layout.pos_off, uint64_t(M) * 4u);
+        const BufferView tok_slot = blob_dev.view(blob_layout.slot_off, uint64_t(M) * 4u);
+        const BufferView cu_seq   = blob_dev.view(blob_layout.cu_off, 8u);
+        const BufferView c_tok    = blob_dev.view(blob_layout.chain_tok_off, 4u);
+        const BufferView c_pos    = blob_dev.view(blob_layout.chain_pos_off, 4u);
+        const BufferView c_slot   = blob_dev.view(blob_layout.chain_slot_off, 4u);
+
+        const uint32_t max_ctx0 = pos0 + M;
+        const bool     sp0      = unified_ctx ? sp_all : (max_ctx0 > mc.index_topk);
+        const uint32_t st0      = unified_ctx ? st_all
+                                              : (sp0 ? stride_bucket(max_ctx0, idx_max_stride, nullptr) : mc.index_topk);
+
+        NCE_TRY(run_mtp_body(tok_ids, h_final_buf.view(0u, uint64_t(M) * D * 2u), tok_slot, tok_pos, M, sp0, st0,
+                             /*want_draft=*/true));
+
+        for (uint32_t d = 0; d < k_eff; ++d) {
+            NcMtpChainArgs ca{};
+            if (tp) {
+                ca.xchg    = xchg_buf.view(0u, 16u);
+                ca.n_ranks = 2u;
+            } else {
+                ca.am_ids      = am_ids_buf.view(0u, 4u);
+                ca.vocab_begin = mc.vocab_begin();
+            }
+            ca.out_drafts   = mtp_drafts_dev.view(0u, uint64_t(k_eff) * 4u);
+            ca.tok_ids_next = c_tok;
+            ca.tok_pos      = tok_pos;
+            ca.tok_pos_next = c_pos;
+            ca.cu_seqlens   = cu_seq;
+            ca.hnext        = mtp_hnext_buf.view(0u, uint64_t(d == 0u ? M : 1u) * D * 2u);
+            ca.hin          = h_final_buf.view(0u, uint64_t(D) * 2u);
+            ca.S            = 1u;
+            ca.dim          = D;
+            ca.prev_rows    = (d == 0u) ? M : 1u;
+            ca.depth        = d;
+            ca.chain_depth  = k_eff;
+            NCE_TRY(launch_nc_mtp_chain_advance(*stream, ca));
+
+            if (d + 1u < k_eff) {
+                const uint32_t max_ctx_d = last_pos + d + 2u;
+                const bool     sp_d      = unified_ctx ? sp_all : (max_ctx_d > mc.index_topk);
+                const uint32_t st_d      = unified_ctx
+                                               ? st_all
+                                               : (sp_d ? stride_bucket(max_ctx_d, idx_max_stride, nullptr)
+                                                       : mc.index_topk);
+                NCE_TRY(run_mtp_body(c_tok, h_final_buf.view(0u, uint64_t(D) * 2u), c_slot, c_pos, 1u, sp_d, st_d,
+                                     true));
             }
         }
         return Status::Ok();
@@ -984,54 +1223,107 @@ struct NemoChonkEngine::Impl {
         const BufferView tok_ids  = blob_dev.view(blob_layout.tok_off, uint64_t(M) * 4u);
         const BufferView tok_pos  = blob_dev.view(blob_layout.pos_off, uint64_t(M) * 4u);
         const BufferView tok_slot = blob_dev.view(blob_layout.slot_off, uint64_t(M) * 4u);
-        const BufferView cu_seq   = blob_dev.view(blob_layout.cu_off, 8u);
         const BufferView c_tok    = blob_dev.view(blob_layout.chain_tok_off, 4u);
         const BufferView c_pos    = blob_dev.view(blob_layout.chain_pos_off, 4u);
         const BufferView c_slot   = blob_dev.view(blob_layout.chain_slot_off, 4u);
 
+        const auto t0 = Clock::now();
         const uint32_t max_ctx0 = pos0 + M;
-        const bool     sp0      = max_ctx0 > mc.index_topk;
-        const uint32_t st0      = sp0 ? stride_bucket(max_ctx0, idx_max_stride, nullptr) : mc.index_topk;
 
-        // Depth 0 (catch-up + optional draft 0)
-        NCE_TRY(run_mtp_body(tok_ids, h_final_buf.view(0u, uint64_t(M) * D * 2u), tok_slot, tok_pos, M, sp0, st0,
-                             k_eff > 0u));
         if (k_eff == 0u) {
+            const bool     sp0 = max_ctx0 > mc.index_topk;
+            const uint32_t st0 = sp0 ? stride_bucket(max_ctx0, idx_max_stride, nullptr) : mc.index_topk;
+            NCE_TRY(run_mtp_body(tok_ids, h_final_buf.view(0u, uint64_t(M) * D * 2u), tok_slot, tok_pos, M, sp0, st0,
+                                 /*want_draft=*/false));
             if (out_drafts) out_drafts->clear();
-            return stream->synchronize();
+            NCE_TRY(stream->synchronize());
+            if (profile_on) {
+                prof_mtp_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                prof_mtp_steps += 1u;
+            }
+            return Status::Ok();
         }
 
-        // Device-chained drafts 0 .. k_eff - 1 (single H2D / D2H / sync!)
-        for (uint32_t d = 0; d < k_eff; ++d) {
-            NcMtpChainArgs ca{};
-            if (tp) {
-                ca.xchg    = xchg_buf.view(0u, 16u);
-                ca.n_ranks = 2u;
-            } else {
-                ca.am_ids      = am_ids_buf.view(0u, 4u);
-                ca.vocab_begin = mc.vocab_begin();
-            }
-            ca.out_drafts   = mtp_drafts_dev.view(0u, uint64_t(k_eff) * 4u);
-            ca.tok_ids_next = c_tok;
-            ca.tok_pos      = tok_pos;
-            ca.tok_pos_next = c_pos;
-            ca.cu_seqlens   = cu_seq;
-            ca.hnext        = mtp_hnext_buf.view(0u, uint64_t(d == 0u ? M : 1u) * D * 2u);
-            ca.hin          = h_final_buf.view(0u, uint64_t(D) * 2u);
-            ca.S            = 1u;
-            ca.dim          = D;
-            ca.prev_rows    = (d == 0u) ? M : 1u;
-            ca.depth        = d;
-            ca.chain_depth  = k_eff;
-            NCE_TRY(launch_nc_mtp_chain_advance(*stream, ca));
+        if (!use_mtp_chain) {
+            // Rollback path (`STATOR_NO_NC_MTP_CHAIN=1`): per-depth host-synced draft loop (0-bit identical to chain).
+            const bool     sp0 = max_ctx0 > mc.index_topk;
+            const uint32_t st0 = sp0 ? stride_bucket(max_ctx0, idx_max_stride, nullptr) : mc.index_topk;
+            NCE_TRY(run_mtp_body(tok_ids, h_final_buf.view(0u, uint64_t(M) * D * 2u), tok_slot, tok_pos, M, sp0, st0,
+                                 /*want_draft=*/true));
 
-            if (d + 1u < k_eff) {
-                const uint32_t max_ctx_d = last_pos + d + 2u;
-                const bool     sp_d      = max_ctx_d > mc.index_topk;
-                const uint32_t st_d      = sp_d ? stride_bucket(max_ctx_d, idx_max_stride, nullptr) : mc.index_topk;
-                NCE_TRY(run_mtp_body(c_tok, h_final_buf.view(0u, uint64_t(D) * 2u), c_slot, c_pos, 1u, sp_d, st_d,
-                                     true));
+            std::vector<int32_t> drafts_host(k_eff, 0);
+            auto* p_ctok = reinterpret_cast<int32_t*>(base + blob_layout.chain_tok_off);
+            auto* p_cpos = reinterpret_cast<int32_t*>(base + blob_layout.chain_pos_off);
+
+            for (uint32_t d = 0; d < k_eff; ++d) {
+                int32_t gid = 0;
+                if (tp) {
+                    NCE_TRY(stream->copy_d2h_async(am_pinned.host_ptr, xchg_buf.view(0u, 16u), 16u));
+                    NCE_TRY(stream->synchronize());
+                    const auto* x  = static_cast<const float*>(am_pinned.host_ptr);
+                    const float v0 = x[0];
+                    const int32_t i0 = static_cast<int32_t>(x[1]);
+                    const float v1 = x[2];
+                    const int32_t i1 = static_cast<int32_t>(x[3]);
+                    gid = (v1 > v0) ? i1 : i0;
+                } else {
+                    NCE_TRY(stream->copy_d2h_async(am_pinned.host_ptr, am_ids_buf.view(0u, 4u), 4u));
+                    NCE_TRY(stream->synchronize());
+                    gid = static_cast<int32_t>(mc.vocab_begin()) + *static_cast<const int32_t*>(am_pinned.host_ptr);
+                }
+                drafts_host[d] = gid;
+
+                if (d + 1u < k_eff) {
+                    const uint32_t src_row = (d == 0u) ? (M - 1u) : 0u;
+                    NCE_TRY(stream->copy_d2d_async(h_final_buf.view(0u, uint64_t(D) * 2u),
+                                                   mtp_hnext_buf.view(uint64_t(src_row) * D * 2u, uint64_t(D) * 2u),
+                                                   uint64_t(D) * 2u));
+                    p_ctok[0] = gid;
+                    p_cpos[0] = static_cast<int32_t>(last_pos + d + 1u);
+                    NCE_TRY(stream->copy_h2d_async(c_tok, p_ctok, 4u));
+                    NCE_TRY(stream->copy_h2d_async(c_pos, p_cpos, 4u));
+                    const uint32_t max_ctx_d = last_pos + d + 2u;
+                    const bool     sp_d      = max_ctx_d > mc.index_topk;
+                    const uint32_t st_d      = sp_d ? stride_bucket(max_ctx_d, idx_max_stride, nullptr) : mc.index_topk;
+                    NCE_TRY(run_mtp_body(c_tok, h_final_buf.view(0u, uint64_t(D) * 2u), c_slot, c_pos, 1u, sp_d, st_d,
+                                         /*want_draft=*/true));
+                }
             }
+            if (out_drafts) *out_drafts = std::move(drafts_host);
+            if (profile_on) {
+                prof_mtp_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                prof_mtp_steps += 1u;
+            }
+            return Status::Ok();
+        }
+
+        // Device-chained drafts 0 .. k_eff - 1, captured as ONE fused CUDA Graph whenever M <= kNcExactMaxRows
+        // and the step does not straddle the dense->sparse index_topk boundary.
+        const uint32_t max_ctx_all  = last_pos + k_eff + 1u;
+        const bool     crosses_topk = (max_ctx0 <= mc.index_topk) && (max_ctx_all > mc.index_topk);
+        const bool     can_graph    = graphs_on && mtp_graph_on && (M <= kNcExactMaxRows) && !crosses_topk;
+
+        if (can_graph) {
+            const bool     sp_all = max_ctx_all > mc.index_topk;
+            uint16_t       sb_idx = 0;
+            const uint32_t st_all = sp_all ? stride_bucket(max_ctx_all, idx_max_stride, &sb_idx) : mc.index_topk;
+            GraphKey key{};
+            key.step_kind    = 2u;
+            key.rows         = static_cast<uint16_t>(M);
+            key.batch_bucket = sp_all ? sb_idx : 0u;
+            key.spec_mode    = static_cast<uint8_t>(k_eff);
+            key.flags        = static_cast<uint8_t>(cfg.strict_rows_exact ? 1u : 0u);
+            if (stream->has_graph(key)) {
+                NCE_TRY(stream->launch_graph(key));
+                ++graph_launches;
+            } else {
+                NCE_TRY(stream->capture_and_launch(key, [&]() {
+                    return record_mtp_chained(M, k_eff, pos0, /*unified_ctx=*/true, sp_all, st_all);
+                }));
+                ++graph_captures;
+            }
+        } else {
+            NCE_TRY(record_mtp_chained(M, k_eff, pos0, /*unified_ctx=*/false, false, mc.index_topk));
         }
 
         NCE_TRY(stream->copy_d2h_async(mtp_drafts_pinned.host_ptr, mtp_drafts_dev.view(0u, uint64_t(k_eff) * 4u),
@@ -1042,11 +1334,16 @@ struct NemoChonkEngine::Impl {
             const auto* dp = static_cast<const int32_t*>(mtp_drafts_pinned.host_ptr);
             for (uint32_t d = 0; d < k_eff; ++d) (*out_drafts)[d] = dp[d];
         }
+        if (profile_on) {
+            prof_mtp_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            prof_mtp_steps += 1u;
+        }
         return Status::Ok();
     }
 
     // Core synchronous execution of one request (called by worker on rank 0 and follower on rank 1).
     Status execute_request(const GenerationRequest& req, const TokenCallback& cb) {
+        if (profile_on) reset_prof();
         const auto t_start = Clock::now();
         if (req.prompt_tokens.empty()) {
             if (cb) {
@@ -1242,6 +1539,7 @@ struct NemoChonkEngine::Impl {
             cur_pos += 1u;
             cur_tok = next_tok;
         }
+        emit_prof("req", generated);
         return Status::Ok();
     }
 
@@ -1609,9 +1907,13 @@ Status NemoChonkEngine::create(const EngineConfig& cfg_in, const BundleInfo& inf
     I.tp_rank = I.mc.tp_rank;
     I.tp      = (I.tp_size > 1u);
 
+    // Latch trunk quant mode ONCE (default: E32; rollbacks force Bf16). Parsed first: it salts the fingerprint.
+    NCE_TRY(parse_trunk_quant_env(&I.trunk_quant));
+
     // Build fingerprint
     {
-        std::string fp_seed = "nemochonk:" + info.path + ":" + std::to_string(I.tp_size);
+        std::string fp_seed = "nemochonk:" + info.path + ":" + std::to_string(I.tp_size) + ":" +
+                              trunk_quant_weight_tier(I.trunk_quant);
         I.build_fp = format::blake3_hash(fp_seed.data(), fp_seed.size());
     }
 
@@ -1637,17 +1939,20 @@ Status NemoChonkEngine::create(const EngineConfig& cfg_in, const BundleInfo& inf
         }
     }
 
-    // Load weights via O_DIRECT slab loader
+    // Load weights via O_DIRECT slab loader (+ optional streaming load-time quantization)
     NcWeightOptions wo{};
     wo.allow_direct_io = true;
     wo.load_mtp        = (I.cfg.spec.mode == SpecMode::Mtp) || I.mc.has_mtp;
+    wo.trunk_quant     = I.trunk_quant;
     NCE_TRY(NcWeights::load(*I.dev, *I.stream, I.cfg.model_path, I.mc, wo, &I.w));
 
-    // Latch runtime flags ONCE
+    // Latch remaining runtime flags ONCE
     I.graphs_on     = I.cfg.enable_cuda_graphs && !env_flag("STATOR_NO_NC_CUDA_GRAPHS") && (I.dev->caps().sm_major > 0);
+    I.mtp_graph_on  = I.graphs_on && !env_flag("STATOR_NO_NC_MTP_GRAPH");
     I.fuse_ar       = !env_flag("STATOR_NO_NC_FUSE_AR");
     I.use_moe_mma   = !env_flag("STATOR_NO_NC_MOE_MMA");
     I.use_mtp_chain = !env_flag("STATOR_NO_NC_MTP_CHAIN");
+    I.profile_on    = env_flag("STATOR_NC_PROFILE");
     if (I.cfg.spec.mode == SpecMode::Mtp) {
         if (!I.w->has_mtp()) {
             return Status::Err(ErrorCode::Unsupported, "nemochonk: --spec mtp requested but bundle has no MTP weights");
@@ -1660,14 +1965,19 @@ Status NemoChonkEngine::create(const EngineConfig& cfg_in, const BundleInfo& inf
         I.mtp_depth = 0u;
     }
 
-    // Cross-check TP peers on startup
+    // Cross-check TP peers on startup (includes trunk_quant, mtp_graph_on, use_mtp_chain)
     if (I.tp) {
+        const uint32_t flag_bits =
+            (I.graphs_on ? 1u : 0u) |
+            (I.fuse_ar ? 2u : 0u) |
+            (I.use_moe_mma ? 4u : 0u) |
+            (I.mtp_on ? 8u : 0u) |
+            (I.mtp_graph_on ? 16u : 0u) |
+            (I.use_mtp_chain ? 32u : 0u) |
+            (static_cast<uint32_t>(I.trunk_quant) << 8u);
         const uint32_t my_sig[8] = {
             kNcFamilyConfigVersion, static_cast<uint32_t>(ModelFamily::NemoChonk), I.mc.dim, I.mc.vocab_size,
-            I.mc.n_layers, I.mtp_depth,
-            static_cast<uint32_t>((I.graphs_on ? 1u : 0u) | (I.fuse_ar ? 2u : 0u) | (I.use_moe_mma ? 4u : 0u) |
-                                  (I.mtp_on ? 8u : 0u)),
-            I.cfg.max_model_len,
+            I.mc.n_layers, I.mtp_depth, flag_bits, I.cfg.max_model_len,
         };
         uint32_t peer_sig[8]{};
         NCE_TRY(I.comm->exchange_host_bytes(my_sig, sizeof(my_sig), peer_sig, sizeof(peer_sig)));
@@ -1798,6 +2108,9 @@ Status NemoChonkEngine::create(const EngineConfig& cfg_in, const BundleInfo& inf
     NCE_TRY(I.alloc_scratch(2u * T * 2u * 4u, &I.xchg_buf));
     NCE_TRY(I.alloc_scratch(2u * T * 2u * 4u, &I.am_pinned, true));
     NCE_TRY(I.alloc_scratch(32ull << 20, &I.lt_ws_buf));
+    if (I.w->max_dequant_bf16_bytes() > 0u) {
+        NCE_TRY(I.alloc_scratch(I.w->max_dequant_bf16_bytes(), &I.dequant_buf));
+    }
 
     *out = std::move(e);
     return Status::Ok();
@@ -1915,7 +2228,7 @@ ServerInfo NemoChonkEngine::server_info() const {
                                                               : I.cfg.served_model_name;
     s.model_root            = I.cfg.model_path;
     s.system_fingerprint    = "fp_" + format::hex_encode(I.build_fp).substr(0, 12);
-    s.weight_tier           = "bf16+mxfp4_g32";
+    s.weight_tier           = trunk_quant_weight_tier(I.trunk_quant);
     s.draft_tier            = I.mtp_on ? "mtp_layers.0" : "none";
     s.kv_dtype              = (I.cfg.kv_dtype == KVDtype::FP8_E4M3) ? "fp8_e4m3" : "bf16";
     s.spec_mode             = I.mtp_on ? "mtp" : "off";
@@ -1955,17 +2268,18 @@ const NcConfig& NemoChonkEngine::config() const noexcept { return impl_->mc; }
 NcEngineReport NemoChonkEngine::report() const noexcept {
     const Impl& I = *impl_;
     NcEngineReport r{};
-    r.slots          = I.pool ? I.pool->num_slots() : 0u;
-    r.weight_bytes   = I.w ? I.w->device_bytes() : 0u;
-    r.state_bytes    = I.pool ? I.pool->metrics().total_bytes : 0u;
-    r.scratch_bytes  = I.scratch_bytes;
-    r.max_tokens     = I.max_tokens;
-    r.mtp_on         = I.mtp_on;
-    r.mtp_depth      = I.mtp_depth;
-    r.trunk_fp8      = false;
-    r.cuda_graphs_on = I.graphs_on;
-    r.graph_captures = I.graph_captures;
-    r.graph_launches = I.graph_launches;
+    r.slots            = I.pool ? I.pool->num_slots() : 0u;
+    r.weight_bytes     = I.w ? I.w->device_bytes() : 0u;
+    r.state_bytes      = I.pool ? I.pool->metrics().total_bytes : 0u;
+    r.scratch_bytes    = I.scratch_bytes;
+    r.max_tokens       = I.max_tokens;
+    r.mtp_on           = I.mtp_on;
+    r.mtp_depth        = I.mtp_depth;
+    r.trunk_fp8        = (I.trunk_quant != NcTrunkQuantMode::Bf16);
+    r.trunk_quant_mode = static_cast<uint8_t>(I.trunk_quant);
+    r.cuda_graphs_on   = I.graphs_on;
+    r.graph_captures   = I.graph_captures;
+    r.graph_launches   = I.graph_launches;
     return r;
 }
 
