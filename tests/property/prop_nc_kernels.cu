@@ -1528,6 +1528,282 @@ bool prop_int4_gemv_rows_exact_and_mixed(CudaDevice& dev, CudaStream& st, const 
         });
 }
 
+// =====================================================================================================================
+// Property 10: 2-bit symmetric quantize invariants (0-bit ref match, NaN/Inf/zero -> 0, exact level thresholds)
+// =====================================================================================================================
+bool prop_int2_quantize_invariants(CudaDevice& dev, CudaStream& st, const Config& cfg) {
+    struct In {
+        uint32_t              rows = 0, K = 64;
+        std::vector<uint16_t> w;
+        std::vector<uint8_t>  expect_zero;
+    };
+    return stator::prop::check<In>(
+        "int2_quantize_rows_invariants", cfg,
+        [](Rng& r) {
+            static const std::vector<uint32_t> kKs = {64u, 128u, 256u, 768u, 1536u, 3072u};
+            In in;
+            in.rows = 2u + static_cast<uint32_t>(r.below(10u));
+            in.K    = r.pick(kKs);
+            in.w.resize(size_t(in.rows) * in.K);
+            in.expect_zero.assign(in.rows, 0u);
+            for (uint32_t row = 0u; row < in.rows; ++row) {
+                const uint32_t mode = static_cast<uint32_t>(r.below(6u));
+                if (mode == 0u) {
+                    for (uint32_t c = 0u; c < in.K; ++c) {
+                        in.w[size_t(row) * in.K + c] = r.below(2u) ? uint16_t(0x8000u) : uint16_t(0u);
+                    }
+                    in.expect_zero[row] = 1u;
+                } else {
+                    for (uint32_t c = 0u; c < in.K; ++c) {
+                        in.w[size_t(row) * in.K + c] = f2bf(unif(r, -3.0f, 3.0f));
+                    }
+                    if (mode == 1u) {
+                        const uint32_t col  = static_cast<uint32_t>(r.below(in.K));
+                        const uint32_t kind = static_cast<uint32_t>(r.below(3u));
+                        in.w[size_t(row) * in.K + col] =
+                            kind == 0u ? uint16_t(0x7FC0u) : (kind == 1u ? uint16_t(0x7F80u) : uint16_t(0xFF80u));
+                        in.expect_zero[row] = 1u;
+                    }
+                }
+            }
+            return in;
+        },
+        [&](const In& in, std::string* why) -> bool {
+            DevBuf dw, dq, ds;
+            PROP_OK(dw.upload(dev, st, in.w));
+            PROP_OK(dq.alloc_fill(dev, st, uint64_t(in.rows) * (in.K / 4u), 0xFF));
+            PROP_OK(ds.alloc_fill(dev, st, uint64_t(in.rows) * 4u, 0xFF));
+            PROP_OK(launch_nc_int2_quantize_rows(st, dw.view(), dq.view(), ds.view(), in.rows, in.K));
+
+            std::vector<uint8_t> gq;
+            std::vector<float>   gs;
+            PROP_OK(dq.download(st, &gq, size_t(in.rows) * (in.K / 4u)));
+            PROP_OK(ds.download(st, &gs, in.rows));
+
+            for (uint32_t row = 0u; row < in.rows; ++row) {
+                if (in.expect_zero[row] != 0u) {
+                    if (gs[row] != 0.0f) {
+                        if (why) *why = "zero/non-finite row had non-zero int2 scale";
+                        return false;
+                    }
+                    for (uint32_t b = 0u; b < in.K / 4u; ++b) {
+                        if (gq[size_t(row) * (in.K / 4u) + b] != 0u) {
+                            if (why) *why = "zero/non-finite row had non-zero int2 byte";
+                            return false;
+                        }
+                    }
+                    continue;
+                }
+                float amax = 0.0f;
+                for (uint32_t c = 0u; c < in.K; ++c) amax = std::fmax(amax, std::fabs(bf2f(in.w[size_t(row) * in.K + c])));
+                const float want_sc = (amax > 0.0f) ? (amax / 3.0f) : 0.0f;
+                if (f2u(gs[row]) != f2u(want_sc)) {
+                    if (why) *why = "int2 scale bit mismatch vs CPU reference";
+                    return false;
+                }
+                if (want_sc == 0.0f) continue;
+                for (uint32_t b = 0u; b < in.K / 4u; ++b) {
+                    uint8_t want_b = 0u;
+                    for (uint32_t j = 0u; j < 4u; ++j) {
+                        const float    v = bf2f(in.w[size_t(row) * in.K + 4u * b + j]) / want_sc;
+                        const uint32_t c = (v < -2.0f) ? 0u : ((v < 0.0f) ? 1u : ((v < 2.0f) ? 2u : 3u));
+                        want_b |= static_cast<uint8_t>(c << (2u * j));
+                    }
+                    if (gq[size_t(row) * (in.K / 4u) + b] != want_b) {
+                        if (why) *why = "packed q_int2 byte mismatch vs CPU reference";
+                        return false;
+                    }
+                }
+            }
+            return true;
+        },
+        [](const In& in) { return "rows=" + std::to_string(in.rows) + " K=" + std::to_string(in.K); });
+}
+
+// =====================================================================================================================
+// Property 11: 2-bit lm_head screener + exact INT4-g32 rescorer (bounds, exact rescore value, G0 rows=1..4 parity,
+//              exact tie-breaking / NaN handling, and >= 99% top-1 recall on random V=4096..16384 matrices)
+// =====================================================================================================================
+bool prop_lmhead_screen_int4_draft_invariants(CudaDevice& dev, CudaStream& st, const Config& cfg) {
+    struct In {
+        uint32_t rows = 1, V = 4096, K = 768, mode = 0;  // 0=random, 1=exact-tie, 2=all-zero, 3=nan-x
+        uint64_t data_seed = 0;
+    };
+    uint64_t total_normal_queries = 0u;
+    uint64_t exact_top1_hits      = 0u;
+    const bool ok = stator::prop::check<In>(
+        "lmhead_screen_int4_draft_invariants", cfg,
+        [](Rng& r) {
+            static const std::vector<uint32_t> kVsSmall = {1u, 3u, 17u, 257u};
+            static const std::vector<uint32_t> kVsLarge = {4096u, 8192u};
+            static const std::vector<uint32_t> kKs      = {64u, 256u, 768u, 1536u, 3072u};
+            In in;
+            in.rows      = static_cast<uint32_t>(r.range(1u, 4u));
+            const uint32_t kind = static_cast<uint32_t>(r.below(10u));
+            if (kind == 0u) {
+                in.mode = 1u;  // crafted exact tie
+                in.V    = static_cast<uint32_t>(r.range(16u, 512u));
+                in.K    = r.pick(kKs);
+            } else if (kind == 1u) {
+                in.mode = 2u;  // all-zero weights
+                in.V    = r.pick(kVsSmall);
+                in.K    = r.pick(kKs);
+            } else if (kind == 2u) {
+                in.mode = 3u;  // NaN in x
+                in.V    = r.pick(kVsSmall);
+                in.K    = r.pick(kKs);
+            } else {
+                in.mode = 0u;  // random matrix (both small edge V and realistic V=4096..8192)
+                in.V    = r.chance(1, 4) ? r.pick(kVsSmall) : r.pick(kVsLarge);
+                in.K    = (in.V >= 4096u) ? (r.chance(1, 2) ? 768u : 1536u) : r.pick(kKs);
+            }
+            in.data_seed = r.next_u64();
+            return in;
+        },
+        [&](const In& in, std::string* why) -> bool {
+            Rng                   dr(in.data_seed);
+            std::vector<uint16_t> w(size_t(in.V) * in.K, 0u);
+            std::vector<uint16_t> x = rand_bf16(dr, size_t(in.rows) * in.K, -0.4f, 0.4f);
+            uint32_t              tie_a = 0u, tie_b = 0u;
+            if (in.mode == 0u || in.mode == 3u) {
+                w = rand_bf16(dr, size_t(in.V) * in.K, -0.3f, 0.3f);
+                if (in.mode == 3u) {
+                    for (uint32_t m = 0u; m < in.rows; ++m) x[size_t(m) * in.K + dr.below(in.K)] = 0x7FC0u;
+                }
+            } else if (in.mode == 1u) {
+                w     = rand_bf16(dr, size_t(in.V) * in.K, -0.05f, 0.05f);
+                tie_a = static_cast<uint32_t>(dr.below(in.V / 2u));
+                tie_b = tie_a + 1u + static_cast<uint32_t>(dr.below(in.V - tie_a - 1u));
+                // Force rows tie_a and tie_b to be strongly aligned with x[0] and identical to each other.
+                for (uint32_t m = 0u; m < in.rows; ++m) {
+                    for (uint32_t c = 0u; c < in.K; ++c) x[size_t(m) * in.K + c] = f2bf(0.5f);
+                }
+                for (uint32_t c = 0u; c < in.K; ++c) {
+                    w[size_t(tie_a) * in.K + c] = f2bf(1.5f);
+                    w[size_t(tie_b) * in.K + c] = f2bf(1.5f);
+                }
+            }
+            // mode == 2u leaves w all zeros.
+
+            DevBuf dw, dq2, ds2, dq4, dm4, dx, dws, dlogits, dref_ids, dref_vals, dscr_ids, dscr_vals;
+            PROP_OK(dw.upload(dev, st, w));
+            PROP_OK(dq2.alloc(dev, uint64_t(in.V) * (in.K / 4u)));
+            PROP_OK(ds2.alloc(dev, uint64_t(in.V) * 4u));
+            PROP_OK(dq4.alloc(dev, uint64_t(in.V) * (in.K / 2u)));
+            PROP_OK(dm4.alloc(dev, uint64_t(in.V) * (in.K / 32u) * 4u));
+            PROP_OK(launch_nc_int2_quantize_rows(st, dw.view(), dq2.view(), ds2.view(), in.V, in.K));
+            PROP_OK(launch_nc_int4_quantize_g32(st, dw.view(), dq4.view(), dm4.view(), in.V, in.K));
+            PROP_OK(dx.upload(dev, st, x));
+
+            const uint64_t ws_bytes = nc_lmhead_screen_workspace_bytes(in.rows, kNcLmHeadScreenMaxCtas);
+            PROP_OK(dws.alloc_fill(dev, st, ws_bytes, 0xA5));
+            PROP_OK(dlogits.alloc(dev, uint64_t(in.rows) * in.V * 4u));
+            PROP_OK(dref_ids.alloc_fill(dev, st, uint64_t(in.rows) * 4u, 0xFF));
+            PROP_OK(dref_vals.alloc_fill(dev, st, uint64_t(in.rows) * 4u, 0xFF));
+            PROP_OK(dscr_ids.alloc_fill(dev, st, uint64_t(in.rows) * 4u, 0xFF));
+            PROP_OK(dscr_vals.alloc_fill(dev, st, uint64_t(in.rows) * 4u, 0xFF));
+
+            NcGemvSeg seg{};
+            seg.w        = dq4.view();
+            seg.scale    = dm4.view();
+            seg.out      = dlogits.view();
+            seg.n        = in.V;
+            seg.int4_g32 = true;
+            seg.out_f32  = true;
+            PROP_OK(launch_nc_gemv(st, dx.view(), in.rows, in.K, &seg, 1u));
+            PROP_OK(launch_nc_argmax_f32(st, dlogits.view(), in.rows, in.V, in.V, dref_ids.view(), dref_vals.view()));
+            PROP_OK(launch_nc_lmhead_screen_int4_draft(st, dx.view(), dq2.view(), ds2.view(), dq4.view(), dm4.view(),
+                                                       dws.view(), dscr_ids.view(), dscr_vals.view(), in.rows, in.V,
+                                                       in.K));
+
+            std::vector<int32_t> ref_ids, scr_ids;
+            std::vector<float>   ref_vals, scr_vals, logits;
+            PROP_OK(dref_ids.download(st, &ref_ids, in.rows));
+            PROP_OK(dref_vals.download(st, &ref_vals, in.rows));
+            PROP_OK(dscr_ids.download(st, &scr_ids, in.rows));
+            PROP_OK(dscr_vals.download(st, &scr_vals, in.rows));
+            PROP_OK(dlogits.download(st, &logits, size_t(in.rows) * in.V));
+
+            const float ninf = -std::numeric_limits<float>::infinity();
+            for (uint32_t m = 0u; m < in.rows; ++m) {
+                if (scr_ids[m] < 0 || static_cast<uint32_t>(scr_ids[m]) >= in.V) {
+                    if (why) *why = "screener returned out-of-bounds id";
+                    return false;
+                }
+                if (in.mode == 3u) {
+                    if (scr_ids[m] != 0 || f2u(scr_vals[m]) != f2u(ninf)) {
+                        if (why) *why = "NaN x did not return (0, -inf)";
+                        return false;
+                    }
+                    continue;
+                }
+                const float exact_logit = logits[size_t(m) * in.V + static_cast<size_t>(scr_ids[m])];
+                if (f2u(scr_vals[m]) != f2u(exact_logit)) {
+                    if (why) *why = "Pass 2 rescored logit is not 0-bit identical to exact INT4 GEMV";
+                    return false;
+                }
+                if (in.mode == 1u) {
+                    if (scr_ids[m] != int32_t(tie_a)) {
+                        if (why) *why = "exact tie did not pick lowest winning row id";
+                        return false;
+                    }
+                } else if (in.mode == 2u) {
+                    if (scr_ids[m] != 0 || scr_vals[m] != 0.0f) {
+                        if (why) *why = "all-zero weights did not return (0, 0.0f)";
+                        return false;
+                    }
+                } else {
+                    if (in.V <= 4u) {
+                        // When V <= 4, all rows are candidates -> MUST be 100% exact top-1!
+                        if (scr_ids[m] != ref_ids[m] || f2u(scr_vals[m]) != f2u(ref_vals[m])) {
+                            if (why) *why = "V <= 4 screener missed exact argmax";
+                            return false;
+                        }
+                    } else if (in.V >= 4096u) {
+                        ++total_normal_queries;
+                        if (scr_ids[m] == ref_ids[m] && f2u(scr_vals[m]) == f2u(ref_vals[m])) ++exact_top1_hits;
+                    }
+                }
+            }
+
+            // G0 rows-exact check: multi-row (rows > 1) row `rows - 1` matches 1-row launch 0-bit identically!
+            if (in.rows > 1u) {
+                const uint32_t last_m = in.rows - 1u;
+                DevBuf         d1_id, d1_val;
+                PROP_OK(d1_id.alloc_fill(dev, st, 4u, 0xFF));
+                PROP_OK(d1_val.alloc_fill(dev, st, 4u, 0xFF));
+                PROP_OK(launch_nc_lmhead_screen_int4_draft(
+                    st, dx.view(uint64_t(last_m) * in.K * 2u, uint64_t(in.K) * 2u), dq2.view(), ds2.view(), dq4.view(),
+                    dm4.view(), dws.view(), d1_id.view(), d1_val.view(), 1u, in.V, in.K));
+                std::vector<int32_t> id1;
+                std::vector<float>   val1;
+                PROP_OK(d1_id.download(st, &id1, 1u));
+                PROP_OK(d1_val.download(st, &val1, 1u));
+                if (id1[0] != scr_ids[last_m] || f2u(val1[0]) != f2u(scr_vals[last_m])) {
+                    if (why) *why = "screener rows-exact mismatch between rows=1 and rows>1";
+                    return false;
+                }
+            }
+            return true;
+        },
+        [](const In& in) {
+            return "rows=" + std::to_string(in.rows) + " V=" + std::to_string(in.V) + " K=" + std::to_string(in.K) +
+                   " mode=" + std::to_string(in.mode);
+        });
+    if (!ok) return false;
+    if (total_normal_queries > 0u) {
+        const double recall = double(exact_top1_hits) / double(total_normal_queries);
+        std::printf("  [INFO] lmhead_screen_int4_draft aggregate recall: %.2f%% (%llu/%llu)\n", 100.0 * recall,
+                    static_cast<unsigned long long>(exact_top1_hits),
+                    static_cast<unsigned long long>(total_normal_queries));
+        if (recall < 0.99) {
+            std::fprintf(stderr, "FAIL: lmhead_screen_int4_draft aggregate recall %.4f < 0.99\n", recall);
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1566,5 +1842,7 @@ int main(int argc, char** argv) {
     ok      = prop_fp8_quantize_nonfinite_and_zero(*dev, *st, cfg) && ok;
     ok      = prop_int4_quantize_dequant_invariants(*dev, *st, cfg) && ok;
     ok      = prop_int4_gemv_rows_exact_and_mixed(*dev, *st, cfg) && ok;
+    ok      = prop_int2_quantize_invariants(*dev, *st, cfg) && ok;
+    ok      = prop_lmhead_screen_int4_draft_invariants(*dev, *st, cfg) && ok;
     return ok ? 0 : 1;
 }

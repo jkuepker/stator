@@ -81,8 +81,8 @@ public:
         d.supported_kv_mask   = bit(KVDtype::BF16) | bit(KVDtype::FP8_E4M3);
         d.default_max_model_len = 65536;
         d.max_model_len_cap     = std::max<uint32_t>(c.max_position_embeddings, 1u);
-        d.default_prefill_chunk = 2048;
-        d.default_busy_chunk    = 2048;
+        d.default_prefill_chunk = 4096;
+        d.default_busy_chunk    = 4096;
         const uint64_t pages = (uint64_t(d.default_max_model_len) + kNcKvPageTokens - 1u) / kNcKvPageTokens;
         const uint64_t dsa_layers = c.num_dsa_blocks + (c.has_mtp ? 1u : 0u);
         const uint64_t page_bytes =

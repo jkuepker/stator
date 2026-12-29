@@ -30,6 +30,7 @@
 #include "stator/types.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -902,6 +903,140 @@ void test_serving_contract(const fs::path& fx, const std::vector<int32_t>& promp
     CHECK(!eng->is_ready());
 }
 
+// =====================================================================================================================
+// 7. Continuous Batching (C=4 concurrent submit, dynamic 4->3->2->1 shrink + MTP parity vs STATOR_NO_NC_CONT_BATCH=1)
+// =====================================================================================================================
+void test_continuous_batching(const fs::path& fx, const std::vector<int32_t>& prompt_ids) {
+    std::printf("\n[7] Continuous Batching (C=4 TP=1 + TP=2 loopback: 0-bit parity vs serial STATOR_NO_NC_CONT_BATCH=1)\n");
+    ScopedEnv e_no_q("STATOR_NO_NC_TRUNK_QUANT", nullptr);
+    ScopedEnv e_no_f("STATOR_NO_NC_TRUNK_FP8", nullptr);
+    ScopedEnv e_mode("STATOR_NC_TRUNK_QUANT", "e32");
+
+    std::vector<std::vector<int32_t>> prompts(4);
+    prompts[0].assign(prompt_ids.begin(), prompt_ids.begin() + std::min<size_t>(12u, prompt_ids.size()));
+    prompts[1].assign(prompt_ids.begin(), prompt_ids.begin() + std::min<size_t>(18u, prompt_ids.size()));
+    prompts[2] = prompt_ids;
+    prompts[3].assign(prompt_ids.begin() + 2, prompt_ids.begin() + std::min<size_t>(11u, prompt_ids.size()));
+    const uint32_t max_toks[4] = {6u, 10u, 8u, 12u};
+
+    auto run_concurrent4 = [&](NemoChonkEngine& eng, std::vector<std::vector<int32_t>>* out_toks) {
+        out_toks->assign(4, {});
+        std::array<Collector, 4> cols;
+        for (size_t i = 0; i < 4; ++i) {
+            GenerationRequest req;
+            req.request_id           = 100u + i;
+            req.prompt_tokens        = prompts[i];
+            req.sampling.temperature = 0.0f;
+            req.sampling.max_tokens  = max_toks[i];
+            req.sampling.ignore_eos  = true;
+            CHECK_OK(eng.submit(req, cols[i].cb()));
+        }
+        for (size_t i = 0; i < 4; ++i) {
+            CHECK(cols[i].wait());
+            CHECK(cols[i].fr == FinishReason::Length);
+            CHECK(cols[i].toks.size() == max_toks[i]);
+            (*out_toks)[i] = cols[i].toks;
+        }
+    };
+
+    // 7a. TP=1: strict_rows_exact=true guarantees 0-bit parity between cb_prefill_batch + CB decode and serial
+    // across prompts that would otherwise straddle the M<=16 GEMV vs M>16 cuBLASLt prefill threshold.
+    std::vector<std::vector<int32_t>> ref_tp1, cb_tp1;
+    {
+        ScopedEnv                        e_ser("STATOR_NO_NC_CONT_BATCH", "1");
+        EngineConfig                     cfg = make_cfg(fx / "tiny_tp1.stator", /*cuda_graphs=*/true, SpecMode::Mtp, 3u);
+        cfg.strict_rows_exact                = true;
+        std::unique_ptr<NemoChonkEngine> eng;
+        CHECK_OK(open_engine(cfg, &eng));
+        if (eng) {
+            CHECK_OK(eng->start());
+            run_concurrent4(*eng, &ref_tp1);
+            eng->stop();
+        }
+    }
+    {
+        ScopedEnv                        e_cb("STATOR_NO_NC_CONT_BATCH", nullptr);
+        EngineConfig                     cfg = make_cfg(fx / "tiny_tp1.stator", /*cuda_graphs=*/true, SpecMode::Mtp, 3u);
+        cfg.strict_rows_exact                = true;
+        std::unique_ptr<NemoChonkEngine> eng;
+        CHECK_OK(open_engine(cfg, &eng));
+        if (eng) {
+            CHECK_OK(eng->start());
+            // Single-sequence MTP request must immediately drop requests_running to 0 on completion.
+            {
+                SamplingParams sp;
+                sp.temperature = 0.0f;
+                sp.max_tokens  = 8u;
+                sp.ignore_eos  = true;
+                Collector c1;
+                run_request(*eng, prompts[0], sp, 99u, &c1);
+                CHECK(c1.toks.size() == 8u);
+                CHECK(eng->metrics_snapshot().requests_running == 0u);
+            }
+            run_concurrent4(*eng, &cb_tp1);
+            CHECK(eng->metrics_snapshot().requests_running == 0u);
+            const auto slots = eng->slots_status();
+            bool       idle  = true;
+            for (const auto& s : slots) idle = idle && !s.is_processing;
+            CHECK(idle);
+            eng->stop();
+        }
+    }
+    bool tp1_match = (ref_tp1.size() == 4u && cb_tp1.size() == 4u);
+    for (size_t i = 0; i < 4 && tp1_match; ++i) tp1_match = tp1_match && (ref_tp1[i] == cb_tp1[i]);
+    std::printf("  [TP1 C=4 CB vs serial] 4/4 exact_match=%s\n", tp1_match ? "YES" : "NO");
+    CHECK(tp1_match);
+
+    // 7b. TP=2 loopback continuous batching C=4 vs serial TP=2 loopback (exercises TpCmdKind::CbAdmitBatch!)
+    auto run_tp2_c4 = [&](uint16_t port, std::vector<std::vector<int32_t>>* out_toks) {
+        EngineConfig c0       = make_cfg(fx / "tiny_tp2_r0.stator", /*cuda_graphs=*/true, SpecMode::Mtp, 3u);
+        EngineConfig c1       = make_cfg(fx / "tiny_tp2_r1.stator", /*cuda_graphs=*/true, SpecMode::Mtp, 3u);
+        c0.strict_rows_exact  = true;
+        c1.strict_rows_exact  = true;
+        c0.tp_size        = 2u;
+        c0.tp_rank        = 0u;
+        c0.tp_loopback    = true;
+        c0.tp_master_addr = "127.0.0.1";
+        c0.tp_master_port = port;
+        c1.tp_size        = 2u;
+        c1.tp_rank        = 1u;
+        c1.tp_loopback    = true;
+        c1.tp_master_addr = "127.0.0.1";
+        c1.tp_master_port = port;
+
+        std::unique_ptr<NemoChonkEngine> e0, e1;
+        Status                           s0 = Status::Ok(), s1 = Status::Ok();
+        std::thread                      t1([&] { s1 = open_engine(c1, &e1); });
+        s0 = open_engine(c0, &e0);
+        t1.join();
+        CHECK_OK(s0);
+        CHECK_OK(s1);
+        if (!e0 || !e1) return;
+
+        Status st0 = e0->start();
+        Status st1 = st0.ok() ? e1->start() : Status::Ok();
+        CHECK_OK(st0);
+        CHECK_OK(st1);
+        if (st0.ok() && st1.ok()) run_concurrent4(*e0, out_toks);
+        e0->stop();
+        e1->stop();
+    };
+
+    std::vector<std::vector<int32_t>> ref_tp2, cb_tp2;
+    {
+        ScopedEnv e_ser("STATOR_NO_NC_CONT_BATCH", "1");
+        run_tp2_c4(29681u, &ref_tp2);
+    }
+    {
+        ScopedEnv e_cb("STATOR_NO_NC_CONT_BATCH", nullptr);
+        run_tp2_c4(29682u, &cb_tp2);
+    }
+    bool tp2_match = (ref_tp2.size() == 4u && cb_tp2.size() == 4u);
+    for (size_t i = 0; i < 4 && tp2_match; ++i) tp2_match = tp2_match && (ref_tp2[i] == cb_tp2[i]);
+    std::printf("  [TP2 C=4 CB vs serial] 4/4 exact_match=%s\n", tp2_match ? "YES" : "NO");
+    CHECK(tp2_match);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -968,6 +1103,7 @@ int main(int argc, char** argv) {
     test_mtp_spec_parity(scratch, prompt_ids);
     test_tp2_loopback_quant_parity(scratch, prompt_ids);
     test_serving_contract(scratch, prompt_ids);
+    test_continuous_batching(scratch, prompt_ids);
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
     std::printf("\n%s: test_nc_forward %d checks, %d failures (%.1f s)\n", g_fail ? "FAIL" : "PASS", g_checks, g_fail,

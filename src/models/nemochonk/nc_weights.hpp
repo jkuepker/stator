@@ -93,6 +93,12 @@ struct NcInt4View {
     bool valid() const noexcept { return q.valid() && meta.valid(); }
 };
 
+struct NcInt2View {
+    BufferView q;      // U8 packed INT2 [N, K / 4] (16 x uint2 per uint32)
+    BufferView scale;  // F32 [N]
+    bool valid() const noexcept { return q.valid() && scale.valid(); }
+};
+
 enum NcLin : uint32_t {
     kNcLinGdpWq = 0,
     kNcLinGdpWk,
@@ -192,9 +198,10 @@ struct NcMtpWeights {
 };
 
 struct NcWeightOptions {
-    bool             allow_direct_io = true;
-    bool             load_mtp        = true;
-    NcTrunkQuantMode trunk_quant     = NcTrunkQuantMode::Bf16;
+    bool             allow_direct_io      = true;
+    bool             load_mtp             = true;
+    bool             want_mtp_head_screen = false;
+    NcTrunkQuantMode trunk_quant          = NcTrunkQuantMode::Bf16;
 };
 
 class NcWeights {
@@ -209,6 +216,7 @@ public:
     BufferView                  output;          // BF16 [vocab_local, dim] (invalid when output_q / output_q4 valid)
     NcQuantView                 output_q;        // optional FP8 lm_head [vocab_local, dim]
     NcInt4View                  output_q4;       // optional INT4-g32 lm_head [vocab_local, dim]
+    NcInt2View                  output_q2;       // optional 2-bit MTP draft head screen shadow [vocab_local, dim]
     BufferView                  final_norm;      // BF16 [dim]
     BufferView                  readout_logits;  // F32  [num_residuals]
     std::vector<NcBlockWeights> blocks;

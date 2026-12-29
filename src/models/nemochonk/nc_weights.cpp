@@ -120,8 +120,10 @@ struct LoadItem {
     BufferView*             aux_view         = nullptr;  // for MXFP4 experts (scales)
     NcQuantView*            fp8_dst          = nullptr;  // for load-time FP8 per-row quantization
     NcInt4View*             int4_dst         = nullptr;  // for load-time INT4-g32 quantization
+    NcInt2View*             int2_dst         = nullptr;  // for optional 2-bit MTP draft lm_head shadow
     ShardOp                 shard            = ShardOp::Replicate;
     QuantTarget             quant            = QuantTarget::None;
+    bool                    also_int2        = false;
     bool                    to_f32           = false;
     bool                    is_mxfp4         = false;
     bool                    is_lm_head       = false;
@@ -130,8 +132,12 @@ struct LoadItem {
     uint32_t                cols_local       = 0;
     uint64_t                data_bytes_local = 0;
     uint64_t                aux_bytes_local  = 0;
+    uint64_t                q2_bytes_local   = 0;
+    uint64_t                q2s_bytes_local  = 0;
     uint64_t                slab_off         = 0;
     uint64_t                aux_slab_off     = 0;
+    uint64_t                q2_slab_off      = 0;
+    uint64_t                q2s_slab_off     = 0;
 };
 
 } // namespace
@@ -400,6 +406,12 @@ Status NcWeights::load(CudaDevice& dev, CudaStream& stream, const std::string& b
         if (eff_q == QuantTarget::Int4G32) {
             it.data_bytes_local = r_loc * (c_loc / 2u);
             it.aux_bytes_local  = r_loc * (c_loc / kNcInt4GroupSize) * 4u;
+            if (is_lm_head && opts.want_mtp_head_screen && (c_loc % 64u) == 0u) {
+                it.also_int2       = true;
+                it.int2_dst        = &w->output_q2;
+                it.q2_bytes_local  = r_loc * (c_loc / 4u);
+                it.q2s_bytes_local = r_loc * 4u;
+            }
             if (!is_lm_head) {
                 w->max_dequant_bf16_bytes_ = std::max(w->max_dequant_bf16_bytes_, r_loc * c_loc * 2u);
             }
@@ -582,6 +594,12 @@ Status NcWeights::load(CudaDevice& dev, CudaStream& stream, const std::string& b
             it.aux_slab_off = slab_bytes;
             slab_bytes      = align_up(slab_bytes + it.aux_bytes_local, kViewAlign);
         }
+        if (it.also_int2 && it.q2_bytes_local > 0u) {
+            it.q2_slab_off  = slab_bytes;
+            slab_bytes      = align_up(slab_bytes + it.q2_bytes_local, kViewAlign);
+            it.q2s_slab_off = slab_bytes;
+            slab_bytes      = align_up(slab_bytes + it.q2s_bytes_local, kViewAlign);
+        }
         if (it.quant != QuantTarget::None) {
             const uint64_t rowb  = uint64_t(it.cols_local) * 2u;
             const uint64_t fullb = uint64_t(it.rows_local) * rowb;
@@ -619,6 +637,10 @@ Status NcWeights::load(CudaDevice& dev, CudaStream& stream, const std::string& b
             } else {
                 it.int4_dst->q    = w->slab_.view(it.slab_off, it.data_bytes_local);
                 it.int4_dst->meta = w->slab_.view(it.aux_slab_off, it.aux_bytes_local);
+                if (it.also_int2 && it.int2_dst != nullptr) {
+                    it.int2_dst->q     = w->slab_.view(it.q2_slab_off, it.q2_bytes_local);
+                    it.int2_dst->scale = w->slab_.view(it.q2s_slab_off, it.q2s_bytes_local);
+                }
             }
 
             const uint64_t foff      = reader->data_file_offset(d);
@@ -643,6 +665,15 @@ Status NcWeights::load(CudaDevice& dev, CudaStream& stream, const std::string& b
                     const BufferView m_sl   = w->slab_.view(it.aux_slab_off + uint64_t(row0) * m_rowb,
                                                             uint64_t(take_rows) * m_rowb);
                     NCW_TRY(launch_nc_int4_quantize_g32(stream, stage_view, q_sl, m_sl, take_rows, it.cols_local));
+                    if (it.also_int2) {
+                        const uint64_t   q2_rowb = uint64_t(it.cols_local) / 4u;
+                        const BufferView q2_sl   = w->slab_.view(it.q2_slab_off + uint64_t(row0) * q2_rowb,
+                                                                 uint64_t(take_rows) * q2_rowb);
+                        const BufferView s2_sl   = w->slab_.view(it.q2s_slab_off + uint64_t(row0) * 4u,
+                                                                 uint64_t(take_rows) * 4u);
+                        NCW_TRY(launch_nc_int2_quantize_rows(stream, stage_view, q2_sl, s2_sl, take_rows,
+                                                             it.cols_local));
+                    }
                 }
                 return stream.synchronize();
             };

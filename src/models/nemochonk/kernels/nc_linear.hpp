@@ -55,6 +55,37 @@ Status launch_nc_int4_dequant_bf16(CudaStream& stream, BufferView q_int4, Buffer
                                    uint32_t rows, uint32_t cols);
 
 // ============================================================================
+// 1c. Load-time symmetric 2-bit quantization & MTP draft lm_head screener
+// ============================================================================
+inline constexpr uint32_t kNcInt2PackCols            = 16u;   // 16 x 2-bit codes per uint32 (64 per uint4 = K/4 B/row)
+inline constexpr uint32_t kNcLmHeadScreenMaxCtas     = 128u;
+inline constexpr uint32_t kNcLmHeadScreenPerCta      = 4u;
+inline constexpr uint32_t kNcLmHeadScreenDefaultCand = 512u;  // kNcLmHeadScreenMaxCtas * kNcLmHeadScreenPerCta
+
+// Per-row symmetric 2-bit quantization to levels {-3, -1, +1, +3} (2-bit code c in {0, 1, 2, 3} -> value 2*c - 3):
+//   scale[r] = amax_r / 3.0f (0.0f and all codes 0 if amax_r == 0 or any element is non-finite);
+//   v = w / scale: v < -2 -> 0, v < 0 -> 1, v < 2 -> 2, else 3;
+//   16 codes packed little-endian (2 bits each) per uint32 into q_int2_u8 [rows, K / 4].
+// Requires K % 64 == 0; w_bf16 / q_int2_u8 16 B aligned, scale_f32 4 B aligned. Usable in row strips during load.
+Status launch_nc_int2_quantize_rows(CudaStream& stream, BufferView w_bf16, BufferView q_int2_u8, BufferView scale_f32,
+                                    uint32_t rows, uint32_t K);
+
+// Fixed deterministic workspace size (bytes, 256 B aligned) for launch_nc_lmhead_screen_int4_draft.
+uint64_t nc_lmhead_screen_workspace_bytes(uint32_t max_rows, uint32_t max_ctas = kNcLmHeadScreenMaxCtas) noexcept;
+
+// Fast 2-bit symmetric MTP draft lm_head screener + exact INT4-g32 rescorer (1 <= rows <= 4, V_loc > 0, K % 64 == 0).
+// Pass 1 streams q_int2_u8 via __ldcs over a fixed grid of min(128, ceil(V_loc / 256)) CTAs to collect up to 512
+// candidate row IDs per batch row; Pass 2 rescores those candidates with exact nc_gemv_int4_accum arithmetic and
+// exact nc_argmax_f32 tie-breaking (lowest index wins ties, NaN -> -inf).
+// Requires x_bf16 / q_int2_u8 / q_int4_u8 / workspace_u8 16 B aligned; scale_int2_f32 / meta_int4_u32 / out_* 4 B
+// aligned; workspace_u8 >= nc_lmhead_screen_workspace_bytes(rows, min(128, ceil(V_loc / 256))).
+// Zero host sync, 100% CUDA-Graph capturable.
+Status launch_nc_lmhead_screen_int4_draft(CudaStream& stream, BufferView x_bf16, BufferView q_int2_u8,
+                                          BufferView scale_int2_f32, BufferView q_int4_u8, BufferView meta_int4_u32,
+                                          BufferView workspace_u8, BufferView out_ids_i32, BufferView out_vals_f32,
+                                          uint32_t rows, uint32_t V_loc, uint32_t K);
+
+// ============================================================================
 // 2. Grouped multi-segment decode GEMV (M <= 16, 0-bit rows-exact)
 // ============================================================================
 // One launch computes up to kNcGemvMaxSegs independent products over M activation rows:

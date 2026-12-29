@@ -233,6 +233,36 @@ inline double int4_g32_to_d(const std::vector<uint8_t>& q, const std::vector<uin
     return (static_cast<double>(nib) - zp) * sc;
 }
 
+// Exact CPU reference matching nc_int2_quantize_rows (per-row symmetric 2-bit levels {-3, -1, +1, +3}).
+void int2_quantize_rows_ref(const std::vector<uint16_t>& w, uint32_t rows, uint32_t K, std::vector<uint8_t>* out_q,
+                            std::vector<float>* out_scale) {
+    out_q->assign(size_t(rows) * (K / 4u), 0u);
+    out_scale->assign(rows, 0.0f);
+    for (uint32_t r = 0u; r < rows; ++r) {
+        float amax = 0.0f;
+        bool  bad  = false;
+        for (uint32_t c = 0u; c < K; ++c) {
+            const float v = bf2f(w[size_t(r) * K + c]);
+            if (!std::isfinite(v)) bad = true;
+            amax = std::fmax(amax, std::fabs(v));
+        }
+        const bool  ok0   = !bad && (amax > 0.0f) && std::isfinite(amax);
+        const float scale = ok0 ? (amax / 3.0f) : 0.0f;
+        const bool  ok    = ok0 && (scale > 0.0f) && std::isfinite(scale);
+        (*out_scale)[r]   = ok ? scale : 0.0f;
+        if (!ok) continue;
+        for (uint32_t b = 0u; b < K / 4u; ++b) {
+            uint8_t packed = 0u;
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const float    v    = bf2f(w[size_t(r) * K + 4u * b + j]) / scale;
+                const uint32_t code = (v < -2.0f) ? 0u : ((v < 0.0f) ? 1u : ((v < 2.0f) ? 2u : 3u));
+                packed |= static_cast<uint8_t>(code << (2u * j));
+            }
+            (*out_q)[size_t(r) * (K / 4u) + b] = packed;
+        }
+    }
+}
+
 inline float ue8m0_to_f(uint8_t u8) { return u2f(uint32_t(u8) << 23); }
 
 inline double sigmoid_d(double x) { return 1.0 / (1.0 + std::exp(-x)); }
@@ -1337,25 +1367,32 @@ void test_int4_g32_kernels(CudaDevice& dev, CudaStream& st) {
                 nc_set_gemv_w4_override_for_test(-1);
                 return st_g;
             };
-            const int rw_test = (R <= 4u) ? 4 : 2;
-            REQUIRE_OK(run_mode(1, rw_test, do_w4_bf, do_w4_f32));
+            const std::vector<int> rws_to_test = (R <= 4u) ? std::vector<int>{-1, 2, 4} : std::vector<int>{-1, 2};
             REQUIRE_OK(run_mode(0, -1, do_lg_bf, do_lg_f32));
-
-            std::vector<uint16_t> w4b, lgb;
-            std::vector<float>    w4f, lgf;
-            REQUIRE_OK(do_w4_bf.download(st, &w4b, size_t(R) * LDC));
-            REQUIRE_OK(do_w4_f32.download(st, &w4f, size_t(R) * LDC));
+            std::vector<uint16_t> lgb;
+            std::vector<float>    lgf;
             REQUIRE_OK(do_lg_bf.download(st, &lgb, size_t(R) * LDC));
             REQUIRE_OK(do_lg_f32.download(st, &lgf, size_t(R) * LDC));
-            w4_diffs += count_bit_diffs(w4b, lgb) + count_bit_diffs(w4f, lgf);
-            for (uint32_t t = 0; t < R; ++t) {
-                for (uint32_t n = 0; n < N; ++n) {
-                    if (w4b[size_t(t) * LDC + n] != r1_bf[size_t(t) * N + n]) ++g0_diffs;
-                    if (f2u(w4f[size_t(t) * LDC + n]) != f2u(r1_f32[size_t(t) * N + n])) ++g0_diffs;
-                }
-                for (uint32_t c = N; c < LDC; ++c) {
-                    pad_ok = pad_ok && (w4b[size_t(t) * LDC + c] == 0x5A5Au) &&
-                             (f2u(w4f[size_t(t) * LDC + c]) == 0x5A5A5A5Au);
+
+            for (int rw_test : rws_to_test) {
+                REQUIRE_OK(do_w4_bf.alloc_sentinel(dev, st, uint64_t(R) * LDC * 2u, 0x5A));
+                REQUIRE_OK(do_w4_f32.alloc_sentinel(dev, st, uint64_t(R) * LDC * 4u, 0x5A));
+                REQUIRE_OK(run_mode(1, rw_test, do_w4_bf, do_w4_f32));
+
+                std::vector<uint16_t> w4b;
+                std::vector<float>    w4f;
+                REQUIRE_OK(do_w4_bf.download(st, &w4b, size_t(R) * LDC));
+                REQUIRE_OK(do_w4_f32.download(st, &w4f, size_t(R) * LDC));
+                w4_diffs += count_bit_diffs(w4b, lgb) + count_bit_diffs(w4f, lgf);
+                for (uint32_t t = 0; t < R; ++t) {
+                    for (uint32_t n = 0; n < N; ++n) {
+                        if (w4b[size_t(t) * LDC + n] != r1_bf[size_t(t) * N + n]) ++g0_diffs;
+                        if (f2u(w4f[size_t(t) * LDC + n]) != f2u(r1_f32[size_t(t) * N + n])) ++g0_diffs;
+                    }
+                    for (uint32_t c = N; c < LDC; ++c) {
+                        pad_ok = pad_ok && (w4b[size_t(t) * LDC + c] == 0x5A5Au) &&
+                                 (f2u(w4f[size_t(t) * LDC + c]) == 0x5A5A5A5Au);
+                    }
                 }
             }
         }
@@ -1481,6 +1518,200 @@ void test_int4_g32_kernels(CudaDevice& dev, CudaStream& st) {
         const Status st_qk   = launch_nc_int4_quantize_g32(st, dwqb.view(), dqq.view(), dqm.view(), Nq, 48u);
         report(!st_both.ok() && !st_k.ok() && !st_meta.ok() && !st_qk.ok(),
                "int4_g32 validation rejects fp8+int4, K%%32!=0, and short meta");
+    }
+}
+
+// =====================================================================================================================
+// 4c. 2-bit symmetric quantization & MTP draft lm_head screener + exact INT4-g32 rescorer
+// =====================================================================================================================
+void test_int2_screen_kernels(CudaDevice& dev, CudaStream& st) {
+    std::printf("\n[4c] 2-bit symmetric quantize & MTP draft lm_head screener + exact INT4-g32 rescorer\n");
+    TestRng rng(4096);
+
+    // 4c.1 launch_nc_int2_quantize_rows: exact levels {-3,-1,+1,+3}, NaN/Inf/zero -> 0, exact CPU ref match
+    for (uint32_t K : {64u, 768u, 3072u}) {
+        const uint32_t        rows = 8u;
+        std::vector<uint16_t> w    = rand_bf16(rng, size_t(rows) * K, -1.5f, 1.5f);
+        // Row 0: all +0 / -0 -> scale=0, codes=0
+        for (uint32_t c = 0u; c < K; ++c) w[c] = (c & 1u) ? uint16_t(0x8000u) : uint16_t(0u);
+        // Row 1: qNaN injected -> scale=0, codes=0
+        w[size_t(1u) * K + 19u] = 0x7FC0u;
+        // Row 2: +Inf injected -> scale=0, codes=0
+        w[size_t(2u) * K + 3u] = 0x7F80u;
+        // Row 3: -Inf injected -> scale=0, codes=0
+        w[size_t(3u) * K + K - 1u] = 0xFF80u;
+        // Row 4: exact threshold / boundary values with amax = 3.0 -> scale = 1.0
+        for (uint32_t c = 0u; c < K; ++c) w[size_t(4u) * K + c] = f2bf(0.0f);
+        w[size_t(4u) * K + 0u] = f2bf(-3.0f);   // v = -3.0 -> code 0
+        w[size_t(4u) * K + 1u] = f2bf(-2.0625f);// v < -2   -> code 0
+        w[size_t(4u) * K + 2u] = f2bf(-2.0f);   // v == -2  -> code 1
+        w[size_t(4u) * K + 3u] = f2bf(-0.0625f);// v < 0    -> code 1
+        w[size_t(4u) * K + 4u] = f2bf(0.0f);    // v == 0   -> code 2
+        w[size_t(4u) * K + 5u] = f2bf(1.9375f); // v < 2    -> code 2
+        w[size_t(4u) * K + 6u] = f2bf(2.0f);    // v == 2   -> code 3
+        w[size_t(4u) * K + 7u] = f2bf(3.0f);    // v == 3   -> code 3
+
+        std::vector<uint8_t> ref_q;
+        std::vector<float>   ref_s;
+        int2_quantize_rows_ref(w, rows, K, &ref_q, &ref_s);
+
+        DevBuf dw, dq, ds;
+        REQUIRE_OK(dw.upload(dev, st, w));
+        REQUIRE_OK(dq.alloc_sentinel(dev, st, uint64_t(rows) * (K / 4u)));
+        REQUIRE_OK(ds.alloc_sentinel(dev, st, uint64_t(rows) * 4u));
+        REQUIRE_OK(launch_nc_int2_quantize_rows(st, dw.view(), dq.view(), ds.view(), rows, K));
+
+        std::vector<uint8_t> got_q;
+        std::vector<float>   got_s;
+        REQUIRE_OK(dq.download(st, &got_q, size_t(rows) * (K / 4u)));
+        REQUIRE_OK(ds.download(st, &got_s, rows));
+
+        const size_t q_diff = count_bit_diffs(got_q, ref_q);
+        const size_t s_diff = count_bit_diffs(got_s, ref_s);
+        bool         special_zero = true;
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            if (got_s[r] != 0.0f) special_zero = false;
+            for (uint32_t b = 0u; b < K / 4u; ++b) {
+                if (got_q[size_t(r) * (K / 4u) + b] != 0u) special_zero = false;
+            }
+        }
+        // Row 4 bytes 0 & 1: codes [0,0,1,1] = 0b11'01'00'00 -> wait: c0=0,c1=0,c2=1,c3=1 => (0)|(0<<2)|(1<<4)|(1<<6)=0x50
+        // and c4=2,c5=2,c6=3,c7=3 => (2)|(2<<2)|(3<<4)|(3<<6) = 2+8+48+192 = 0xFA.
+        const uint8_t r4b0 = got_q[size_t(4u) * (K / 4u) + 0u];
+        const uint8_t r4b1 = got_q[size_t(4u) * (K / 4u) + 1u];
+        const bool    thresh_ok = (got_s[4] == 1.0f && r4b0 == 0x50u && r4b1 == 0xFAu);
+        report(q_diff == 0 && s_diff == 0 && special_zero && thresh_ok,
+               "nc_int2_quantize_rows (K=%u) 0-bit exact + NaN/Inf/zero/levels (q=%zu s=%zu thresh=%d)", K, q_diff,
+               s_diff, int(thresh_ok));
+    }
+
+    // 4c.2 launch_nc_lmhead_screen_int4_draft: top-1 recall >= 99% vs full INT4 GEMV+argmax, exact rescore logit
+    struct ScreenCfg {
+        uint32_t V;
+        uint32_t K;
+        uint32_t rows;
+        uint32_t iters;
+    };
+    const ScreenCfg cfgs[] = {
+        {4096u, 768u, 1u, 100u},
+        {4096u, 768u, 4u, 25u},
+        {16384u, 3072u, 1u, 100u},
+        {16384u, 3072u, 4u, 25u},
+    };
+    for (const ScreenCfg& sc : cfgs) {
+        const auto w_bf = rand_bf16(rng, size_t(sc.V) * sc.K, -0.3f, 0.3f);
+        DevBuf     dw, dq2, ds2, dq4, dm4, dws, dlogits, dref_ids, dref_vals, dscr_ids, dscr_vals;
+        REQUIRE_OK(dw.upload(dev, st, w_bf));
+        REQUIRE_OK(dq2.alloc(dev, uint64_t(sc.V) * (sc.K / 4u)));
+        REQUIRE_OK(ds2.alloc(dev, uint64_t(sc.V) * 4u));
+        REQUIRE_OK(dq4.alloc(dev, uint64_t(sc.V) * (sc.K / 2u)));
+        REQUIRE_OK(dm4.alloc(dev, uint64_t(sc.V) * (sc.K / 32u) * 4u));
+        REQUIRE_OK(launch_nc_int2_quantize_rows(st, dw.view(), dq2.view(), ds2.view(), sc.V, sc.K));
+        REQUIRE_OK(launch_nc_int4_quantize_g32(st, dw.view(), dq4.view(), dm4.view(), sc.V, sc.K));
+
+        const uint64_t ws_bytes = nc_lmhead_screen_workspace_bytes(sc.rows, kNcLmHeadScreenMaxCtas);
+        REQUIRE_OK(dws.alloc_sentinel(dev, st, ws_bytes));
+        REQUIRE_OK(dlogits.alloc(dev, uint64_t(sc.rows) * sc.V * 4u));
+        REQUIRE_OK(dref_ids.alloc(dev, uint64_t(sc.rows) * 4u));
+        REQUIRE_OK(dref_vals.alloc(dev, uint64_t(sc.rows) * 4u));
+        REQUIRE_OK(dscr_ids.alloc(dev, uint64_t(sc.rows) * 4u));
+        REQUIRE_OK(dscr_vals.alloc(dev, uint64_t(sc.rows) * 4u));
+
+        uint32_t total_q = 0u, exact_top1 = 0u;
+        size_t   rescore_bit_diffs = 0u, oob_ids = 0u;
+        for (uint32_t it = 0u; it < sc.iters; ++it) {
+            const auto x = rand_bf16(rng, size_t(sc.rows) * sc.K, -0.4f, 0.4f);
+            DevBuf     dx;
+            REQUIRE_OK(dx.upload(dev, st, x));
+
+            NcGemvSeg seg{};
+            seg.w        = dq4.view();
+            seg.scale    = dm4.view();
+            seg.out      = dlogits.view();
+            seg.n        = sc.V;
+            seg.int4_g32 = true;
+            seg.out_f32  = true;
+            REQUIRE_OK(launch_nc_gemv(st, dx.view(), sc.rows, sc.K, &seg, 1u));
+            REQUIRE_OK(launch_nc_argmax_f32(st, dlogits.view(), sc.rows, sc.V, sc.V, dref_ids.view(), dref_vals.view()));
+            REQUIRE_OK(launch_nc_lmhead_screen_int4_draft(st, dx.view(), dq2.view(), ds2.view(), dq4.view(), dm4.view(),
+                                                          dws.view(), dscr_ids.view(), dscr_vals.view(), sc.rows, sc.V,
+                                                          sc.K));
+
+            std::vector<int32_t> ref_ids, scr_ids;
+            std::vector<float>   ref_vals, scr_vals, logits;
+            REQUIRE_OK(dref_ids.download(st, &ref_ids, sc.rows));
+            REQUIRE_OK(dref_vals.download(st, &ref_vals, sc.rows));
+            REQUIRE_OK(dscr_ids.download(st, &scr_ids, sc.rows));
+            REQUIRE_OK(dscr_vals.download(st, &scr_vals, sc.rows));
+            REQUIRE_OK(dlogits.download(st, &logits, size_t(sc.rows) * sc.V));
+
+            for (uint32_t m = 0u; m < sc.rows; ++m) {
+                ++total_q;
+                if (scr_ids[m] < 0 || static_cast<uint32_t>(scr_ids[m]) >= sc.V) {
+                    ++oob_ids;
+                    continue;
+                }
+                const float exact_logit = logits[size_t(m) * sc.V + static_cast<size_t>(scr_ids[m])];
+                if (f2u(scr_vals[m]) != f2u(exact_logit)) ++rescore_bit_diffs;
+                if (scr_ids[m] == ref_ids[m] && f2u(scr_vals[m]) == f2u(ref_vals[m])) ++exact_top1;
+            }
+        }
+        const double recall = double(exact_top1) / double(total_q);
+        report(oob_ids == 0u && rescore_bit_diffs == 0u && recall >= 0.99,
+               "nc_lmhead_screen_int4_draft (V=%u K=%u rows=%u) recall=%.2f%% (%u/%u) rescore_diffs=%zu oob=%zu",
+               sc.V, sc.K, sc.rows, 100.0 * recall, exact_top1, total_q, rescore_bit_diffs, oob_ids);
+    }
+
+    // 4c.3 Edge cases: exact tie-breaking (lowest id wins), all-zero weights, NaN x -> (0, -inf), small V, validation
+    {
+        const uint32_t        V = 300u, K = 64u, rows = 3u;
+        std::vector<uint16_t> w(size_t(V) * K, f2bf(0.0f));
+        // Rows 17, 130, 290 share identical strong positive weights -> row 17 MUST win exact tie!
+        for (uint32_t r : {17u, 130u, 290u}) {
+            for (uint32_t c = 0u; c < K; ++c) w[size_t(r) * K + c] = f2bf(1.0f);
+        }
+        std::vector<uint16_t> x(size_t(rows) * K, f2bf(0.0f));
+        // Row 0 of x: +1.0 -> exact 3-way tie at {17, 130, 290} -> id=17
+        for (uint32_t c = 0u; c < K; ++c) x[c] = f2bf(1.0f);
+        // Row 1 of x: all 0.0 -> all logits 0.0 -> exact tie across 0..V-1 -> id=0, val=0.0f
+        // Row 2 of x: NaN injected -> all logits NaN -> id=0, val=-inf
+        x[size_t(2u) * K + 5u] = 0x7FC0u;
+
+        DevBuf dw, dq2, ds2, dq4, dm4, dx, dws, dids, dvals;
+        REQUIRE_OK(dw.upload(dev, st, w));
+        REQUIRE_OK(dq2.alloc(dev, uint64_t(V) * (K / 4u)));
+        REQUIRE_OK(ds2.alloc(dev, uint64_t(V) * 4u));
+        REQUIRE_OK(dq4.alloc(dev, uint64_t(V) * (K / 2u)));
+        REQUIRE_OK(dm4.alloc(dev, uint64_t(V) * (K / 32u) * 4u));
+        REQUIRE_OK(launch_nc_int2_quantize_rows(st, dw.view(), dq2.view(), ds2.view(), V, K));
+        REQUIRE_OK(launch_nc_int4_quantize_g32(st, dw.view(), dq4.view(), dm4.view(), V, K));
+        REQUIRE_OK(dx.upload(dev, st, x));
+        REQUIRE_OK(dws.alloc_sentinel(dev, st, nc_lmhead_screen_workspace_bytes(rows, kNcLmHeadScreenMaxCtas)));
+        REQUIRE_OK(dids.alloc_sentinel(dev, st, uint64_t(rows) * 4u));
+        REQUIRE_OK(dvals.alloc_sentinel(dev, st, uint64_t(rows) * 4u));
+
+        REQUIRE_OK(launch_nc_lmhead_screen_int4_draft(st, dx.view(), dq2.view(), ds2.view(), dq4.view(), dm4.view(),
+                                                      dws.view(), dids.view(), dvals.view(), rows, V, K));
+        std::vector<int32_t> gids;
+        std::vector<float>   gvals;
+        REQUIRE_OK(dids.download(st, &gids, rows));
+        REQUIRE_OK(dvals.download(st, &gvals, rows));
+
+        const float ninf     = -std::numeric_limits<float>::infinity();
+        const bool  ties_ok  = (gids[0] == 17 && gvals[0] > 60.0f) && (gids[1] == 0 && gvals[1] == 0.0f) &&
+                               (gids[2] == 0 && f2u(gvals[2]) == f2u(ninf));
+        const Status st_r5   = launch_nc_lmhead_screen_int4_draft(st, dx.view(), dq2.view(), ds2.view(), dq4.view(),
+                                                                  dm4.view(), dws.view(), dids.view(), dvals.view(),
+                                                                  5u, V, K);
+        const Status st_k32  = launch_nc_lmhead_screen_int4_draft(st, dx.view(), dq2.view(), ds2.view(), dq4.view(),
+                                                                  dm4.view(), dws.view(), dids.view(), dvals.view(),
+                                                                  1u, V, 32u);
+        const Status st_ws   = launch_nc_lmhead_screen_int4_draft(st, dx.view(), dq2.view(), ds2.view(), dq4.view(),
+                                                                  dm4.view(), dws.view(0u, 16u), dids.view(),
+                                                                  dvals.view(), rows, V, K);
+        const Status st_q64  = launch_nc_int2_quantize_rows(st, dw.view(), dq2.view(), ds2.view(), V, 32u);
+        report(ties_ok && !st_r5.ok() && !st_k32.ok() && !st_ws.ok() && !st_q64.ok(),
+               "nc_lmhead_screen_int4_draft ties/zero/NaN & validation guards exact (ties=%d)", int(ties_ok));
     }
 }
 
@@ -2226,6 +2457,7 @@ int main() {
     test_gdp_kernels(*dev, *st);
     test_fp8_gemv_argmax(*dev, *st);
     test_int4_g32_kernels(*dev, *st);
+    test_int2_screen_kernels(*dev, *st);
     test_moe_kernels(*dev, *st);
     test_dsa_kernels(*dev, *st);
     test_mtp_kernels(*dev, *st);

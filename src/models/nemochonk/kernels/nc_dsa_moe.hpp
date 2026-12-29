@@ -42,7 +42,7 @@ inline constexpr uint32_t kNcMoeSmallDedupMinTokens  = 2u;    // small-M dedupli
 inline constexpr uint32_t kNcMoeSmallDedupMaxTokens  = 32u;   // small-M deduplicated MXFP4 MoE max tokens
 inline constexpr uint32_t kNcMoeSmallDedupTileM      = 4u;    // pairs processed per weight-reuse register tile
 inline constexpr uint32_t kNcMoeSmallDedupMaxPairs   = 1024u; // T * topk cap for 1-block smem bucketing
-inline constexpr uint32_t kNcMoeTileM                = 32u;   // grouped MMA prefill tile height (pairs per tile)
+inline constexpr uint32_t kNcMoeTileM                = 128u;  // grouped MMA prefill tile height (pairs per tile)
 
 inline constexpr uint64_t nc_moe_align256(uint64_t b) noexcept {
     return (b + 255u) & ~uint64_t(255u);
@@ -62,13 +62,13 @@ inline constexpr uint64_t nc_mxfp4_moe_grouped_max_tiles(uint64_t pairs, uint32_
 }
 
 // Exact workspace of `nc_mxfp4_moe_forward_grouped`, every region 256 B aligned:
-//   inter F32 [P, n_inter] | part F32 [P, k_in] | sorted U32 [P] | pair_pos U32 [P] |
+//   inter BF16 [P, n_inter] | part BF16 [P, k_in] | sorted U32 [P] | pair_pos U32 [P] |
 //   cnt U32 [E] | offs U32 [E + 1] | scal U32 [4] | tiles uint2 [max_tiles]
 inline constexpr uint64_t nc_mxfp4_moe_grouped_workspace_bytes(uint32_t num_tokens, uint32_t topk,
                                                                uint32_t n_inter_local, uint32_t k_in,
                                                                uint32_t num_experts) noexcept {
     const uint64_t P = uint64_t(num_tokens) * topk;
-    return nc_moe_align256(P * n_inter_local * 4u) + nc_moe_align256(P * k_in * 4u) + 2u * nc_moe_align256(P * 4u) +
+    return nc_moe_align256(P * n_inter_local * 2u) + nc_moe_align256(P * k_in * 2u) + 2u * nc_moe_align256(P * 4u) +
            nc_moe_align256(uint64_t(num_experts) * 4u) + nc_moe_align256((uint64_t(num_experts) + 1u) * 4u) +
            nc_moe_align256(16u) + nc_moe_align256(nc_mxfp4_moe_grouped_max_tiles(P, num_experts) * 8u);
 }
