@@ -42,6 +42,8 @@
 //       postrot(svh1/svh3) + asymmetric SwiGLU + prerot(suh2) -> F16 a~, no gt / ut traffic, no swiglu launch).
 //     * small N (N / 128 < 24 blocks for dense; < 24 CTAs estimated for MoE): ntpc = 1..8 chosen so the grid keeps
 //       >= 48 CTAs on GB10's 48 SMs, raw F32 partial columns + the shared postrot / swiglu kernels.
+//   Wave 7: MoE decode with MaxRows <= 4 runs both fused kernels on gemv_block_opt (uint4 line loads + SMEM stage, two
+//   k-tile rows in flight), bitwise identical; rollback STATOR_NO_DSV41_W7_EXL3_OPT=1 (read on every call).
 //   Path choice depends only on (K, N, K2, top_k, expert count, flags) and never changes a bit; MaxRows comes from the
 //   row count, and each row keeps its own accumulator chain, so row t of an R-row call is BITWISE identical to a
 //   1-row call (G0). Rollback: STATOR_NO_DS41_EXL3_FUSED_GEMV=1 (read on every call) forces the raw + postrot path
@@ -597,6 +599,196 @@ __device__ __forceinline__ void gemv_columns(const uint32_t* tb, uint32_t ntpc, 
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Wave 7 full-block GEMV engine (128 columns, MR <= 4; MoE decode). Same reduction as gemv_columns, bit for bit:
+// identical (warp, lane) -> (k, column) ownership, fmaf order, shuffle order and warp 0..7 sum. Only the weight
+// path differs:
+//   * the pass's tiles of one k-tile row (NT * 16 K2 contiguous bytes) are read ONCE as uint4 (<= 3 per lane) and
+//     staged in a per-warp SMEM line buffer, instead of 2-3 scattered 4-byte loads per lane and tile;
+//   * a staged row costs 4-12 registers per lane instead of 16-24, so TWO k-tile rows stay in flight per warp and two
+//     CTAs fit per SM (__launch_bounds__(256, 2));
+//   * activations are prefetched one k-tile ahead;
+//   * trellis states come from 32-bit shifts of the two window words (no 64-bit shifts).
+// Requires a 16-byte aligned trellis (tiles are 16 K2 bytes, so every k-tile row then is too).
+// ---------------------------------------------------------------------------------------------------------------
+template <uint32_t K2, uint32_t MR>
+struct OptShape {
+    static_assert(MR <= 4u, "MaxRows 8 keeps gemv_columns");
+    static constexpr uint32_t kNT      = GemvShape<MR>::kNT;
+    static constexpr uint32_t kVecs    = kNT * K2;                  // uint4 per pass and k-tile row
+    static constexpr uint32_t kPerLane = (kVecs + 31u) / 32u;
+    static constexpr uint32_t kWords   = kVecs * 4u;                // stage words per warp
+};
+
+// State j of the lane window hi:lo == uint32_t((uint64_t(hi) << 32 | lo) >> (48 - rel_j)) & 0xFFFF.
+template <uint32_t K2, uint32_t J>
+__device__ __forceinline__ uint32_t exl3_state32(uint32_t hi, uint32_t lo) {
+    constexpr uint32_t sh = 48u - (exl3_end(J, K2) - exl3_end(0u, K2));
+    if constexpr (sh >= 32u) {
+        return (hi >> (sh - 32u)) & 0xFFFFu;
+    } else if constexpr (sh <= 16u) {
+        return (lo >> sh) & 0xFFFFu;
+    } else {
+        return ((lo >> sh) | (hi << (32u - sh))) & 0xFFFFu;
+    }
+}
+
+// Values (2 M, 2 M + 1) of the lane as FP32 (== exl3_decode8's h[M]).
+template <uint32_t K2, uint32_t M>
+__device__ __forceinline__ float2 exl3_pair32(uint32_t hi, uint32_t lo) {
+    const uint32_t packed = mul1_hbits(exl3_state32<K2, 2u * M>(hi, lo)) |
+                            (mul1_hbits(exl3_state32<K2, 2u * M + 1u>(hi, lo)) << 16);
+    return __half22float2(__hfma2(u32_as_h2(packed), u32_as_h2(kMul1Scale2), u32_as_h2(kMul1Bias2)));
+}
+
+template <uint32_t VECS, uint32_t PER_LANE>
+__device__ __forceinline__ void load_line(const uint32_t* row, uint32_t lane, uint4 (&v)[PER_LANE]) {
+    const uint4* p = reinterpret_cast<const uint4*>(row);
+#pragma unroll
+    for (uint32_t j = 0u; j < PER_LANE; ++j) {
+        const uint32_t i = lane + 32u * j;
+        v[j]             = i < VECS ? __ldg(p + i) : make_uint4(0u, 0u, 0u, 0u);
+    }
+}
+
+// act[buf[i], 16 kt + (2q, 2q + 1 | 2q + 8, 2q + 9)] as raw F16 pairs.
+template <uint32_t MR>
+__device__ __forceinline__ void load_act_raw(const __half* act, const uint32_t (&buf)[MR], uint32_t k, uint32_t kt,
+                                             uint32_t q, uint32_t (&xa)[MR], uint32_t (&xc)[MR]) {
+#pragma unroll
+    for (uint32_t i = 0u; i < MR; ++i) {
+        const uint32_t* p = reinterpret_cast<const uint32_t*>(act + uint64_t(buf[i]) * k + uint64_t(kt) * 16u) + q;
+        xa[i]             = __ldg(p);
+        xc[i]             = __ldg(p + 4);
+    }
+}
+
+// dst[i * 128 + c] = act[buf[i], :] @ Wq[:, c] for i < cnt, c < 128 (tb = tile (kt 0, first nt) of the block).
+// buf[] entries >= cnt must name valid buffers (gemv_group guarantees it). MUST be called by all 256 threads.
+template <uint32_t K2, uint32_t MR>
+__device__ __forceinline__ void gemv_block_opt(const uint32_t* tb, const GemvCtx& cx, const LaneCoord& lc,
+                                               const __half* act, const uint32_t (&buf)[MR], uint32_t cnt,
+                                               float* red, uint32_t* stage, float* dst) {
+    using S                 = OptShape<K2, MR>;
+    constexpr uint32_t NT   = S::kNT;
+    constexpr uint32_t PL   = S::kPerLane;
+    constexpr uint32_t kRed = GemvShape<MR>::kRed;
+    constexpr uint32_t kTW  = TileGeom<K2>::kWords;
+    const uint32_t     q    = cx.lane & 3u;
+    const uint32_t     cg   = cx.lane >> 2;
+    uint32_t*          ws   = stage + cx.warp * S::kWords;
+#pragma unroll 1
+    for (uint32_t p0 = 0u; p0 < kTilesPerBlock; p0 += NT) {
+        const uint32_t* tp = tb + uint64_t(p0) * kTW;
+        float           acc[MR][NT][2];
+#pragma unroll
+        for (uint32_t i = 0u; i < MR; ++i) {
+#pragma unroll
+            for (uint32_t s = 0u; s < NT; ++s) {
+                acc[i][s][0] = 0.0f;
+                acc[i][s][1] = 0.0f;
+            }
+        }
+        if (cx.kt_begin < cx.kt_end) {
+            uint4    v1[PL];  // weights of k-tile kt
+            uint4    v2[PL];  // weights of k-tile kt + 1
+            uint32_t xa[MR];  // activations of k-tile kt
+            uint32_t xc[MR];
+            load_line<S::kVecs, PL>(tp + uint64_t(cx.kt_begin) * cx.kt_step, cx.lane, v1);
+            // Clamped look-ahead: past the end it re-reads the last row, whose data is then never used.
+            const uint32_t kt_last = cx.kt_end - 1u;
+            load_line<S::kVecs, PL>(
+                tp + uint64_t(cx.kt_begin < kt_last ? cx.kt_begin + 1u : kt_last) * cx.kt_step, cx.lane, v2);
+            load_act_raw<MR>(act, buf, cx.k, cx.kt_begin, q, xa, xc);
+#pragma unroll 1
+            for (uint32_t kt = cx.kt_begin; kt < cx.kt_end; ++kt) {
+                __syncwarp();  // every lane has read the previous row
+#pragma unroll
+                for (uint32_t j = 0u; j < PL; ++j) {
+                    const uint32_t i = cx.lane + 32u * j;
+                    if (i < S::kVecs) {
+                        reinterpret_cast<uint4*>(ws)[i] = v1[j];
+                    }
+                }
+                __syncwarp();  // the staged row is visible to the whole warp
+                float2 fa[MR];
+                float2 fc[MR];
+#pragma unroll
+                for (uint32_t i = 0u; i < MR; ++i) {
+                    fa[i] = __half22float2(u32_as_h2(xa[i]));
+                    fc[i] = __half22float2(u32_as_h2(xc[i]));
+                }
+#pragma unroll
+                for (uint32_t j = 0u; j < PL; ++j) {
+                    v1[j] = v2[j];
+                }
+                if (kt + 2u < cx.kt_end) {
+                    load_line<S::kVecs, PL>(tp + uint64_t(kt + 2u) * cx.kt_step, cx.lane, v2);
+                }
+                if (kt + 1u < cx.kt_end) {
+                    load_act_raw<MR>(act, buf, cx.k, kt + 1u, q, xa, xc);
+                }
+#pragma unroll
+                for (uint32_t s = 0u; s < NT; ++s) {
+                    const uint32_t* tw = ws + s * kTW;
+                    const uint32_t  w0 = tw[lc.i0];
+                    const uint32_t  w1 = tw[lc.i1];
+                    uint32_t        w2 = 0u;
+                    if constexpr (TileGeom<K2>::kLaneWords == 3u) {
+                        w2 = tw[lc.i2];
+                    }
+                    const uint32_t hi  = __funnelshift_l(w1, w0, lc.off);
+                    const uint32_t lo  = __funnelshift_l(w2, w1, lc.off);
+                    const float2   f01 = exl3_pair32<K2, 0u>(hi, lo);
+                    const float2   f23 = exl3_pair32<K2, 1u>(hi, lo);
+                    const float2   f45 = exl3_pair32<K2, 2u>(hi, lo);
+                    const float2   f67 = exl3_pair32<K2, 3u>(hi, lo);
+#pragma unroll
+                    for (uint32_t i = 0u; i < MR; ++i) {  // rows >= cnt are computed but never stored
+                        acc[i][s][0] = fmaf(fa[i].x, f01.x, acc[i][s][0]);
+                        acc[i][s][0] = fmaf(fa[i].y, f01.y, acc[i][s][0]);
+                        acc[i][s][0] = fmaf(fc[i].x, f23.x, acc[i][s][0]);
+                        acc[i][s][0] = fmaf(fc[i].y, f23.y, acc[i][s][0]);
+                        acc[i][s][1] = fmaf(fa[i].x, f45.x, acc[i][s][1]);
+                        acc[i][s][1] = fmaf(fa[i].y, f45.y, acc[i][s][1]);
+                        acc[i][s][1] = fmaf(fc[i].x, f67.x, acc[i][s][1]);
+                        acc[i][s][1] = fmaf(fc[i].y, f67.y, acc[i][s][1]);
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (uint32_t i = 0u; i < MR; ++i) {
+#pragma unroll
+            for (uint32_t s = 0u; s < NT; ++s) {
+#pragma unroll
+                for (uint32_t j = 0u; j < 2u; ++j) {
+                    float a = acc[i][s][j];
+                    a       = __fadd_rn(a, __shfl_xor_sync(kFullMask, a, 1));
+                    a       = __fadd_rn(a, __shfl_xor_sync(kFullMask, a, 2));
+                    if (q == 0u) {
+                        red[cx.warp * kRed + (i * NT + s) * 16u + cg + 8u * j] = a;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        const uint32_t tid = threadIdx.x;
+        if (tid < kRed) {
+            const uint32_t i = tid / (NT * 16u);
+            if (i < cnt) {
+                float v = red[tid];
+#pragma unroll
+                for (uint32_t wv = 1u; wv < kGemvWarps; ++wv) {
+                    v = __fadd_rn(v, red[wv * kRed + tid]);
+                }
+                dst[i * kHad + p0 * 16u + (tid % (NT * 16u))] = v;
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // Buffer q -> (source row, expert). false => skip (unused bucket slot or expert id outside [0, E)).
 __device__ __forceinline__ bool resolve_pair(const int32_t* ids, const int32_t* pair_of_buf, uint32_t q,
                                              uint32_t top_k, uint32_t num_experts, uint32_t& row, uint32_t& e) {
@@ -833,6 +1025,74 @@ __global__ void ds41_exl3_gate_up_kernel(GateUpArgs a) {
         const uint64_t off = uint64_t(expert) * a.expert_stride_words + uint64_t(nt0) * TileGeom<K2>::kWords;
         gemv_columns<K2, MR>(a.w1 + off, kTilesPerBlock, cx, lc, a.xa, buf, cnt, red, s_g, nullptr, 0u, a.n);
         gemv_columns<K2, MR>(a.w3 + off, kTilesPerBlock, cx, lc, a.xb, buf, cnt, red, s_u, nullptr, 0u, a.n);
+        if (cx.warp < cnt) {
+            const uint32_t bi   = pick_buf<MR>(buf, cx.warp);
+            const uint64_t col  = uint64_t(nt0) * 16u + 4u * cx.lane;
+            const uint64_t eidx = uint64_t(expert) * a.n + col;
+            float          gv[4];
+            float          uv[4];
+            load4_f32(s_g + cx.warp * kHad + 4u * cx.lane, gv);
+            load4_f32(s_u + cx.warp * kHad + 4u * cx.lane, uv);
+            swiglu_block(gv, uv, a.svh1 + eidx, a.svh3 + eidx, a.suh2 + eidx, a.limit, a.at + uint64_t(bi) * a.n + col,
+                         cx.lane);
+        }
+        __syncthreads();
+    }
+}
+
+// Wave 7 fused GEMV: ds41_exl3_gemv_exact_kernel's svh != nullptr mode on gemv_block_opt (bitwise identical).
+template <uint32_t K2, uint32_t MR>
+__launch_bounds__(256, 2)
+__global__ void ds41_exl3_gemv_opt_kernel(GemvArgs a) {
+    __shared__ float                  red[kGemvWarps * GemvShape<MR>::kRed];
+    __shared__ __align__(16) uint32_t stage[kGemvWarps * OptShape<K2, MR>::kWords];
+    __shared__ __align__(16) float    s_out[MR * kHad];
+
+    const GemvCtx   cx       = gemv_ctx(a.k, a.n, TileGeom<K2>::kWords);
+    const LaneCoord lc       = exl3_lane_coord<K2>(cx.lane);
+    const uint32_t  nt0      = blockIdx.x * kTilesPerBlock;
+    const uint32_t  n_groups = a.groups != nullptr ? uint32_t(a.groups[0]) : (a.dense_rows + MR - 1u) / MR;
+
+    for (uint32_t g = blockIdx.y; g < n_groups; g += gridDim.y) {
+        uint32_t        expert = 0u;
+        uint32_t        buf[MR];
+        const uint32_t  cnt = gemv_group<MR>(a.groups, a.dense_rows, g, expert, buf);
+        const uint32_t* tb  = a.trellis + uint64_t(expert) * a.expert_stride_words +
+                             uint64_t(nt0) * TileGeom<K2>::kWords;
+        gemv_block_opt<K2, MR>(tb, cx, lc, a.act, buf, cnt, red, stage, s_out);
+        if (cx.warp < cnt) {
+            const uint32_t bi  = pick_buf<MR>(buf, cx.warp);
+            const uint64_t col = uint64_t(nt0) * 16u + 4u * cx.lane;
+            float          v[4];
+            load4_f32(s_out + cx.warp * kHad + 4u * cx.lane, v);
+            postrot_store(v, a.svh + uint64_t(expert) * a.n + col, a.y, uint64_t(bi) * a.n + col, a.y_f32, a.accum,
+                          cx.lane);
+        }
+        __syncthreads();
+    }
+}
+
+// Wave 7 fused gate/up: ds41_exl3_gate_up_kernel on gemv_block_opt (bitwise identical).
+template <uint32_t K2, uint32_t MR>
+__launch_bounds__(256, 2)
+__global__ void ds41_exl3_gate_up_opt_kernel(GateUpArgs a) {
+    __shared__ float                  red[kGemvWarps * GemvShape<MR>::kRed];
+    __shared__ __align__(16) uint32_t stage[kGemvWarps * OptShape<K2, MR>::kWords];
+    __shared__ __align__(16) float    s_g[MR * kHad];
+    __shared__ __align__(16) float    s_u[MR * kHad];
+
+    const GemvCtx   cx       = gemv_ctx(a.k, a.n, TileGeom<K2>::kWords);
+    const LaneCoord lc       = exl3_lane_coord<K2>(cx.lane);
+    const uint32_t  nt0      = blockIdx.x * kTilesPerBlock;
+    const uint32_t  n_groups = a.groups != nullptr ? uint32_t(a.groups[0]) : (a.dense_rows + MR - 1u) / MR;
+
+    for (uint32_t g = blockIdx.y; g < n_groups; g += gridDim.y) {
+        uint32_t       expert = 0u;
+        uint32_t       buf[MR];
+        const uint32_t cnt = gemv_group<MR>(a.groups, a.dense_rows, g, expert, buf);
+        const uint64_t off = uint64_t(expert) * a.expert_stride_words + uint64_t(nt0) * TileGeom<K2>::kWords;
+        gemv_block_opt<K2, MR>(a.w1 + off, cx, lc, a.xa, buf, cnt, red, stage, s_g);
+        gemv_block_opt<K2, MR>(a.w3 + off, cx, lc, a.xb, buf, cnt, red, stage, s_u);
         if (cx.warp < cnt) {
             const uint32_t bi   = pick_buf<MR>(buf, cx.warp);
             const uint64_t col  = uint64_t(nt0) * 16u + 4u * cx.lane;
@@ -1412,6 +1672,13 @@ bool fused_gemv_enabled() noexcept {
     return !env_on("STATOR_NO_DS41_EXL3_FUSED_GEMV");
 }
 
+// Wave 7 MoE decode engine (gemv_block_opt): needs 16-byte aligned trellis words.
+bool opt_gemv_enabled(const uint32_t* t1, const uint32_t* t3, const uint32_t* t2) noexcept {
+    const uintptr_t bits = reinterpret_cast<uintptr_t>(t1) | reinterpret_cast<uintptr_t>(t3) |
+                           reinterpret_cast<uintptr_t>(t2);
+    return (bits & 15u) == 0u && !env_on("STATOR_NO_DSV41_W7_EXL3_OPT");
+}
+
 // MaxRows of the rows-exact GEMV / exact-path MoE group capacity, from the row count only.
 uint32_t rows_cap(uint32_t rows) noexcept {
     return rows <= 1u ? 1u : (rows == 2u ? 2u : (rows <= 4u ? 4u : 8u));
@@ -1431,7 +1698,22 @@ uint32_t pick_ntpc(uint32_t nt_total, uint64_t est_groups) noexcept {
 }
 
 template <uint32_t K2>
-cudaError_t launch_gemv_k2(cudaStream_t s, uint32_t mr, dim3 grid, const ex::GemvArgs& a) {
+cudaError_t launch_gemv_k2(cudaStream_t s, uint32_t mr, dim3 grid, const ex::GemvArgs& a, bool opt) {
+    if (opt) {
+        switch (mr) {
+        case 1u:
+            ex::ds41_exl3_gemv_opt_kernel<K2, 1u><<<grid, ex::kGemvThreads, 0, s>>>(a);
+            return cudaGetLastError();
+        case 2u:
+            ex::ds41_exl3_gemv_opt_kernel<K2, 2u><<<grid, ex::kGemvThreads, 0, s>>>(a);
+            return cudaGetLastError();
+        case 4u:
+            ex::ds41_exl3_gemv_opt_kernel<K2, 4u><<<grid, ex::kGemvThreads, 0, s>>>(a);
+            return cudaGetLastError();
+        default:
+            break;  // MaxRows 8: original engine
+        }
+    }
     switch (mr) {
     case 1u:
         ex::ds41_exl3_gemv_exact_kernel<K2, 1u><<<grid, ex::kGemvThreads, 0, s>>>(a);
@@ -1449,27 +1731,44 @@ cudaError_t launch_gemv_k2(cudaStream_t s, uint32_t mr, dim3 grid, const ex::Gem
     return cudaGetLastError();
 }
 
-cudaError_t launch_gemv(cudaStream_t s, uint32_t k2, uint32_t mr, const ex::GemvArgs& a, uint64_t max_groups) {
+// opt: Wave 7 engine (fused mode only; the caller guarantees a 16-byte aligned trellis).
+cudaError_t launch_gemv(cudaStream_t s, uint32_t k2, uint32_t mr, const ex::GemvArgs& a, uint64_t max_groups,
+                        bool opt) {
     if (a.ntpc == 0u || ((a.n / 16u) % a.ntpc) != 0u || (a.svh != nullptr && a.ntpc != ex::kTilesPerBlock)) {
         return cudaErrorInvalidValue;
     }
     const dim3 grid((a.n / 16u) / a.ntpc, clamp_grid_y(max_groups));
     switch (k2) {
     case 5u:
-        return launch_gemv_k2<5u>(s, mr, grid, a);
+        return launch_gemv_k2<5u>(s, mr, grid, a, opt && a.svh != nullptr);
     case 6u:
-        return launch_gemv_k2<6u>(s, mr, grid, a);
+        return launch_gemv_k2<6u>(s, mr, grid, a, opt && a.svh != nullptr);
     case 10u:
-        return launch_gemv_k2<10u>(s, mr, grid, a);
+        return launch_gemv_k2<10u>(s, mr, grid, a, opt && a.svh != nullptr);
     case 12u:
-        return launch_gemv_k2<12u>(s, mr, grid, a);
+        return launch_gemv_k2<12u>(s, mr, grid, a, opt && a.svh != nullptr);
     default:
         return cudaErrorInvalidValue;
     }
 }
 
 template <uint32_t K2>
-cudaError_t launch_gate_up_k2(cudaStream_t s, uint32_t mr, dim3 grid, const ex::GateUpArgs& a) {
+cudaError_t launch_gate_up_k2(cudaStream_t s, uint32_t mr, dim3 grid, const ex::GateUpArgs& a, bool opt) {
+    if (opt) {
+        switch (mr) {
+        case 1u:
+            ex::ds41_exl3_gate_up_opt_kernel<K2, 1u><<<grid, ex::kGemvThreads, 0, s>>>(a);
+            return cudaGetLastError();
+        case 2u:
+            ex::ds41_exl3_gate_up_opt_kernel<K2, 2u><<<grid, ex::kGemvThreads, 0, s>>>(a);
+            return cudaGetLastError();
+        case 4u:
+            ex::ds41_exl3_gate_up_opt_kernel<K2, 4u><<<grid, ex::kGemvThreads, 0, s>>>(a);
+            return cudaGetLastError();
+        default:
+            break;  // MaxRows 8: original engine
+        }
+    }
     switch (mr) {
     case 1u:
         ex::ds41_exl3_gate_up_kernel<K2, 1u><<<grid, ex::kGemvThreads, 0, s>>>(a);
@@ -1487,17 +1786,18 @@ cudaError_t launch_gate_up_k2(cudaStream_t s, uint32_t mr, dim3 grid, const ex::
     return cudaGetLastError();
 }
 
-cudaError_t launch_gate_up(cudaStream_t s, uint32_t k2, uint32_t mr, const ex::GateUpArgs& a, uint64_t max_groups) {
+cudaError_t launch_gate_up(cudaStream_t s, uint32_t k2, uint32_t mr, const ex::GateUpArgs& a, uint64_t max_groups,
+                           bool opt) {
     const dim3 grid(a.n / ex::kHad, clamp_grid_y(max_groups));
     switch (k2) {
     case 5u:
-        return launch_gate_up_k2<5u>(s, mr, grid, a);
+        return launch_gate_up_k2<5u>(s, mr, grid, a, opt);
     case 6u:
-        return launch_gate_up_k2<6u>(s, mr, grid, a);
+        return launch_gate_up_k2<6u>(s, mr, grid, a, opt);
     case 10u:
-        return launch_gate_up_k2<10u>(s, mr, grid, a);
+        return launch_gate_up_k2<10u>(s, mr, grid, a, opt);
     case 12u:
-        return launch_gate_up_k2<12u>(s, mr, grid, a);
+        return launch_gate_up_k2<12u>(s, mr, grid, a, opt);
     default:
         return cudaErrorInvalidValue;
     }
@@ -1677,6 +1977,7 @@ struct GemvJob {
     uint32_t       mr         = 8;
     uint64_t       est_groups = 1;        // occupancy estimate (never affects bits)
     uint64_t       max_groups = 1;        // grid.y bound
+    bool           opt        = false;    // Wave 7 engine for the fused mode (never affects bits)
 };
 
 // Raw columns -> out F32 [*, n] with the widest tile width that keeps >= 48 CTAs.
@@ -1695,7 +1996,7 @@ cudaError_t exact_gemv_raw(cudaStream_t s, const GemvJob& j, float* out) {
     g.ntpc                = pick_ntpc(j.w->n / 16u, j.est_groups);
     g.y_f32               = 1u;
     g.accum               = 0u;
-    return launch_gemv(s, j.w->k2, j.mr, g, j.max_groups);
+    return launch_gemv(s, j.w->k2, j.mr, g, j.max_groups, j.opt);
 }
 
 // Fused 128-column GEMV + postrot(svh[expert]) -> y (BF16 / F32, accum).
@@ -1714,7 +2015,7 @@ cudaError_t exact_gemv_fused(cudaStream_t s, const GemvJob& j, void* y, bool y_f
     g.ntpc                = ex::kTilesPerBlock;
     g.y_f32               = y_f32 ? 1u : 0u;
     g.accum               = accum ? 1u : 0u;
-    return launch_gemv(s, j.w->k2, j.mr, g, j.max_groups);
+    return launch_gemv(s, j.w->k2, j.mr, g, j.max_groups, j.opt);
 }
 
 // FP8 E4M3 prefill operands: runtime flag, device support (sm_89+) and the in-SMEM row quantiser's K bound.
@@ -1872,6 +2173,7 @@ Status run_moe(const char* fn, cudaStream_t s, const MoeRun& r, const MoeMat& w1
         j.mr         = cap;
         j.max_groups = routed ? uint64_t(P) : (uint64_t(r.rows) + cap - 1u) / cap;
         j.est_groups = routed ? (P < r.num_experts ? uint64_t(P) : uint64_t(r.num_experts)) : j.max_groups;
+        j.opt             = opt_gemv_enabled(w1.trellis, w3.trellis, w2.trellis);
         const bool fused  = fused_gemv_enabled();
         const bool fus_gu = fused && w1.k2 == w3.k2 && uint64_t(N / ex::kHad) * j.est_groups >= ex::kFusedMinCtas;
         const bool fus_w2 = fused && uint64_t(K / ex::kHad) * j.est_groups >= ex::kFusedMinCtas;
@@ -1891,7 +2193,7 @@ Status run_moe(const char* fn, cudaStream_t s, const MoeRun& r, const MoeMat& w1
             ga.n                   = N;
             ga.dense_rows          = r.rows;
             ga.limit               = r.limit;
-            DS41_EXL3_CUDA_TRY(fn, launch_gate_up(s, w1.k2, cap, ga, j.max_groups));
+            DS41_EXL3_CUDA_TRY(fn, launch_gate_up(s, w1.k2, cap, ga, j.max_groups, j.opt));
         } else {
             j.w   = &w1;
             j.act = xa;

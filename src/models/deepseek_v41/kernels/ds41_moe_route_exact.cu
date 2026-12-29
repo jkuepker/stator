@@ -18,6 +18,9 @@ namespace {
 inline constexpr unsigned kFullMask = 0xffffffffu;
 inline constexpr uint32_t kRouteMaxSmemExperts = 1024u;
 inline constexpr uint32_t kRouteMaxSmemK = 5120u;
+inline constexpr uint32_t kRouteTcPerLane = 12u;                       // W7 router: experts per lane (registers)
+inline constexpr uint32_t kRouteTcMaxExperts = kRouteTcPerLane * 32u;  // 384
+inline constexpr uint32_t kRouteTcMaxTopK = 32u;                       // one winner per lane
 
 inline Status cuda_err(cudaError_t e, const char* what) {
     const ErrorCode code = (e == cudaErrorMemoryAllocation) ? ErrorCode::OutOfMemory : ErrorCode::BackendError;
@@ -427,6 +430,88 @@ __global__ void ds41_moe_route_sqrtsoftplus(const uint16_t* __restrict__ x,
                 out_wts[slot] = 0.0f;
             }
         }
+    }
+}
+
+// ============================================================================
+// 1b. Wave 7 prefill router, second half: top-k over precomputed F32 logits [rows, E]
+//     (the logits come from the BF16 tensor-core GEMM below, rows > 8 only).
+//     One warp per row, 8 rows per CTA, no SMEM. Same score / choice / tie-break / FP64 normalisation as
+//     ds41_moe_route_sqrtsoftplus, so equal logits give bit-equal ids and weights.
+//     Each round takes the best expert ranked strictly after the previous winner in the total order of
+//     ds41_better_choice, which replaces the "used" flags.
+// ============================================================================
+__launch_bounds__(256, 2)
+__global__ void ds41_moe_route_topk_logits(const float* __restrict__ logits,
+                                           const float* __restrict__ gate_bias,
+                                           int32_t* __restrict__ topk_ids,
+                                           float* __restrict__ topk_wts,
+                                           uint32_t rows,
+                                           uint32_t num_experts,
+                                           uint32_t top_k,
+                                           float scaling_factor) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t r = blockIdx.x * 8u + (threadIdx.x >> 5);
+    if (r >= rows) {
+        return; // warp-uniform
+    }
+    const float* z_row = logits + uint64_t(r) * num_experts;
+
+    float choice[kRouteTcPerLane];
+#pragma unroll
+    for (uint32_t i = 0u; i < kRouteTcPerLane; ++i) {
+        const uint32_t e = lane + i * 32u;
+        choice[i] = 0.0f;
+        if (e < num_experts) {
+            const float sp = ds41_stable_softplus(__ldg(z_row + e));
+            choice[i] = __fadd_rn(sqrtf(fmaxf(sp, 0.0f)), __ldg(gate_bias + e));
+        }
+    }
+
+    float pv = 0.0f;
+    uint32_t pi = 0xFFFFFFFFu;
+    int32_t my_id = -1;     // lane s keeps the winner of slot s (top_k <= 32)
+    float my_score = 0.0f;
+    for (uint32_t slot = 0u; slot < top_k; ++slot) {
+        float bv = __uint_as_float(0xFF800000u);
+        uint32_t bi = 0xFFFFFFFFu;
+#pragma unroll
+        for (uint32_t i = 0u; i < kRouteTcPerLane; ++i) {
+            const uint32_t e = lane + i * 32u;
+            const bool open = (e < num_experts) && (slot == 0u || ds41_better_choice(pv, pi, choice[i], e));
+            if (open && ds41_better_choice(choice[i], e, bv, bi)) {
+                bv = choice[i];
+                bi = e;
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(kFullMask, bv, off);
+            const uint32_t oi = __shfl_xor_sync(kFullMask, bi, off);
+            if (ds41_better_choice(ov, oi, bv, bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == slot && bi < num_experts) {
+            my_id = static_cast<int32_t>(bi);
+            my_score = sqrtf(fmaxf(ds41_stable_softplus(__ldg(z_row + bi)), 0.0f)); // raw score (bias excluded!)
+        }
+        pv = bv;
+        pi = bi;
+    }
+
+    double denom = 0.0;
+    for (uint32_t slot = 0u; slot < top_k; ++slot) {
+        denom = __dadd_rn(denom, static_cast<double>(__shfl_sync(kFullMask, my_score, slot)));
+    }
+    if (lane < top_k) {
+        const uint64_t o = uint64_t(r) * top_k + lane;
+        topk_ids[o] = my_id;
+        topk_wts[o] = (denom > 0.0)
+                          ? static_cast<float>(__dmul_rn(static_cast<double>(scaling_factor),
+                                                         __ddiv_rn(static_cast<double>(my_score), denom)))
+                          : 0.0f;
     }
 }
 
@@ -897,6 +982,56 @@ Status moe_route_sqrtsoftplus(CudaStream& stream,
         scaling_factor);
     const cudaError_t err = cudaGetLastError();
     return (err == cudaSuccess) ? Status::Ok() : cuda_err(err, "moe_route_sqrtsoftplus");
+}
+
+Status moe_route_sqrtsoftplus_tc(CudaStream& stream,
+                                 const BufferView& x_bf16,
+                                 const BufferView& gate_w_bf16,
+                                 const BufferView& gate_bias_f32,
+                                 const BufferView& logits_scratch_f32,
+                                 const BufferView& topk_ids_i32,
+                                 const BufferView& topk_wts_f32,
+                                 uint32_t rows,
+                                 uint32_t num_experts,
+                                 uint32_t top_k,
+                                 float scaling_factor) {
+    if (rows <= kMaxTokensPerStep || num_experts > kRouteTcMaxExperts || top_k > kRouteTcMaxTopK) {
+        return moe_route_sqrtsoftplus(stream, x_bf16, gate_w_bf16, gate_bias_f32, topk_ids_i32, topk_wts_f32, rows,
+                                      num_experts, top_k, scaling_factor);
+    }
+    if (num_experts == 0u || top_k == 0u || top_k > num_experts || !x_bf16.valid() || !gate_w_bf16.valid() ||
+        !gate_bias_f32.valid() || !logits_scratch_f32.valid() || !topk_ids_i32.valid() || !topk_wts_f32.valid()) {
+        return Status::Err(ErrorCode::InvalidArgument, "moe_route_sqrtsoftplus_tc: invalid argument");
+    }
+    const uint64_t denom = uint64_t(num_experts) * sizeof(uint16_t);
+    if ((gate_w_bf16.size % denom) != 0u) {
+        return Status::Err(ErrorCode::InvalidArgument,
+                           "moe_route_sqrtsoftplus_tc: gate_w_bf16 size not divisible by E");
+    }
+    const uint32_t k_dim = static_cast<uint32_t>(gate_w_bf16.size / denom);
+    if (gate_bias_f32.size < uint64_t(num_experts) * sizeof(float) ||
+        topk_ids_i32.size < uint64_t(rows) * top_k * sizeof(int32_t) ||
+        topk_wts_f32.size < uint64_t(rows) * top_k * sizeof(float)) {
+        return Status::Err(ErrorCode::InvalidArgument, "moe_route_sqrtsoftplus_tc: buffer too small");
+    }
+    // rows > 8: BF16 m16n8k16 GEMM -> F32 logits (validates the x / logits sizes).
+    const Status st = plain_linear(stream, x_bf16, gate_w_bf16, logits_scratch_f32, rows, k_dim, num_experts,
+                                   false, true);
+    if (!st.ok()) {
+        return st;
+    }
+    cudaStream_t s = static_cast<cudaStream_t>(stream.raw_stream());
+    ds41_moe_route_topk_logits<<<dim3(ceil_div(rows, 8u)), dim3(256u), 0, s>>>(
+        logits_scratch_f32.dev_ptr<float>(),
+        gate_bias_f32.dev_ptr<float>(),
+        topk_ids_i32.dev_ptr<int32_t>(),
+        topk_wts_f32.dev_ptr<float>(),
+        rows,
+        num_experts,
+        top_k,
+        scaling_factor);
+    const cudaError_t err = cudaGetLastError();
+    return (err == cudaSuccess) ? Status::Ok() : cuda_err(err, "moe_route_sqrtsoftplus_tc");
 }
 
 Status plain_linear(CudaStream& stream,

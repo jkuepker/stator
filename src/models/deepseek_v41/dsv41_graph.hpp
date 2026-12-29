@@ -92,6 +92,10 @@ struct Dsv41EngineReport {
     bool     profile_on       = false;
     uint64_t batched_steps    = 0;   // batched multi-stream decode passes
     uint64_t batched_rows     = 0;
+    bool     batch_graphs_on  = false;  // Wave 7: B = 2..4 passes use captured graphs
+    uint64_t batched_graph_steps = 0;   // batched passes that ran as a graph (capture or replay)
+    bool     tc_router_on     = false;
+    bool     mhc_l2_on        = false;
     uint64_t kv_regrows       = 0;   // compressed-pool regrowths (each drops the captured graphs)
     uint32_t kv_cap_max       = 0;   // largest compressed-pool capacity (positions) over the slots
 };

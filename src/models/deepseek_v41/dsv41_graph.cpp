@@ -90,6 +90,9 @@ inline constexpr uint32_t kCtxCommitRows   = 128;   // DSpark context rows per c
 inline constexpr uint32_t kMaxEngramSlots  = kDsv41MaxEngramLayers;  // == config bound == Engram store job slots
 inline constexpr uint64_t kIdxScratchCap   = 512ull << 20;  // lightning-indexer workspace cap (row-blocked)
 inline constexpr uint32_t kMaxBatchStreams = 4;     // decode streams batched into one target pass (R_total <= 8)
+// Batched pass shapes that may be captured. A shape = ordered (slot, rows) of its streams: 4 slots give 11 shapes with
+// spec off and up to 144 with per-stream drafts. Shapes beyond the cap stay eager (bounds graph memory).
+inline constexpr uint32_t kMaxBatchGraphs  = 64;
 // Adaptive DSpark confidence cut (per slot): starts at 0.40, EWMA of the accept rate moves it within [0.20, 0.75].
 inline constexpr float    kCutInit = 0.40f, kCutMin = 0.20f, kCutMax = 0.75f, kCutStep = 0.05f;
 inline constexpr float    kAccEwmaAlpha = 0.20f, kAccHigh = 0.75f, kAccLow = 0.35f;
@@ -402,6 +405,13 @@ struct DeepSeekV41Engine::Impl {
     bool     bf16_moe_ag = false;
     // Wave 2C: fused grouped wo_a over the Gl local groups (rollback STATOR_NO_DS41_GROUPED_WOA=1).
     bool     grouped_woa = false;
+    // Wave 7 (latched in create()).
+    bool     tc_router = false;        // non-strict prefill MoE router on tensor cores (STATOR_NO_DSV41_W7_TC_ROUTER=1)
+    bool     mhc_l2 = false;           // 256-row L2-sliced mHC prefill, 0-bit identical (STATOR_NO_DSV41_W7_MHC_L2=1)
+    bool     batch_graphs_on = false;  // captured B = 2..4 decode passes (STATOR_NO_DSV41_W7_BATCH_DEC=1)
+    std::array<GraphKey, kMaxBatchGraphs> batch_keys{};  // batched pass shapes seen so far (stream-order state)
+    uint32_t n_batch_keys = 0;
+    std::atomic<uint64_t> batched_graph_steps{0};
     std::atomic<uint64_t> batched_steps{0}, batched_rows{0};
     std::atomic<uint64_t> kv_regrows{0};
     uint64_t kv_bytes_total = 0;       // all slots' KV state (fixed + pools), kept exact across pool growth
@@ -516,6 +526,7 @@ struct DeepSeekV41Engine::Impl {
         CudaBuffer qidx, widx, topk, cand, idx_ws;
         CudaBuffer rids, rwts, y, gffn, moe_ws;
         CudaBuffer s16, s32;                   // exl3_linear scratch
+        CudaBuffer mhc_rinv;                   // F32 [Rmax]: per-row stream 1 / RMS of the sliced mHC prefill path
         CudaBuffer e_eng, kv_eng, eng_raw, eng_send, eng_gath;
         CudaBuffer logits, lgath, logits_full, tk_vals, tk_ids, tk_gvals, tk_gids;
         CudaBuffer cand_ids, cand_vals;
@@ -664,6 +675,7 @@ struct DeepSeekV41Engine::Impl {
         DS41_TRY(alloc(R * D * B2, &s.normed));
         DS41_TRY(alloc(R * D * B2, &s.e));
         for (CudaBuffer* b : {&s.a_pre, &s.a_post, &s.f_pre, &s.f_post}) DS41_TRY(alloc(R * 4u * B4, b));
+        DS41_TRY(alloc(R * B4, &s.mhc_rinv));
         DS41_TRY(alloc(R * 16u * B4, &s.a_comb));
         DS41_TRY(alloc(R * 16u * B4, &s.f_comb));
         DS41_TRY(alloc(R * mc.q_lora_rank * B2, &s.qr));
@@ -1153,8 +1165,16 @@ struct DeepSeekV41Engine::Impl {
         const BufferView y = frows(sc.y, R, D);
         {
             DS41_PROF(kPMoeRoute);
-            DS41_TRY(kn::moe_route_sqrtsoftplus(s, u, mw.gate_w, mw.gate_b, ids, wts, R, mw.num_experts, k,
-                                                mc.routed_scaling_factor));
+            if (tc_router && !exact && R > kMaxTokensPerStep) {
+                // Logits scratch = sc.s32 (>= R * D floats, D > E): dead between the attention's last exl3_linear and
+                // the next layer's first one.
+                DS41_TRY(kn::moe_route_sqrtsoftplus_tc(s, u, mw.gate_w, mw.gate_b,
+                                                       sc.s32.view(0, uint64_t(R) * mw.num_experts * 4u), ids, wts, R,
+                                                       mw.num_experts, k, mc.routed_scaling_factor));
+            } else {
+                DS41_TRY(kn::moe_route_sqrtsoftplus(s, u, mw.gate_w, mw.gate_b, ids, wts, R, mw.num_experts, k,
+                                                    mc.routed_scaling_factor));
+            }
         }
         {
             DS41_PROF(kPMoeShared);
@@ -1230,6 +1250,10 @@ struct DeepSeekV41Engine::Impl {
     // mHC coefficient views of R rows.
     BufferView c4(const CudaBuffer& b, uint32_t R) const { return b.view(0, uint64_t(R) * 16u); }
     BufferView c16(const CudaBuffer& b, uint32_t R) const { return b.view(0, uint64_t(R) * 64u); }
+    // Sliced mHC scratch for prefill passes; empty (= original kernels) for decode / verify rows and on rollback.
+    BufferView mhc_rinv(uint32_t R) const {
+        return (mhc_l2 && R > kMaxTokensPerStep) ? sc.mhc_rinv.view(0, uint64_t(R) * 4u) : BufferView{};
+    }
 
     // =================================================================================================================
     // Target pass (pure device enqueue; graph-capturable for Full passes of R <= 8)
@@ -1293,7 +1317,7 @@ struct DeepSeekV41Engine::Impl {
                 DS41_TRY(kn::mhc_boundary_fused(s, xrows(R), g_attn, c4(sc.a_pre, R), c4(sc.a_post, R),
                                                 c16(sc.a_comb, R), lw.ffn_norm, lw.hc_ffn.fn, lw.hc_ffn.base,
                                                 lw.hc_ffn.scale, drows(sc.u, R), c4(sc.f_pre, R), c4(sc.f_post, R),
-                                                c16(sc.f_comb, R), BufferView{}, R, W, false));
+                                                c16(sc.f_comb, R), BufferView{}, R, W, false, mhc_rinv(R)));
             }
             DS41_TRY(moe(lw.moe, R, pc.exact, &g_ffn));
         }
@@ -1354,7 +1378,7 @@ struct DeepSeekV41Engine::Impl {
             DS41_PROF(kPMhc);
             return kn::mhc_site_only(s, xrows(R), BufferView{}, lw.attn_norm, lw.hc_attn.fn, lw.hc_attn.base,
                                      lw.hc_attn.scale, drows(sc.u, R), c4(sc.a_pre, R), c4(sc.a_post, R),
-                                     c16(sc.a_comb, R), R);
+                                     c16(sc.a_comb, R), R, mhc_rinv(R));
         }
         if (T.engram_slot >= 0 && engram_on) {
             const uint32_t es = static_cast<uint32_t>(T.engram_slot);
@@ -1367,12 +1391,13 @@ struct DeepSeekV41Engine::Impl {
             DS41_PROF(kPMhc);
             return kn::mhc_site_only(s, xrows(R), c4(sc.f_pre, R), lw.attn_norm, lw.hc_attn.fn, lw.hc_attn.base,
                                      lw.hc_attn.scale, drows(sc.u, R), c4(sc.a_pre, R), c4(sc.a_post, R),
-                                     c16(sc.a_comb, R), R);
+                                     c16(sc.a_comb, R), R, mhc_rinv(R));
         }
         DS41_PROF(kPMhc);
         return kn::mhc_boundary_fused(s, xrows(R), g_ffn, c4(sc.f_pre, R), c4(sc.f_post, R), c16(sc.f_comb, R),
                                       lw.attn_norm, lw.hc_attn.fn, lw.hc_attn.base, lw.hc_attn.scale, drows(sc.u, R),
-                                      c4(sc.a_pre, R), c4(sc.a_post, R), c16(sc.a_comb, R), tap, R, W, ffn_f32());
+                                      c4(sc.a_pre, R), c4(sc.a_post, R), c16(sc.a_comb, R), tap, R, W, ffn_f32(),
+                                      mhc_rinv(R));
     }
 
     // CED encoder pass: compressor of the first decoder layer on u (no attention).
@@ -1517,8 +1542,10 @@ struct DeepSeekV41Engine::Impl {
         // The pinned pass metadata is rewritten below: wait only for the last pass that read it (no full sync).
         DS41_TRY(fence_wait(fence_pass));
         const FenceArm arm{this, &fence_pass};
-        const bool graph = graphs_on && pc.nseg == 1u && pc.kind == PassKind::Full && pc.rows <= kMaxTokensPerStep &&
-                           pc.head != HeadKind::None && pc.exact;
+        GraphKey key{};
+        const bool graph = graphs_on && pc.kind == PassKind::Full && pc.rows <= kMaxTokensPerStep &&
+                           pc.head != HeadKind::None && pc.exact &&
+                           (pc.nseg == 1u ? single_pass_key(pc, &key) : batch_pass_key(pc, &key));
         // Release every Engram job slot even when a step failed midway (wait on a consumed ticket is a no-op).
         auto release_tickets = [&pc, this]() {
             for (uint64_t t : pc.eng_ticket) {
@@ -1535,17 +1562,46 @@ struct DeepSeekV41Engine::Impl {
             release_tickets();
             return st;
         }
-        return launch_pass_graph(pc);
+        if (pc.nseg > 1u) batched_graph_steps.fetch_add(1u, std::memory_order_relaxed);
+        return launch_graph_or_capture(key, [this, cap = pc]() { return enqueue_pass(cap); });
     }
 
-    Status launch_pass_graph(const PassCtx& pc) {
-        GraphKey key{};
-        key.step_kind = pc.rows == 1u ? uint8_t{0} : uint8_t{1};
-        key.rows = static_cast<uint16_t>(pc.rows);
-        key.batch_bucket = static_cast<uint16_t>(pc.slot + 1u);
-        key.spec_mode = static_cast<uint8_t>(cfg.spec.mode);
-        key.flags = static_cast<uint8_t>((pc.head == HeadKind::Logits ? 1u : 0u) | (pc.taps ? 2u : 0u));
-        return launch_graph_or_capture(key, [this, cap = pc]() { return enqueue_pass(cap); });
+    bool single_pass_key(const PassCtx& pc, GraphKey* key) const noexcept {
+        key->step_kind = pc.rows == 1u ? uint8_t{0} : uint8_t{1};
+        key->rows = static_cast<uint16_t>(pc.rows);
+        key->batch_bucket = static_cast<uint16_t>(pc.slot + 1u);
+        fill_key_flags(pc, key);
+        return true;
+    }
+
+    void fill_key_flags(const PassCtx& pc, GraphKey* key) const noexcept {
+        key->spec_mode = static_cast<uint8_t>(cfg.spec.mode);
+        key->flags = static_cast<uint8_t>((pc.head == HeadKind::Logits ? 1u : 0u) | (pc.taps ? 2u : 0u));
+    }
+
+    // Batched pass (B = 2..4): everything by value in the captured body is a function of each stream's (slot, rows), so
+    // the key packs them in segment order: `rows` = 4-bit row counts, `batch_bucket` = 4-bit slot + 1 (0 = no segment).
+    // Positions, ids and ring slots only reach the device through the pinned metadata. Returns false (run eagerly) the
+    // first time a shape appears, for slots > 14 and past kMaxBatchGraphs shapes: one-off shapes never pay for a
+    // capture. Both TP ranks see the same pass sequence, and the collectives are the same either way.
+    bool batch_pass_key(const PassCtx& pc, GraphKey* key) noexcept {
+        if (!batch_graphs_on) return false;
+        uint32_t rows = 0, bucket = 0;
+        for (uint32_t b = 0; b < pc.nseg; ++b) {
+            const uint32_t r = pc.seg[b].rows, id = pc.seg[b].slot + 1u;
+            if (r == 0u || r > 15u || id > 15u) return false;
+            rows |= r << (4u * b);
+            bucket |= id << (4u * b);
+        }
+        key->step_kind = 4;
+        key->rows = static_cast<uint16_t>(rows);
+        key->batch_bucket = static_cast<uint16_t>(bucket);
+        fill_key_flags(pc, key);
+        for (uint32_t i = 0; i < n_batch_keys; ++i) {
+            if (batch_keys[i] == *key) return true;
+        }
+        if (n_batch_keys < kMaxBatchGraphs) batch_keys[n_batch_keys++] = *key;
+        return false;
     }
 
     // Replays the graph of `key`, or captures `fn` (BY VALUE: host-fallback streams keep the callable for later
@@ -2220,9 +2276,18 @@ struct DeepSeekV41Engine::Impl {
     // for all streams; only the KV-state-touching CSA2 steps loop over the streams. Per-stream draft budget
     // (8 / B) - 1 keeps R <= 8 (B = 2: 1 + 3 rows each; B = 3, 4: 1 + 1). Row-exact kernels make every stream's rows
     // bit-identical to its isolated decode (G0), so the token streams equal serial execution at T = 0.
-    Status decode_batch(const std::vector<Active*>& v) {
-        const uint32_t B = static_cast<uint32_t>(v.size());
+    Status decode_batch(const std::vector<Active*>& streams) {
+        const uint32_t B = static_cast<uint32_t>(streams.size());
         if (B < 2u || B > kMaxBatchStreams) return Status::Err(ErrorCode::InvalidArgument, "deepseek_v41: bad batch");
+        // Slot order: one graph shape per set of streams, whatever their arrival order (rows-exact kernels make the row
+        // order irrelevant to the tokens; slot indices are identical on both TP ranks).
+        std::array<Active*, kMaxBatchStreams> v{};
+        std::copy(streams.begin(), streams.end(), v.begin());
+        if (batch_graphs_on) {
+            for (uint32_t i = 1; i < B; ++i) {
+                for (uint32_t j = i; j > 0u && v[j]->slot < v[j - 1u]->slot; --j) std::swap(v[j], v[j - 1u]);
+            }
+        }
         const uint32_t per = kMaxTokensPerStep / B - 1u;
         std::array<StepDraft, kMaxBatchStreams> d{};
         std::array<uint32_t, kMaxBatchStreams> row0{};
@@ -2706,7 +2771,11 @@ struct DeepSeekV41Engine::Impl {
                                    static_cast<uint32_t>(slots.size()),
                                    // bf16_moe_ag changes every MoE all-gather's size: a rank mismatch would desync.
                                    static_cast<uint32_t>(cfg.spec.mode) | (engram_on ? 0x100u : 0u) |
-                                       (graphs_on ? 0x200u : 0u) | (bf16_moe_ag ? 0x400u : 0u),
+                                       (graphs_on ? 0x200u : 0u) | (bf16_moe_ag ? 0x400u : 0u) |
+                                       // Different routers could pick different experts per rank; the other two are
+                                       // 0-bit identical but kept equal so both ranks run the same work.
+                                       (tc_router ? 0x800u : 0u) | (mhc_l2 ? 0x1000u : 0u) |
+                                       (batch_graphs_on ? 0x2000u : 0u),
                                    fp32};
         uint32_t both[2 * kN] = {};
         DS41_TRY(stream->copy_h2d_async(sc.tk_vals.view(0, sizeof(mine)), mine, sizeof(mine)));
@@ -2718,7 +2787,8 @@ struct DeepSeekV41Engine::Impl {
         DS41_TRY(stream->synchronize());
         static const char* const kNames[kN] = {"magic", "vocab", "hidden", "layers", "encoder layers", "heads",
                                                "scratch rows", "prefill chunk", "max_model_len", "slots",
-                                               "spec / engram / graphs / bf16 MoE all-gather", "model fingerprint"};
+                                               "spec / engram / graphs / bf16 MoE all-gather / wave 7 flags",
+                                               "model fingerprint"};
         for (uint32_t i = 0; i < kN; ++i) {
             if (both[i] == both[kN + i]) continue;
             if (i == kN - 1u) continue;  // per-rank bundles hash differently (different shards)
@@ -3071,6 +3141,10 @@ Status DeepSeekV41Engine::create(const EngineConfig& cfg_in, const BundleInfo& i
     I.batch_on = !env_flag("STATOR_NO_DS41_BATCH_DECODE");
     I.bf16_moe_ag = I.tp && !I.cfg.strict_rows_exact && !env_flag("STATOR_NO_DS41_BF16_MOE_AG");
     I.grouped_woa = !env_flag("STATOR_NO_DS41_GROUPED_WOA");
+    // Wave 7 (STATOR_NO_DSV41_W7_EXL3_OPT is read by the EXL3 dispatcher, like its other rollback flags).
+    I.tc_router = !I.cfg.strict_rows_exact && !env_flag("STATOR_NO_DSV41_W7_TC_ROUTER");
+    I.mhc_l2 = !env_flag("STATOR_NO_DSV41_W7_MHC_L2");
+    I.batch_graphs_on = I.graphs_on && I.batch_on && !env_flag("STATOR_NO_DSV41_W7_BATCH_DEC");
     I.profile_on = env_flag("STATOR_DS41_PROFILE");
     I.prof_t0 = Clock::now();
 
@@ -3312,6 +3386,10 @@ Dsv41EngineReport DeepSeekV41Engine::report() const noexcept {
     r.batch_decode_on = I.batch_on;
     r.profile_on = I.profile_on;
     r.batched_steps = I.batched_steps.load(std::memory_order_relaxed);
+    r.batch_graphs_on = I.batch_graphs_on;
+    r.batched_graph_steps = I.batched_graph_steps.load(std::memory_order_relaxed);
+    r.tc_router_on = I.tc_router;
+    r.mhc_l2_on = I.mhc_l2;
     r.batched_rows = I.batched_rows.load(std::memory_order_relaxed);
     r.kv_regrows = I.kv_regrows.load(std::memory_order_relaxed);
     uint32_t cap = 0;

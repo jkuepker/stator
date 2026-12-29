@@ -2092,6 +2092,80 @@ void test_batched_decode(const fs::path& bundle, SpecMode m) {
     e->stop();
 }
 
+// Wave 7: captured B = 2..4 decode passes. Tokens are 0-bit identical to isolated serial decode and to the eager
+// batched rollback (STATOR_NO_DSV41_W7_BATCH_DEC=1); repeated batch shapes really run as graphs.
+void test_w7_batch_graphs(const fs::path& bundle, SpecMode m) {
+    std::printf("[7e] Wave 7 batched decode graphs == serial == eager (%s)\n", m == SpecMode::DSpark ? "dspark" : "off");
+    std::vector<std::vector<std::vector<int32_t>>> tokens[2];
+    for (const bool rollback : {false, true}) {
+        const ScopedEnv env("STATOR_NO_DSV41_W7_BATCH_DEC", rollback ? "1" : nullptr);
+        EngineConfig c = engine_cfg(bundle, m, true, "");
+        c.max_num_seqs = 4;
+        std::unique_ptr<DeepSeekV41Engine> e;
+        CHECK_OK(open_engine(c, &e));
+        if (!e) return;
+        CHECK(e->report().slots >= 4u && e->report().batch_graphs_on == !rollback);
+        if (m == SpecMode::DSpark) CHECK_OK(e->set_runtime_ab_flags(true, true, 0.0f));
+        CHECK_OK(e->start());
+        for (const uint32_t B : {2u, 3u, 4u}) {
+            const auto prompts = batch_prompts(B);
+            const auto serial = run_requests(*e, prompts, 24, false);
+            const Dsv41EngineReport r0 = e->report();
+            const auto conc = run_requests(*e, prompts, 24, true);
+            const Dsv41EngineReport r1 = e->report();
+            std::printf("  B=%u rollback=%d batched_steps=%llu graph_steps=%llu\n", B, rollback ? 1 : 0,
+                        static_cast<unsigned long long>(r1.batched_steps - r0.batched_steps),
+                        static_cast<unsigned long long>(r1.batched_graph_steps - r0.batched_graph_steps));
+            CHECK(r1.batched_steps > r0.batched_steps);
+            // Spec off: every full batch has the same shape, so all but its first sighting replay a graph.
+            if (rollback) {
+                CHECK(r1.batched_graph_steps == 0u);
+            } else if (m == SpecMode::Off) {
+                CHECK(r1.batched_graph_steps > r0.batched_graph_steps);
+            }
+            for (uint32_t i = 0; i < B; ++i) CHECK(serial[i].size() == 24u && serial[i] == conc[i]);
+            tokens[rollback ? 1 : 0].push_back(conc);
+        }
+        e->stop();
+    }
+    CHECK(tokens[0] == tokens[1]);
+}
+
+// Wave 7 prefill paths end to end (n = 200, 64-row chunks). Sliced mHC: 0-bit identical logits on strict and non-strict
+// prefill. Tensor-core router: off under strict_rows_exact; otherwise the same tokens up to GEMM re-association noise.
+void test_w7_prefill(const fs::path& bundle) {
+    std::printf("[8c] Wave 7 prefill: sliced mHC (0-bit) and tensor-core router\n");
+    const auto run = [&](bool strict, const char* no_mhc, const char* no_tc, Dsv41DebugResult* out) {
+        const ScopedEnv e1("STATOR_NO_DSV41_W7_MHC_L2", no_mhc);
+        const ScopedEnv e2("STATOR_NO_DSV41_W7_TC_ROUTER", no_tc);
+        EngineConfig c = engine_cfg(bundle, SpecMode::Off, false, "");
+        c.strict_rows_exact = strict;
+        std::unique_ptr<DeepSeekV41Engine> e;
+        CHECK_OK(open_engine(c, &e));
+        if (!e) return;
+        CHECK(e->report().mhc_l2_on == (no_mhc == nullptr));
+        CHECK(e->report().tc_router_on == (!strict && no_tc == nullptr));
+        Dsv41DebugOptions o;
+        o.new_tokens = 8;
+        o.keep_logits = true;
+        o.prefill_chunk = 64;
+        CHECK_OK(e->debug_generate(rand_prompt(805, 200), o, out));
+    };
+    for (const bool strict : {true, false}) {
+        Dsv41DebugResult on, off;
+        run(strict, nullptr, "1", &on);
+        run(strict, "1", "1", &off);
+        CHECK(!on.tokens.empty() && on.tokens == off.tokens);
+        CHECK(same_logits(on.first_logits, off.first_logits));
+    }
+    Dsv41DebugResult tc, simt;
+    run(false, nullptr, nullptr, &tc);
+    run(false, nullptr, "1", &simt);
+    const double cs = logit_cosine(tc.first_logits, simt.first_logits);
+    std::printf("  tensor-core router vs FP32 router: cosine=%.9f\n", cs);
+    CHECK(!tc.tokens.empty() && cs > 0.9999);
+}
+
 // Same on a TP = 2 loopback pair (DecodeBatch lockstep command).
 void test_batched_decode_tp2(const fs::path& dir, SpecMode m, uint16_t port) {
     std::printf("[7d] TP=2 batched decode == serial (%s)\n", m == SpecMode::DSpark ? "dspark" : "off");
@@ -2211,6 +2285,9 @@ int main(int argc, char** argv) {
             test_batched_decode(tp1, SpecMode::DSpark);
             test_batched_decode_tp2(fixture_dir, SpecMode::Off, 29873);
             test_batched_decode_tp2(fixture_dir, SpecMode::DSpark, 29874);
+            test_w7_batch_graphs(tp1, SpecMode::Off);
+            test_w7_batch_graphs(tp1, SpecMode::DSpark);
+            test_w7_prefill(tp1);
             test_grouped_woa(tp1);
             test_bf16_moe_ag(fixture_dir);
         }

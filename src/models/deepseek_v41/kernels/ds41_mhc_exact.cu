@@ -17,6 +17,12 @@ namespace stator::deepseek_v41::kernels {
 namespace {
 
 inline constexpr unsigned kFullMask = 0xffffffffu;
+// Wave 7 tiled prefill path: 256 rows of BF16 streams = 10 MiB, inside GB10's 24 MiB L2.
+inline constexpr uint32_t kMhcSliceRows = 256u;
+inline constexpr uint32_t kProjRows = 4u;  // rows per projection CTA
+inline constexpr uint32_t kProjCoefs = 4u; // coefficient rows per projection CTA (8 spills at 128 registers)
+inline constexpr uint32_t kProjRed = kProjRows * (kProjCoefs + 1u);
+static_assert((kHcMixDim % kProjCoefs) == 0u && (kMhcSliceRows % kProjRows) == 0u, "projection tiling");
 
 inline Status cuda_err(cudaError_t e, const char* what) {
     const ErrorCode code = (e == cudaErrorMemoryAllocation) ? ErrorCode::OutOfMemory : ErrorCode::BackendError;
@@ -899,6 +905,154 @@ __global__ void ds41_mhc_fn_proj(const uint16_t* __restrict__ streams,
 }
 
 // ============================================================================
+// 5b. Wave 7 register-blocked projection: grid = (6, ceil(rows / 4)), block = (256)
+//     CTA (g, y) computes the raw dots of rows [4y, 4y + 4) with coefficient rows [4g, 4g + 4): fn is read once per 4
+//     rows and each stream row 6x instead of 24x. Group 0 also accumulates the row's sum of squares, once per row.
+//     Thread -> element ownership, the fmaf chains and the 256-thread reduction match ds41_mhc_fn_proj exactly, so
+//     every dot and rinv is bit-identical to it. Raw dots go to next_pre / next_post / next_comb;
+//     ds41_mhc_coef_finalize turns them into coefficients. Requires four_d % 8 == 0 and 16 B aligned streams / fn.
+// ============================================================================
+__launch_bounds__(256, 2)
+__global__ void ds41_mhc_fn_proj_tile(const uint16_t* __restrict__ streams,
+                                      const float* __restrict__ fn,
+                                      float* __restrict__ next_pre,
+                                      float* __restrict__ next_post,
+                                      float* __restrict__ next_comb,
+                                      float* __restrict__ rinv,
+                                      uint32_t rows,
+                                      uint32_t four_d) {
+    __shared__ float red[8u * kProjRed];
+    const uint32_t grp = blockIdx.x;
+    const uint32_t r0 = blockIdx.y * kProjRows;
+    const uint32_t cnt = (rows - r0 < kProjRows) ? (rows - r0) : kProjRows;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t sg = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const bool do_ss = (grp == 0u);
+
+    const uint32_t n_vec = four_d >> 3;
+    const uint4* z8 = reinterpret_cast<const uint4*>(streams) + uint64_t(r0) * n_vec;
+    const float4* f4 = reinterpret_cast<const float4*>(fn + uint64_t(grp) * kProjCoefs * four_d);
+    const uint32_t f_stride = four_d >> 2;
+
+    float dot[kProjRows][kProjCoefs];
+    float ss[kProjRows];
+#pragma unroll
+    for (uint32_t i = 0u; i < kProjRows; ++i) {
+        ss[i] = 0.0f;
+#pragma unroll
+        for (uint32_t m = 0u; m < kProjCoefs; ++m) {
+            dot[i][m] = 0.0f;
+        }
+    }
+
+    for (uint32_t v = tid; v < n_vec; v += 256u) {
+        float z[kProjRows][8];
+#pragma unroll
+        for (uint32_t i = 0u; i < kProjRows; ++i) {
+            const uint32_t ri = (i < cnt) ? i : 0u; // absent rows repeat row 0 and are never stored
+            ds41_unpack8_bf16(__ldg(z8 + uint64_t(ri) * n_vec + v), z[i]);
+        }
+        if (do_ss) {
+#pragma unroll
+            for (uint32_t i = 0u; i < kProjRows; ++i) {
+#pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) {
+                    ss[i] = fmaf(z[i][e], z[i][e], ss[i]);
+                }
+            }
+        }
+#pragma unroll
+        for (uint32_t m = 0u; m < kProjCoefs; ++m) {
+            const float4* fm = f4 + uint64_t(m) * f_stride + (v << 1);
+            const float4 fa = __ldg(fm);
+            const float4 fb = __ldg(fm + 1u);
+#pragma unroll
+            for (uint32_t i = 0u; i < kProjRows; ++i) {
+                float d = dot[i][m];
+                d = fmaf(z[i][0], fa.x, d);
+                d = fmaf(z[i][1], fa.y, d);
+                d = fmaf(z[i][2], fa.z, d);
+                d = fmaf(z[i][3], fa.w, d);
+                d = fmaf(z[i][4], fb.x, d);
+                d = fmaf(z[i][5], fb.y, d);
+                d = fmaf(z[i][6], fb.z, d);
+                d = fmaf(z[i][7], fb.w, d);
+                dot[i][m] = d;
+            }
+        }
+    }
+
+#pragma unroll
+    for (uint32_t i = 0u; i < kProjRows; ++i) {
+#pragma unroll
+        for (uint32_t m = 0u; m <= kProjCoefs; ++m) {
+            const float s = ds41_warp_sum_f32((m < kProjCoefs) ? dot[i][m % kProjCoefs] : ss[i]);
+            if (lane == 0u) {
+                red[sg * kProjRed + i * (kProjCoefs + 1u) + m] = s;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid < kProjRed) {
+        const uint32_t i = tid / (kProjCoefs + 1u);
+        const uint32_t m = tid % (kProjCoefs + 1u);
+        if (i < cnt) {
+            float s = red[tid];
+#pragma unroll
+            for (uint32_t w = 1u; w < 8u; ++w) {
+                s = __fadd_rn(s, red[w * kProjRed + tid]);
+            }
+            const uint64_t r = uint64_t(r0) + i;
+            if (m == kProjCoefs) {
+                if (do_ss) {
+                    rinv[r] = rsqrtf(__fadd_rn(__fdiv_rn(s, static_cast<float>(four_d)), kRmsNormEps));
+                }
+            } else {
+                const uint32_t c = grp * kProjCoefs + m;
+                if (c < 4u) {
+                    next_pre[r * 4u + c] = s;
+                } else if (c < 8u) {
+                    next_post[r * 4u + (c - 4u)] = s;
+                } else {
+                    next_comb[r * 16u + (c - 8u)] = s;
+                }
+            }
+        }
+    }
+}
+
+// Raw dots -> coefficients, in place (same arithmetic as the tail of ds41_mhc_fn_proj). One warp per row.
+__launch_bounds__(256, 2)
+__global__ void ds41_mhc_coef_finalize(const float* __restrict__ rinv,
+                                       const float* __restrict__ base,
+                                       const float* __restrict__ scale,
+                                       float* __restrict__ next_pre,
+                                       float* __restrict__ next_post,
+                                       float* __restrict__ next_comb,
+                                       uint32_t rows) {
+    const uint32_t r = blockIdx.x * 8u + (threadIdx.x >> 5);
+    const uint32_t m = threadIdx.x & 31u;
+    if (r >= rows || m >= kHcMixDim) {
+        return;
+    }
+    const uint32_t kind = (m < 4u) ? 0u : ((m < 8u) ? 1u : 2u);
+    float* p = (kind == 0u) ? (next_pre + uint64_t(r) * 4u + m)
+                            : ((kind == 1u) ? (next_post + uint64_t(r) * 4u + (m - 4u))
+                                            : (next_comb + uint64_t(r) * 16u + (m - 8u)));
+    const float mix = __fmul_rn(*p, rinv[r]);
+    const float logit = __fadd_rn(__fmul_rn(mix, scale[kind]), base[m]);
+    if (kind == 0u) {
+        *p = __fadd_rn(ds41_sigmoid(logit), kHcEps);
+    } else if (kind == 1u) {
+        *p = __fmul_rn(kHcPostAlpha, ds41_sigmoid(logit));
+    } else {
+        *p = logit;
+    }
+}
+
+// ============================================================================
 // 6. Exact 20-step Sinkhorn-Knopp on 4x4 comb logits in-place (contract §2.2)
 // ============================================================================
 __launch_bounds__(32)
@@ -962,6 +1116,71 @@ __global__ void ds41_mhc_sinkhorn20(float* __restrict__ comb) {
 // ============================================================================
 // Public Launchers
 // ============================================================================
+
+namespace {
+
+// Wave 7: collapse / post kernel + projection per 256-row slice, then finalize + Sinkhorn over all rows.
+struct MhcTiledArgs {
+    uint16_t*       streams;
+    const uint8_t*  partials; // nullptr: site only (no post update)
+    const float*    prev_pre; // nullptr: stream 0
+    const float*    prev_post;
+    const float*    prev_comb;
+    const float*    norm_w;
+    const float*    fn;
+    const float*    base;
+    const float*    scale;
+    uint16_t*       tap;      // optional
+    uint16_t*       u;
+    float*          next_pre;
+    float*          next_post;
+    float*          next_comb;
+    float*          rinv;
+    uint32_t        rows;
+    uint32_t        d_model;
+    uint32_t        tp_world;
+    bool            partials_f32;
+};
+
+bool mhc_tiled_ok(const BufferView& streams, const BufferView& fn, uint32_t d_model) {
+    return ((kHcStreams * d_model) & 7u) == 0u && (streams.dev_addr & 15u) == 0u && (fn.dev_addr & 15u) == 0u;
+}
+
+cudaError_t launch_mhc_tiled(cudaStream_t s, const MhcTiledArgs& a) {
+    const uint32_t four_d = kHcStreams * a.d_model;
+    const uint64_t part_row = uint64_t(a.d_model) * (a.partials_f32 ? sizeof(float) : sizeof(uint16_t));
+    for (uint32_t r0 = 0u; r0 < a.rows; r0 += kMhcSliceRows) {
+        const uint32_t n = (a.rows - r0 < kMhcSliceRows) ? (a.rows - r0) : kMhcSliceRows;
+        uint16_t* streams = a.streams + uint64_t(r0) * four_d;
+        const float* prev_pre = a.prev_pre != nullptr ? a.prev_pre + uint64_t(r0) * 4u : nullptr;
+        uint16_t* u = a.u + uint64_t(r0) * a.d_model;
+        if (a.partials != nullptr) {
+            // The kernel's `rows` is only the rank stride of the [W, rows, D] partials: pass the TOTAL row count.
+            ds41_mhc_post_collapse_norm<true, false, false><<<dim3(n), dim3(256u), 0, s>>>(
+                streams, a.partials + uint64_t(r0) * part_row, prev_pre, a.prev_post + uint64_t(r0) * 4u,
+                a.prev_comb + uint64_t(r0) * 16u, a.norm_w,
+                a.tap != nullptr ? a.tap + uint64_t(r0) * a.d_model : nullptr, nullptr, u, a.rows, a.d_model,
+                a.tp_world, a.partials_f32);
+        } else {
+            ds41_mhc_post_collapse_norm<false, false, false><<<dim3(n), dim3(256u), 0, s>>>(
+                streams, nullptr, prev_pre, nullptr, nullptr, a.norm_w, nullptr, nullptr, u, a.rows, a.d_model, 0u,
+                false);
+        }
+        ds41_mhc_fn_proj_tile<<<dim3(kHcMixDim / kProjCoefs, ceil_div(n, kProjRows)), dim3(256u), 0, s>>>(
+            streams, a.fn, a.next_pre + uint64_t(r0) * 4u, a.next_post + uint64_t(r0) * 4u,
+            a.next_comb + uint64_t(r0) * 16u, a.rinv + r0, n, four_d);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            return e;
+        }
+    }
+    ds41_mhc_coef_finalize<<<dim3(ceil_div(a.rows, 8u)), dim3(256u), 0, s>>>(
+        a.rinv, a.base, a.scale, a.next_pre, a.next_post, a.next_comb, a.rows);
+    ds41_mhc_sinkhorn20<<<dim3(a.rows), dim3(32u), 0, s>>>(a.next_comb);
+    return cudaGetLastError();
+}
+
+} // namespace
 
 Status rmsnorm_fp64_exact(CudaStream& stream,
                           const BufferView& x_bf16,
@@ -1071,7 +1290,8 @@ Status mhc_site_only(CudaStream& stream,
                      const BufferView& next_pre_f32,
                      const BufferView& next_post_f32,
                      const BufferView& next_comb_f32,
-                     uint32_t rows) {
+                     uint32_t rows,
+                     const BufferView& rinv_scratch_f32) {
     if (rows == 0u) {
         return Status::Ok();
     }
@@ -1101,6 +1321,27 @@ Status mhc_site_only(CudaStream& stream,
     }
 
     cudaStream_t s = static_cast<cudaStream_t>(stream.raw_stream());
+    if (rinv_scratch_f32.valid() && mhc_tiled_ok(streams_bf16, fn_f32, d_model)) {
+        if (rinv_scratch_f32.size < uint64_t(rows) * sizeof(float)) {
+            return Status::Err(ErrorCode::InvalidArgument, "mhc_site_only: rinv_scratch_f32 too small");
+        }
+        MhcTiledArgs a{};
+        a.streams = streams_bf16.dev_ptr<uint16_t>();
+        a.prev_pre = prev_pre_f32.valid() ? prev_pre_f32.dev_ptr<float>() : nullptr;
+        a.norm_w = norm_w_f32.dev_ptr<float>();
+        a.fn = fn_f32.dev_ptr<float>();
+        a.base = base_f32.dev_ptr<float>();
+        a.scale = scale_f32.dev_ptr<float>();
+        a.u = u_out_bf16.dev_ptr<uint16_t>();
+        a.next_pre = next_pre_f32.dev_ptr<float>();
+        a.next_post = next_post_f32.dev_ptr<float>();
+        a.next_comb = next_comb_f32.dev_ptr<float>();
+        a.rinv = rinv_scratch_f32.dev_ptr<float>();
+        a.rows = rows;
+        a.d_model = d_model;
+        const cudaError_t te = launch_mhc_tiled(s, a);
+        return (te == cudaSuccess) ? Status::Ok() : cuda_err(te, "mhc_site_only(tiled)");
+    }
     ds41_mhc_post_collapse_norm<false, false, false><<<dim3(rows), dim3(256u), 0, s>>>(
         streams_bf16.dev_ptr<uint16_t>(),
         nullptr,
@@ -1156,7 +1397,8 @@ Status mhc_boundary_fused(CudaStream& stream,
                           const BufferView& tap_out_bf16,
                           uint32_t rows,
                           uint32_t tp_world,
-                          bool partials_f32) {
+                          bool partials_f32,
+                          const BufferView& rinv_scratch_f32) {
     if (rows == 0u) {
         return Status::Ok();
     }
@@ -1195,6 +1437,33 @@ Status mhc_boundary_fused(CudaStream& stream,
     }
 
     cudaStream_t s = static_cast<cudaStream_t>(stream.raw_stream());
+    if (rinv_scratch_f32.valid() && mhc_tiled_ok(streams_bf16, fn_f32, d_model)) {
+        if (rinv_scratch_f32.size < uint64_t(rows) * sizeof(float)) {
+            return Status::Err(ErrorCode::InvalidArgument, "mhc_boundary_fused: rinv_scratch_f32 too small");
+        }
+        MhcTiledArgs a{};
+        a.streams = streams_bf16.dev_ptr<uint16_t>();
+        a.prev_pre = prev_pre_f32.valid() ? prev_pre_f32.dev_ptr<float>() : nullptr;
+        a.norm_w = norm_w_f32.dev_ptr<float>();
+        a.fn = fn_f32.dev_ptr<float>();
+        a.base = base_f32.dev_ptr<float>();
+        a.scale = scale_f32.dev_ptr<float>();
+        a.u = u_out_bf16.dev_ptr<uint16_t>();
+        a.next_pre = next_pre_f32.dev_ptr<float>();
+        a.next_post = next_post_f32.dev_ptr<float>();
+        a.next_comb = next_comb_f32.dev_ptr<float>();
+        a.rinv = rinv_scratch_f32.dev_ptr<float>();
+        a.rows = rows;
+        a.d_model = d_model;
+        a.partials = gathered_partials.dev_ptr<uint8_t>();
+        a.prev_post = prev_post_f32.dev_ptr<float>();
+        a.prev_comb = prev_comb_f32.dev_ptr<float>();
+        a.tap = tap_out_bf16.valid() ? tap_out_bf16.dev_ptr<uint16_t>() : nullptr;
+        a.tp_world = tp_world;
+        a.partials_f32 = partials_f32;
+        const cudaError_t te = launch_mhc_tiled(s, a);
+        return (te == cudaSuccess) ? Status::Ok() : cuda_err(te, "mhc_boundary_fused(tiled)");
+    }
     ds41_mhc_post_collapse_norm<true, false, false><<<dim3(rows), dim3(256u), 0, s>>>(
         streams_bf16.dev_ptr<uint16_t>(),
         gathered_partials.dev_ptr<void>(),

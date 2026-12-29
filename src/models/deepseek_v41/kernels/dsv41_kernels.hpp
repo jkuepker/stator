@@ -158,9 +158,13 @@ Status mhc_site_only(CudaStream& stream,
                      const BufferView& next_pre_f32,   // F32 [rows, 4]
                      const BufferView& next_post_f32,  // F32 [rows, 4]
                      const BufferView& next_comb_f32,  // F32 [rows, 16]
-                     uint32_t rows);
+                     uint32_t rows,
+                     const BufferView& rinv_scratch_f32 = BufferView{});  // see mhc_boundary_fused
 
 // Fused mHC boundary: post_only + optional DSpark tap + site_only in minimal memory passes.
+// rinv_scratch_f32 (optional F32 [rows]) selects the Wave 7 prefill path: 256-row slices keep each slice's streams in
+// the 24 MiB L2 between the post / collapse kernel and the coefficient projection, which is register-blocked 4 rows x 8
+// coefficients and computes the stream RMS once per row. Every output is 0-bit identical to the path without it.
 Status mhc_boundary_fused(CudaStream& stream,
                           const BufferView& streams_bf16,
                           const BufferView& gathered_partials,
@@ -178,7 +182,8 @@ Status mhc_boundary_fused(CudaStream& stream,
                           const BufferView& tap_out_bf16,
                           uint32_t rows,
                           uint32_t tp_world,
-                          bool partials_f32 = false);
+                          bool partials_f32 = false,
+                          const BufferView& rinv_scratch_f32 = BufferView{});
 
 // Final boundary: post_only + collapse(X', prev_pre) -> hidden_out (pre-norm BF16) + RMSNorm -> normed_out (BF16).
 Status mhc_final_boundary(CudaStream& stream,
@@ -216,6 +221,22 @@ Status moe_route_sqrtsoftplus(CudaStream& stream,
                               uint32_t num_experts,
                               uint32_t top_k,
                               float scaling_factor = kRoutedScaleFactor);
+
+// Wave 7 prefill router: logits through the BF16 tensor-core GEMM into logits_scratch_f32 (F32 [rows, E]), then a
+// warp-per-row top-k with the same score / tie-break / FP64 normalisation. NOT rows-exact against the FP32 router
+// (GEMM accumulation order), so callers use it for non-strict prefill only. rows <= 8, E > 384 or top_k > 32 forward to
+// moe_route_sqrtsoftplus.
+Status moe_route_sqrtsoftplus_tc(CudaStream& stream,
+                                 const BufferView& x_bf16,
+                                 const BufferView& gate_w_bf16,
+                                 const BufferView& gate_bias_f32,
+                                 const BufferView& logits_scratch_f32,
+                                 const BufferView& topk_ids_i32,
+                                 const BufferView& topk_wts_f32,
+                                 uint32_t rows,
+                                 uint32_t num_experts,
+                                 uint32_t top_k,
+                                 float scaling_factor = kRoutedScaleFactor);
 
 // Plain F16/BF16 linear y = x @ W^T (W is F16 or BF16 [N, K], x is BF16 [rows, K], y is BF16 or F32 [rows, N]).
 // Used for plain-float 1214 tensors: engram.wkv, compressor.{wkv,wgate}, indexer.{wk,weights_proj}.
