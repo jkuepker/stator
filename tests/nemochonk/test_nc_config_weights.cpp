@@ -10,6 +10,10 @@
 #include "models/nemochonk/nc_state.hpp"
 #include "models/nemochonk/nc_weights.hpp"
 
+#include "armature/recurrent_cache.hpp"
+#include "armature/spec_sampling.hpp"
+#include "armature/tokenizer.hpp"
+#include "format/hash.hpp"
 #include "stator/cuda_ctx.hpp"
 #include "stator/format.hpp"
 #include "stator/model_registry.hpp"
@@ -18,6 +22,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -25,7 +30,10 @@
 #include <fstream>
 #include <initializer_list>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace stator;
@@ -225,6 +233,284 @@ void test_state_pool_spec_swap() {
 
     pool->free_slot(slot);
     CHECK(pool->free_pages() == 32u);
+}
+
+void test_state_pool_prefix_snapshot_and_recurrent_cache() {
+    namespace fs = std::filesystem;
+
+    // 1. Pure-CPU RecurrentPrefixCache + create_nemochonk_chat_template -> leading_system_tokens (>= 1024 pinning)
+    {
+        class StubTekkenTok final : public Tokenizer {
+        public:
+            StubTekkenTok() {
+                sids_.bos = 1;
+                sids_.eos = 2;
+                sids_.pad = 11;
+                sids_.stop_ids.push_back(2);
+            }
+            std::string            kind() const override { return "stub_tekken"; }
+            uint32_t               vocab_size_real() const noexcept override { return kVocabSize; }
+            const SpecialTokenIds& special_ids() const noexcept override { return sids_; }
+            int32_t                eos_token_id() const noexcept override { return 2; }
+            int32_t                pad_token_id() const noexcept override { return 11; }
+            Status encode(std::string_view, bool, std::vector<int32_t>*) const override {
+                return Status::Err(ErrorCode::Unsupported, "stub");
+            }
+            std::string decode(const int32_t*, size_t, bool) const override { return {}; }
+            std::string token_piece(int32_t) const override { return {}; }
+            std::optional<int32_t> special_token_id(std::string_view lit) const override {
+                if (lit == "<unk>")              return 0;
+                if (lit == "<s>")                return 1;
+                if (lit == "</s>")               return 2;
+                if (lit == "[INST]")             return 3;
+                if (lit == "[/INST]")            return 4;
+                if (lit == "[AVAILABLE_TOOLS]")  return 5;
+                if (lit == "[/AVAILABLE_TOOLS]") return 6;
+                if (lit == "[SYSTEM_PROMPT]")    return 17;
+                if (lit == "[/SYSTEM_PROMPT]")   return 18;
+                return std::nullopt;
+            }
+        private:
+            SpecialTokenIds sids_;
+        } tok;
+
+        std::unique_ptr<ChatTemplateRenderer> tmpl;
+        CHECK(armature::create_nemochonk_chat_template(tok, &tmpl).ok() && tmpl != nullptr);
+        if (tmpl) {
+            // <s> [SYSTEM_PROMPT] (1030 system tokens) [/SYSTEM_PROMPT] [INST] (20 user tokens) [/INST]
+            std::vector<int32_t> long_chat;
+            long_chat.push_back(1);   // <s>
+            long_chat.push_back(17);  // [SYSTEM_PROMPT]
+            for (int i = 0; i < 1030; ++i) long_chat.push_back(1000 + (i % 500));
+            long_chat.push_back(18);  // [/SYSTEM_PROMPT]
+            const size_t expected_sys_len = long_chat.size();  // 1033 >= 1024
+            long_chat.push_back(3);   // [INST]
+            for (int i = 0; i < 20; ++i) long_chat.push_back(2000 + i);
+            long_chat.push_back(4);   // [/INST]
+
+            const size_t got_sys = tmpl->leading_system_tokens(long_chat);
+            CHECK(got_sys == expected_sys_len && got_sys >= 1024u);
+
+            // L1 RAM + L2 SSD persistence & pin survival across reopen
+            const fs::path ssd_dir = fs::current_path() / "nc_test_recurrent_cache_ssd";
+            std::error_code ec;
+            fs::remove_all(ssd_dir, ec);
+            struct DirCleanup {
+                fs::path p;
+                ~DirCleanup() {
+                    std::error_code e;
+                    fs::remove_all(p, e);
+                }
+            } cleanup{ssd_dir};
+
+            armature::cache::RecurrentPrefixCacheConfig rcfg{};
+            rcfg.ram_max_bytes       = 4ULL << 20;
+            rcfg.ssd_dir             = ssd_dir.string();
+            rcfg.ssd_max_bytes       = 16ULL << 20;
+            rcfg.max_pinned_fraction = 0.50;
+            rcfg.family              = "nemochonk";
+            rcfg.build_fp            = format::blake3_hash("nc_cache_test_fp", 16);
+            rcfg.force_buffered_io   = true;
+
+            const size_t snap_toks = (got_sys / 256u) * 256u;  // 1024
+            CHECK(snap_toks == 1024u);
+            std::vector<uint8_t> payload(32768);
+            uint64_t rng = 0xCA0E123456789ABCULL;
+            for (auto& b : payload) b = static_cast<uint8_t>(splitmix64(&rng) & 0xFFu);
+
+            armature::cache::RecurrentEntryMeta meta{};
+            meta.user_meta = {snap_toks, 1ULL, 256ULL, 128ULL};
+            meta.extra_meta.assign(256, 0x5Au);
+
+            {
+                armature::cache::RecurrentPrefixCache cache;
+                CHECK(cache.open(rcfg).ok());
+                CHECK(cache.put(std::span<const int32_t>(long_chat.data(), snap_toks), payload, meta,
+                                /*pinned=*/got_sys >= 1024u)
+                          .ok());
+
+                // Second prompt sharing the 1033-token system prompt with a different user question
+                std::vector<int32_t> chat2(long_chat.begin(), long_chat.begin() + static_cast<std::ptrdiff_t>(got_sys));
+                chat2.push_back(3);
+                for (int i = 0; i < 15; ++i) chat2.push_back(3000 + i);
+                chat2.push_back(4);
+
+                armature::cache::RecurrentPrefixMatch m1;
+                CHECK(cache.lookup_longest(chat2, chat2.size() - 1u, &m1).ok());
+                CHECK(m1.matched_tokens == 1024u && m1.from_ram && m1.pinned);
+                CHECK(m1.payload_bytes == payload.size() &&
+                      std::memcmp(m1.payload.get(), payload.data(), payload.size()) == 0);
+                CHECK(m1.meta == meta);
+                cache.close();
+            }
+
+            // Reopen from L2 SSD with empty RAM -> must restore payload, meta, AND persisted pinned flag!
+            {
+                armature::cache::RecurrentPrefixCache cache2;
+                CHECK(cache2.open(rcfg).ok());
+                armature::cache::RecurrentPrefixMatch m2;
+                CHECK(cache2.lookup_longest(long_chat, long_chat.size() - 1u, &m2).ok());
+                CHECK(m2.matched_tokens == 1024u && m2.from_ssd && m2.pinned && m2.ssd_bytes > 0u);
+                CHECK(m2.payload_bytes == payload.size() &&
+                      std::memcmp(m2.payload.get(), payload.data(), payload.size()) == 0);
+                CHECK(m2.meta == meta);
+            }
+        }
+    }
+
+    // 2. GPU NcStatePool::export_prefix -> reset -> import_prefix 0-bit property test (BF16 & FP8 KV, swapped records)
+    std::unique_ptr<CudaDevice> dev;
+    std::unique_ptr<CudaStream> stream;
+    if (!CudaDevice::create(&dev).ok() || !dev || !CudaStream::create(*dev, &stream).ok() || !stream) {
+        return;
+    }
+
+    uint64_t rng = 0x4E43534E41505052ULL;
+    for (int fp8_mode = 0; fp8_mode < 2; ++fp8_mode) {
+        NcStateConfig sc{};
+        sc.num_slots             = 4u;
+        sc.max_model_len         = 256u;
+        sc.page_tokens           = 16u;
+        sc.num_pages             = 32u;
+        sc.spec_records_per_slot = 3u;
+        sc.kv_fp8                = (fp8_mode == 1);
+        sc.num_gdp_layers        = 3u;
+        sc.gdp_heads_local       = 2u;
+        sc.gdp_conv_channels     = 128u;
+        sc.gdp_conv_kernel       = 4u;
+        sc.num_dsa_layers        = 2u;
+        sc.dsa_head_dim          = 64u;
+        sc.index_head_dim        = 32u;
+
+        std::unique_ptr<NcStatePool> pool;
+        CHECK(NcStatePool::create(sc, *dev, *stream, &pool).ok());
+        if (!pool) return;
+
+        for (int trial = 0; trial < 20; ++trial) {
+            const uint32_t n_pages       = 1u + static_cast<uint32_t>(splitmix64(&rng) % 5u);  // 1..5 pages
+            const uint32_t prefix_tokens = n_pages * sc.page_tokens;
+
+            uint32_t s_src = 0u, s_dst = 0u, s_pad = 0u;
+            CHECK(pool->acquire_any_slot(&s_src).ok());
+            CHECK(pool->acquire_any_slot(&s_pad).ok());
+            // Scramble physical page allocation order and swap s_src's cur_record via accept_spec!
+            CHECK(pool->ensure_capacity(s_pad, (1u + (trial % 3u)) * sc.page_tokens, *stream).ok());
+            CHECK(pool->ensure_capacity(s_src, prefix_tokens, *stream).ok());
+            const uint32_t swap_acc = 1u + static_cast<uint32_t>(splitmix64(&rng) % 4u);
+            pool->accept_spec(s_src, prefix_tokens, swap_acc);
+
+            const uint64_t snap_bytes = pool->prefix_snapshot_bytes(prefix_tokens);
+            CHECK(snap_bytes > 0u);
+            std::vector<uint8_t> expected(snap_bytes);
+            for (auto& b : expected) b = static_cast<uint8_t>(splitmix64(&rng) & 0xFFu);
+
+            // Import `expected` into s_src, then export from s_src, then free s_src and import into s_dst
+            // (different slot id, different cur_record, different physical page ids!) and export again.
+            CHECK(pool->import_prefix(s_src, prefix_tokens, *stream, expected).ok());
+            CHECK(pool->seq_len(s_src) == prefix_tokens && pool->state_valid(s_src));
+
+            std::vector<uint8_t> exported_src(snap_bytes, 0u);
+            CHECK(pool->export_prefix(s_src, prefix_tokens, *stream, exported_src).ok());
+            CHECK(exported_src == expected);
+
+            // Non-page-aligned or mismatched seq_len exports must be rejected cleanly.
+            CHECK(pool->prefix_snapshot_bytes(prefix_tokens + 1u) == 0u);
+            pool->commit_tokens(s_src, prefix_tokens + 1u);
+            CHECK(!pool->export_prefix(s_src, prefix_tokens, *stream, exported_src).ok());
+
+            CHECK(pool->acquire_any_slot(&s_dst).ok() && s_dst != s_src);
+            pool->accept_spec(s_dst, sc.page_tokens, 3u);  // move s_dst cur_record to spec_recs[1]
+            pool->free_slot(s_src);                        // return s_src pages to free list
+
+            CHECK(pool->import_prefix(s_dst, prefix_tokens, *stream, exported_src).ok());
+            CHECK(pool->seq_len(s_dst) == prefix_tokens && pool->state_valid(s_dst));
+
+            std::vector<uint8_t> exported_dst(snap_bytes, 0u);
+            CHECK(pool->export_prefix(s_dst, prefix_tokens, *stream, exported_dst).ok());
+            CHECK(exported_dst == expected);
+
+            pool->free_slot(s_dst);
+            pool->free_slot(s_pad);
+            CHECK(pool->free_pages() == sc.num_pages);
+        }
+    }
+}
+
+void test_sampled_window_and_spec_reject_property() {
+    using namespace armature::cache;
+
+    // 1. SampledWindow(SampledWindowConfig::nemochonk()) causal gating invariants
+    SampledWindow win(SampledWindowConfig::nemochonk());
+    CHECK(win.max_drafts() == 7u);
+    CHECK(std::abs(win.draft_temperature(1.0) - 0.85) < 1e-12);
+    win.start(3u);
+    CHECK(!win.draw(0.0));  // 0 confidence never drafts
+    CHECK(win.selected_count() == 0u);
+    win.observe(0u, 10.0);
+
+    win.start(3u);
+    uint32_t high_drawn = 0u;
+    while (win.draw(0.99)) ++high_drawn;
+    CHECK(high_drawn == 3u && win.selected_count() == 3u);
+    win.observe(3u, 12.4);
+
+    // 2. Strict u * q < p && p > 0 zero-probability target rejection property (including u == 0!)
+    CHECK(!spec_accepts(0.0, 0.5, 0.0));
+    CHECK(!spec_accepts(0.0, 1.0, 0.0));
+    CHECK(!spec_accepts(-1e-9, 0.5, 0.0));
+    CHECK(!spec_accepts(0.5, 0.0, 0.0));
+    CHECK(spec_accepts(0.5, 0.5, 0.999999));
+    CHECK(!spec_accepts(0.25, 0.5, 0.5));  // u * q == p must reject (strict <)
+
+    uint64_t rng = 0x5350454352454A31ULL;
+    for (int t = 0; t < 500; ++t) {
+        // Token 3 has target logit masked out (top_k=3 on 6 tokens where token 3 has lowest logit -> p(3) == 0),
+        // while draft distribution q puts positive mass on token 3.
+        float tgt_logits[6] = {2.0f, 1.5f, 1.0f, -50.0f, 0.2f, -1.0f};
+        float dft_logits[6] = {0.1f, 0.2f, 0.1f,  3.0f,  0.1f,  0.0f};
+        SamplingParams sp_tgt{};
+        sp_tgt.temperature = 0.7f;
+        sp_tgt.top_k       = 3;
+        SamplingParams sp_dft{};
+        sp_dft.temperature = 0.7f;
+
+        const SparseDist p = build_target_dist(tgt_logits, sp_tgt, true);
+        const SparseDist q = build_target_dist(dft_logits, sp_dft, true);
+        CHECK(p.prob_of(3) == 0.0 && q.prob_of(3) > 0.5);
+
+        int32_t out_tok = -1;
+        const bool acc = spec_reject_step(p, q, /*draft_tok=*/3, &rng, &out_tok);
+        CHECK(!acc && out_tok != 3 && p.prob_of(out_tok) > 0.0);
+    }
+
+    // 3. Unbiased stationary distribution property: 20,000 draws of (draft ~ q -> spec_reject_step(p, q)) match p!
+    const float tgt_l[5] = {1.8f, 1.1f, 0.4f, -0.3f, -1.2f};
+    const float dft_l[5] = {-0.5f, 1.9f, 1.2f, 0.8f, 0.1f};  // deliberately mismatched draft q != p
+    SamplingParams sp{};
+    sp.temperature = 0.9f;
+    sp.top_p       = 0.92f;
+    SamplingParams dsp = sp;
+    dsp.temperature    = static_cast<float>(0.9 * 0.85);
+
+    const SparseDist p = build_target_dist(tgt_l, sp, true);
+    const SparseDist q = build_target_dist(dft_l, dsp, true);
+    CHECK(!p.empty() && !q.empty());
+
+    constexpr uint32_t kTrials = 20000u;
+    uint32_t counts[5]{};
+    for (uint32_t i = 0; i < kTrials; ++i) {
+        const int32_t d_tok = sample_dist(q, &rng);
+        CHECK(d_tok >= 0 && d_tok < 5);
+        int32_t out_tok = -1;
+        (void)spec_reject_step(p, q, d_tok, &rng, &out_tok);
+        CHECK(out_tok >= 0 && out_tok < 5 && p.prob_of(out_tok) > 0.0);
+        ++counts[out_tok];
+    }
+    for (int v = 0; v < 5; ++v) {
+        const double emp  = static_cast<double>(counts[v]) / static_cast<double>(kTrials);
+        const double want = p.prob_of(v);
+        CHECK(std::abs(emp - want) < 0.02);
+    }
 }
 
 // Write a minimal valid STATOR01 v2 NemoChonk bundle (`M-*E` + MTP) for pure-C++ NcWeights::load testing.
@@ -604,6 +890,8 @@ int main() {
     test_pattern_and_config();
     test_registry_and_tekken();
     test_state_pool_spec_swap();
+    test_state_pool_prefix_snapshot_and_recurrent_cache();
+    test_sampled_window_and_spec_reject_property();
     test_weights_load_trunk_quant();
     std::printf("%s: test_nc_config_weights %d checks, %d failures\n", g_fail ? "FAIL" : "PASS", g_checks, g_fail);
     return g_fail ? 1 : 0;

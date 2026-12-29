@@ -21,6 +21,7 @@
 #include "models/nemochonk/nc_config.hpp"
 #include "models/nemochonk/nc_constants.hpp"
 #include "models/nemochonk/nc_graph.hpp"
+#include "models/nemochonk/nc_weights.hpp"
 
 #include "format/bundle_mmap.hpp"
 
@@ -1037,6 +1038,284 @@ void test_continuous_batching(const fs::path& fx, const std::vector<int32_t>& pr
     CHECK(tp2_match);
 }
 
+// =====================================================================================================================
+// 8. RecurrentPrefixCache (L1 RAM + L2 SSD + >=1024 system-prompt pin + MTP) & T > 0 SampledWindow MTP
+// =====================================================================================================================
+void test_prefix_cache_and_sampled_mtp(const fs::path& fx, const std::vector<int32_t>& prompt_ids) {
+    std::printf("\n[8] RecurrentPrefixCache (L1 RAM + L2 SSD + >=1024 system-prompt pin) & T > 0 SampledWindow MTP\n");
+    ScopedEnv e_no_q("STATOR_NO_NC_TRUNK_QUANT", nullptr);
+    ScopedEnv e_no_f("STATOR_NO_NC_TRUNK_FP8", nullptr);
+    ScopedEnv e_mode("STATOR_NC_TRUNK_QUANT", nullptr);
+
+    // 8a. Prefix cache 0-bit parity (cold miss -> L1 RAM hit -> engine restart L2 SSD hit) with MTP3 enabled
+    const fs::path ssd_dir = fx / "nc_ssd_cache_test";
+    const fs::path tok_dir = fx / "nc_sys_tok_test";
+    std::error_code ec;
+    fs::remove_all(ssd_dir, ec);
+    fs::remove_all(tok_dir, ec);
+    fs::create_directories(tok_dir, ec);
+    {
+        std::ofstream tf(tok_dir / "tekken.json", std::ios::binary);
+        tf << "{\"config\":{\"pattern\":\".\",\"default_num_special_tokens\":20,\"default_vocab_size\":256,"
+              "\"version\":\"v15\"},\"vocab\":[{\"rank\":0,\"token_bytes\":\"YQ==\"}],"
+              "\"special_tokens\":[{\"rank\":0,\"token_str\":\"<unk>\",\"is_control\":true},"
+              "{\"rank\":1,\"token_str\":\"<s>\",\"is_control\":true},"
+              "{\"rank\":2,\"token_str\":\"</s>\",\"is_control\":true},"
+              "{\"rank\":3,\"token_str\":\"[INST]\",\"is_control\":true},"
+              "{\"rank\":4,\"token_str\":\"[/INST]\",\"is_control\":true},"
+              "{\"rank\":5,\"token_str\":\"[AVAILABLE_TOOLS]\",\"is_control\":true},"
+              "{\"rank\":6,\"token_str\":\"[/AVAILABLE_TOOLS]\",\"is_control\":true},"
+              "{\"rank\":17,\"token_str\":\"[SYSTEM_PROMPT]\",\"is_control\":true},"
+              "{\"rank\":18,\"token_str\":\"[/SYSTEM_PROMPT]\",\"is_control\":true}]}";
+    }
+    struct TempCleanup {
+        fs::path a, b, p1, p20, p21;
+        ~TempCleanup() {
+            std::error_code e;
+            fs::remove_all(a, e);
+            fs::remove_all(b, e);
+            fs::remove(p1, e);
+            fs::remove(p20, e);
+            fs::remove(p21, e);
+        }
+    } cleanup{ssd_dir, tok_dir, fx / "peaked_tp1.stator", fx / "peaked_tp2_r0.stator", fx / "peaked_tp2_r1.stator"};
+
+    // Build three chat prompts sharing a >= 1024-token system preamble (all token ids in [0, 255] for nemochonk-tiny).
+    // <s>=1, [SYSTEM_PROMPT]=17, 1026 body tokens, [/SYSTEM_PROMPT]=18 => leading_system_tokens == 1029 >= 1024!
+    std::vector<int32_t> chat_a, chat_b, chat_c;
+    chat_a.push_back(1);
+    chat_a.push_back(17);
+    for (int i = 0; i < 1026; ++i) chat_a.push_back(20 + ((i * 37 + 11) % 220));
+    chat_a.push_back(18);
+    chat_b = chat_a;  // exact 1029-token shared system preamble (page-aligned snapshot at 1024 tokens with pt=16)
+    chat_c = chat_a;
+
+    chat_a.push_back(3);  // [INST]
+    for (int i = 0; i < 14; ++i) chat_a.push_back(30 + ((i * 13) % 200));
+    chat_a.push_back(4);  // [/INST]
+
+    chat_b.push_back(3);  // [INST]
+    for (int i = 0; i < 19; ++i) chat_b.push_back(90 + ((i * 19) % 150));
+    chat_b.push_back(4);  // [/INST]
+
+    chat_c.push_back(3);  // [INST]
+    for (int i = 0; i < 16; ++i) chat_c.push_back(55 + ((i * 23) % 170));
+    chat_c.push_back(4);  // [/INST]
+
+    SamplingParams g_sp;
+    g_sp.temperature = 0.0f;
+    g_sp.max_tokens  = 8u;
+    g_sp.ignore_eos  = true;
+
+    // Reference tokens with prefix cache disabled (`strict_rows_exact = true`)
+    Collector ref_a, ref_b, ref_c;
+    {
+        EngineConfig c          = make_cfg(fx / "tiny_tp1.stator", /*cuda_graphs=*/true, SpecMode::Mtp, 3u);
+        c.max_model_len         = 2048u;
+        c.prefill_chunk         = 256u;
+        c.kv_page_tokens        = 16u;
+        c.tokenizer_dir         = tok_dir.string();
+        c.enable_prefix_cache   = false;
+        c.strict_rows_exact     = true;
+        std::unique_ptr<NemoChonkEngine> eng;
+        CHECK_OK(open_engine(c, &eng));
+        if (eng) {
+            CHECK(!eng->server_info().ssd_cache_on);
+            CHECK_OK(eng->start());
+            run_request(*eng, chat_a, g_sp, 801u, &ref_a);
+            run_request(*eng, chat_b, g_sp, 802u, &ref_b);
+            run_request(*eng, chat_c, g_sp, 806u, &ref_c);
+            eng->stop();
+        }
+    }
+
+    // Engine #1: cold miss on chat_a (captures & pins 1024-token system snapshot to L1 RAM + L2 SSD), L1 RAM hit on chat_b
+    {
+        EngineConfig c          = make_cfg(fx / "tiny_tp1.stator", /*cuda_graphs=*/true, SpecMode::Mtp, 3u);
+        c.max_model_len         = 2048u;
+        c.prefill_chunk         = 256u;
+        c.kv_page_tokens        = 16u;
+        c.tokenizer_dir         = tok_dir.string();
+        c.enable_prefix_cache   = true;
+        c.ssd_cache_dir         = ssd_dir.string();
+        c.ram_cache_max_bytes   = 64ULL << 20;
+        c.ssd_cache_max_bytes   = 128ULL << 20;
+        c.strict_rows_exact     = true;
+        std::unique_ptr<NemoChonkEngine> eng;
+        CHECK_OK(open_engine(c, &eng));
+        if (eng) {
+            CHECK(eng->server_info().ssd_cache_on);
+            CHECK_OK(eng->start());
+            Collector got_a, got_b;
+            run_request(*eng, chat_a, g_sp, 803u, &got_a);
+            const auto m1 = eng->metrics_snapshot();
+            CHECK(m1.prefix_cache_hits_total == 0u && m1.prefix_cache_queries_tot == chat_a.size());
+            CHECK(got_a.toks == ref_a.toks);
+
+            run_request(*eng, chat_b, g_sp, 804u, &got_b);
+            const auto m2 = eng->metrics_snapshot();
+            std::printf("  [prefix L1 RAM] matched_toks=%llu queries=%llu a_exact=%s b_exact=%s\n",
+                        static_cast<unsigned long long>(m2.prefix_cache_hits_total),
+                        static_cast<unsigned long long>(m2.prefix_cache_queries_tot),
+                        got_a.toks == ref_a.toks ? "YES" : "NO",
+                        got_b.toks == ref_b.toks ? "YES" : "NO");
+            CHECK(m2.prefix_cache_hits_total == 1024u);
+            CHECK(m2.prefix_cache_queries_tot == chat_a.size() + chat_b.size());
+            CHECK(got_b.toks == ref_b.toks);
+            eng->stop();
+        }
+    }
+
+    // Engine #2: fresh instance (cold L1 RAM, warm L2 SSD):
+    //   - brand-new chat_c hits the pinned 1024-token system-prompt snapshot from L2 SSD;
+    //   - chat_b hits its full 1040-token page-aligned snapshot from L2 SSD; both 0-bit exact!
+    {
+        EngineConfig c          = make_cfg(fx / "tiny_tp1.stator", /*cuda_graphs=*/true, SpecMode::Mtp, 3u);
+        c.max_model_len         = 2048u;
+        c.prefill_chunk         = 256u;
+        c.kv_page_tokens        = 16u;
+        c.tokenizer_dir         = tok_dir.string();
+        c.enable_prefix_cache   = true;
+        c.ssd_cache_dir         = ssd_dir.string();
+        c.ram_cache_max_bytes   = 64ULL << 20;
+        c.ssd_cache_max_bytes   = 128ULL << 20;
+        c.strict_rows_exact     = true;
+        std::unique_ptr<NemoChonkEngine> eng;
+        CHECK_OK(open_engine(c, &eng));
+        if (eng) {
+            CHECK(eng->server_info().ssd_cache_on);
+            CHECK_OK(eng->start());
+            Collector got_c_ssd, got_b_ssd;
+            run_request(*eng, chat_c, g_sp, 805u, &got_c_ssd);
+            const auto ms1 = eng->metrics_snapshot();
+            CHECK(ms1.prefix_cache_hits_total == 1024u);
+            CHECK(ms1.ssd_cache_hits_total == 1u && ms1.ssd_cache_read_bytes_tot > 0u);
+            CHECK(got_c_ssd.toks == ref_c.toks);
+
+            run_request(*eng, chat_b, g_sp, 807u, &got_b_ssd);
+            const auto ms2 = eng->metrics_snapshot();
+            std::printf("  [prefix L2 SSD] sys_toks=%llu full_toks=%llu ssd_hits=%llu ssd_bytes=%llu exact=%s\n",
+                        static_cast<unsigned long long>(ms1.prefix_cache_hits_total),
+                        static_cast<unsigned long long>(ms2.prefix_cache_hits_total - ms1.prefix_cache_hits_total),
+                        static_cast<unsigned long long>(ms2.ssd_cache_hits_total),
+                        static_cast<unsigned long long>(ms2.ssd_cache_read_bytes_tot),
+                        (got_c_ssd.toks == ref_c.toks && got_b_ssd.toks == ref_b.toks) ? "YES" : "NO");
+            CHECK(ms2.prefix_cache_hits_total == 1024u + 1040u);
+            CHECK(ms2.ssd_cache_hits_total == 2u);
+            CHECK(got_b_ssd.toks == ref_b.toks);
+            eng->stop();
+        }
+    }
+
+    // 8b. Single-request T > 0 MTP speculative rejection sampling (TP=1 CB & serial + TP=2 loopback CB).
+    // Clone the tiny bundles with a peaked `mtp_norm.weight` (32.0 BF16 = 0x4200) so MTP draft distributions have
+    // realistic trained-model confidence (`untempered_max_prob > 0.85`) instead of uniform 1/256 random noise,
+    // exercising `SampledWindow::draw` K >= 1 + GPU verify graph + `spec_reject_step` end-to-end!
+    auto make_peaked_mtp_bundle = [](const fs::path& src, const fs::path& dst) -> bool {
+        std::unique_ptr<NcBundleReader> rdr;
+        if (!NcBundleReader::open(src.string(), false, &rdr).ok() || !rdr) return false;
+        const StatorTensorDesc* d = rdr->find("mtp_norm.weight");
+        if (d == nullptr || d->byte_length == 0u || (d->byte_length % 2u) != 0u) return false;
+        const uint64_t off = rdr->data_file_offset(*d);
+
+        std::ifstream in(src, std::ios::binary | std::ios::ate);
+        if (!in) return false;
+        const auto sz = static_cast<size_t>(in.tellg());
+        if (off + d->byte_length > sz) return false;
+        std::vector<uint8_t> bytes(sz);
+        in.seekg(0);
+        in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(sz));
+        const uint16_t hi_bf16 = 0x4200u;  // 32.0f in BF16
+        for (uint64_t i = 0; i < d->byte_length; i += 2u) {
+            std::memcpy(bytes.data() + off + i, &hi_bf16, 2u);
+        }
+        std::ofstream out(dst, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        return static_cast<bool>(out);
+    };
+
+    CHECK(make_peaked_mtp_bundle(fx / "tiny_tp1.stator", fx / "peaked_tp1.stator"));
+    CHECK(make_peaked_mtp_bundle(fx / "tiny_tp2_r0.stator", fx / "peaked_tp2_r0.stator"));
+    CHECK(make_peaked_mtp_bundle(fx / "tiny_tp2_r1.stator", fx / "peaked_tp2_r1.stator"));
+
+    SamplingParams tsp;
+    tsp.temperature = 0.7f;
+    tsp.top_p       = 0.9f;
+    tsp.top_k       = 16;
+    tsp.seed        = 20261228u;
+    tsp.has_seed    = true;
+    tsp.max_tokens  = 12u;
+    tsp.ignore_eos  = true;
+    // Forbid token 7 via huge negative logit_bias: strict u*q < p && p > 0 with top_k=16 must NEVER admit token 7!
+    tsp.logit_bias.emplace_back(7, -1e9f);
+
+    for (int serial_mode = 0; serial_mode < 2; ++serial_mode) {
+        ScopedEnv    e_ser("STATOR_NO_NC_CONT_BATCH", serial_mode ? "1" : nullptr);
+        EngineConfig c = make_cfg(fx / "peaked_tp1.stator", /*cuda_graphs=*/true, SpecMode::Mtp, 3u);
+        std::unique_ptr<NemoChonkEngine> eng;
+        CHECK_OK(open_engine(c, &eng));
+        if (!eng) continue;
+        const uint32_t V = eng->config().vocab_size;
+        CHECK_OK(eng->start());
+        Collector r1, r2;
+        run_request(*eng, prompt_ids, tsp, 810u, &r1);
+        run_request(*eng, prompt_ids, tsp, 811u, &r2);
+        const auto m = eng->metrics_snapshot();
+        bool valid_toks = (r1.toks.size() == 12u);
+        for (int32_t tok : r1.toks) valid_toks = valid_toks && (tok >= 0 && tok < int32_t(V) && tok != 7);
+        std::printf("  [TP1 T>0 MTP %s] len=%zu seeded_eq=%s drafts=%llu proposed=%llu accepted=%llu\n",
+                    serial_mode ? "serial" : "cb", r1.toks.size(), r1.toks == r2.toks ? "YES" : "NO",
+                    static_cast<unsigned long long>(m.spec_drafts_total),
+                    static_cast<unsigned long long>(m.spec_draft_tokens_total),
+                    static_cast<unsigned long long>(m.spec_accepted_total));
+        CHECK(r1.fr == FinishReason::Length && valid_toks && r1.toks == r2.toks);
+        CHECK(m.spec_drafts_total > 0u && m.spec_draft_tokens_total > 0u);
+        CHECK(m.requests_running == 0u);
+        eng->stop();
+    }
+
+    // TP=2 loopback T > 0 single-request MTP
+    {
+        EngineConfig c0   = make_cfg(fx / "peaked_tp2_r0.stator", /*cuda_graphs=*/true, SpecMode::Mtp, 3u);
+        EngineConfig c1   = make_cfg(fx / "peaked_tp2_r1.stator", /*cuda_graphs=*/true, SpecMode::Mtp, 3u);
+        c0.tp_size        = 2u;
+        c0.tp_rank        = 0u;
+        c0.tp_loopback    = true;
+        c0.tp_master_addr = "127.0.0.1";
+        c0.tp_master_port = 29689u;
+        c1.tp_size        = 2u;
+        c1.tp_rank        = 1u;
+        c1.tp_loopback    = true;
+        c1.tp_master_addr = "127.0.0.1";
+        c1.tp_master_port = 29689u;
+
+        std::unique_ptr<NemoChonkEngine> e0, e1;
+        Status                           s0 = Status::Ok(), s1 = Status::Ok();
+        std::thread                      t1([&] { s1 = open_engine(c1, &e1); });
+        s0 = open_engine(c0, &e0);
+        t1.join();
+        CHECK_OK(s0);
+        CHECK_OK(s1);
+        if (e0 && e1) {
+            CHECK_OK(e0->start());
+            CHECK_OK(e1->start());
+            Collector tp2_r1, tp2_r2;
+            run_request(*e0, prompt_ids, tsp, 820u, &tp2_r1);
+            run_request(*e0, prompt_ids, tsp, 821u, &tp2_r2);
+            const auto m_tp2 = e0->metrics_snapshot();
+            std::printf("  [TP2 T>0 MTP cb] len=%zu seeded_eq=%s drafts=%llu proposed=%llu accepted=%llu\n",
+                        tp2_r1.toks.size(), tp2_r1.toks == tp2_r2.toks ? "YES" : "NO",
+                        static_cast<unsigned long long>(m_tp2.spec_drafts_total),
+                        static_cast<unsigned long long>(m_tp2.spec_draft_tokens_total),
+                        static_cast<unsigned long long>(m_tp2.spec_accepted_total));
+            CHECK(tp2_r1.fr == FinishReason::Length && tp2_r1.toks.size() == 12u && tp2_r1.toks == tp2_r2.toks);
+            CHECK(m_tp2.spec_drafts_total > 0u && m_tp2.spec_draft_tokens_total > 0u);
+            e0->stop();
+            e1->stop();
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1104,6 +1383,7 @@ int main(int argc, char** argv) {
     test_tp2_loopback_quant_parity(scratch, prompt_ids);
     test_serving_contract(scratch, prompt_ids);
     test_continuous_batching(scratch, prompt_ids);
+    test_prefix_cache_and_sampled_mtp(scratch, prompt_ids);
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
     std::printf("\n%s: test_nc_forward %d checks, %d failures (%.1f s)\n", g_fail ? "FAIL" : "PASS", g_checks, g_fail,

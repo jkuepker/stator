@@ -18,9 +18,18 @@
 // vocabulary / special ids / spark1-generated golden ids; prints SKIP otherwise. Exit 0 iff all pass.
 
 #include "stator/tokenizer.hpp"
-#include "tokenizer/bpe_core.hpp"
-#include "tokenizer/deepseek_v41_specials.hpp"
 #include "tokenizer/tokenizer_internal.hpp"
+
+namespace armature::dsv41_tok {
+inline constexpr std::string_view kLitBos        = "<｜begin▁of▁sentence｜>";
+inline constexpr std::string_view kLitEos        = "<｜end▁of▁sentence｜>";
+inline constexpr std::string_view kLitPad        = "<｜▁pad▁｜>";
+inline constexpr std::string_view kLitThinkBegin = "<think>";
+inline constexpr std::string_view kLitThinkEnd   = "</think>";
+inline constexpr std::string_view kInvokeClose   = "</｜DSML｜ invoke>";
+inline constexpr std::string_view kParamClose    = "</｜DSML｜ parameter>";
+inline constexpr std::string_view kCallsMarker   = "\n\n<｜DSML｜ calls";
+} // namespace armature::dsv41_tok
 
 #include <algorithm>
 #include <array>

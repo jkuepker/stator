@@ -21,8 +21,6 @@
 // offline oracle corpus. Exit 0 iff all pass.
 
 #include "stator/tokenizer.hpp"
-#include "tokenizer/bpe_core.hpp"
-#include "tokenizer/qwen4_specials.hpp"
 #include "tokenizer/tokenizer_internal.hpp"
 
 #include <algorithm>
@@ -237,7 +235,7 @@ int32_t sid(const stator::Tokenizer& tok, std::string_view lit) {
 // ============================================================================
 // 1. bpe_core
 // ============================================================================
-void test_bpe_core() {
+void test_bpe_core(const stator::Tokenizer& tok) {
     std::printf("[TEST] bpe_core: base64, rank lookup, rank-merge BPE vs naive tiktoken oracle...\n");
     std::string dec;
     CHECK(stator::bpe::decode_base64("aGVsbG8=", &dec));
@@ -247,52 +245,57 @@ void test_bpe_core() {
     CHECK(stator::bpe::unmap_gpt2_byte_level(gpt2_symbol(" \n\xFF"), &raw));
     CHECK_EQ(raw, std::string(" \n\xFF"));
 
-    stator::bpe::BpeCore core;
-    core.clear();
     std::unordered_map<std::string, int32_t> ranks;
     const int32_t n_ranks = kFirstMerge + static_cast<int32_t>(kMerges.size());
-    std::vector<stator::bpe::BpeCore::Slice> slices;
     for (int32_t id = 0; id < n_ranks; ++id) {
-        slices.push_back(core.append_to_arena(fixture_token(id)));
         ranks[fixture_token(id)] = id;
     }
-    core.resize_vocab(static_cast<uint32_t>(n_ranks));
-    for (int32_t id = 0; id < n_ranks; ++id) core.set_token(id, slices[static_cast<size_t>(id)]);
-    core.build({});
 
-    CHECK_EQ(core.vocab_size(), static_cast<uint32_t>(n_ranks));
-    CHECK_EQ(core.num_bpe_tokens(), static_cast<uint32_t>(n_ranks));
-    CHECK_EQ(core.rank_of("hello"), 259);
-    CHECK_EQ(core.rank_of(" world"), 264);
-    CHECK_EQ(core.rank_of("xyz"), -1);
-    CHECK_EQ(core.rank_of(""), -1);
-    CHECK(!core.has_specials());
+    const auto* fv = dynamic_cast<const stator::detail::VocabFastView*>(&tok);
+    CHECK(fv != nullptr);
+    if (fv != nullptr) {
+        CHECK_EQ(fv->num_bpe_tokens(), static_cast<uint32_t>(n_ranks));
+        CHECK_EQ(fv->raw_token_bytes(259), std::string_view("hello"));
+        CHECK_EQ(fv->raw_token_bytes(264), std::string_view(" world"));
+    }
 
     std::mt19937 rng(1234);
     const std::string alphabet = "helowrdatingx ";
+    const std::string letters  = "helowrdatingx";
     size_t checked = 0, long_checked = 0;
     for (int trial = 0; trial < 2000; ++trial) {
-        const size_t len = 1 + rng() % (trial % 10 == 0 ? 300 : 40);
+        const bool force_single_long = (trial % 10 == 0);
+        const size_t len = force_single_long ? (129 + rng() % 172) : (1 + rng() % 40);
+        const std::string& pool = force_single_long ? letters : alphabet;
         std::string s;
-        for (size_t i = 0; i < len; ++i) s += alphabet[rng() % alphabet.size()];
+        for (size_t i = 0; i < len; ++i) s += pool[rng() % pool.size()];
+        if (force_single_long) {
+            CHECK_EQ(stator::bpe::o200k_next_pretoken_end(s, 0), s.size());
+        }
         std::vector<int32_t> got;
-        core.encode_piece(s, &got);
-        const auto want = naive_bpe(s, ranks);
+        CHECK(tok.encode(s, /*allow_special=*/false, &got).ok());
+        std::vector<int32_t> want;
+        for (size_t pos = 0; pos < s.size();) {
+            const size_t end = stator::bpe::o200k_next_pretoken_end(s, pos);
+            if (end - pos > 128) ++long_checked;
+            const auto piece_ids = naive_bpe(std::string_view(s).substr(pos, end - pos), ranks);
+            want.insert(want.end(), piece_ids.begin(), piece_ids.end());
+            pos = end;
+        }
         if (got != want) {
             std::fprintf(stderr, "FAIL: BPE mismatch on '%s': %s vs %s\n", s.c_str(), to_str(got).c_str(),
                          to_str(want).c_str());
             ++g_failures;
         }
         ++checked;
-        if (len > 128) ++long_checked;
     }
     CHECK(long_checked > 0);
     std::printf("  [bpe] %zu random pieces (%zu > 128 B heap path) match the naive oracle\n", checked, long_checked);
 
     std::vector<int32_t> ids;
-    core.encode_ordinary("hello world", &stator::bpe::o200k_next_pretoken_end, &ids);
+    CHECK(tok.encode("hello world", /*allow_special=*/false, &ids).ok());
     CHECK_EQ(ids, (std::vector<int32_t>{259, 264}));
-    CHECK_EQ(core.decode(ids.data(), ids.size(), false), std::string("hello world"));
+    CHECK_EQ(tok.decode(ids.data(), ids.size(), false), std::string("hello world"));
 }
 
 // ============================================================================
@@ -436,10 +439,11 @@ void test_chat_template(const stator::Tokenizer& tok) {
         std::optional<double>      num;
         std::optional<bool>        enable_thinking;
         std::string                expected;
+        bool                       prefill = false;
     };
     const std::vector<EffortCase> cases = {
         {std::nullopt, std::nullopt, std::nullopt, "0.9"},
-        {"none",       std::nullopt, std::nullopt, "0"},
+        {"none",       std::nullopt, std::nullopt, "0",   true},
         {"minimal",    std::nullopt, std::nullopt, "0.1"},
         {"low",        std::nullopt, std::nullopt, "0.2"},
         {"medium",     std::nullopt, std::nullopt, "0.7"},
@@ -447,15 +451,15 @@ void test_chat_template(const stator::Tokenizer& tok) {
         {"xhigh",      std::nullopt, std::nullopt, "0.99"},
         {"max",        std::nullopt, std::nullopt, "0.99"},
         {" low\n",     std::nullopt, std::nullopt, "0.2"},
-        {std::nullopt, 0.0,          std::nullopt, "0"},
+        {std::nullopt, 0.0,          std::nullopt, "0",   true},
         {std::nullopt, 0.125,        std::nullopt, "0.125"},
         {std::nullopt, 0.0001,       std::nullopt, "0.0001"},
         {std::nullopt, 0.00001,      std::nullopt, "1e-05"},
-        // v0.18.0 server mapping (now in the template): enable_thinking=false => "none" unless effort given.
-        {std::nullopt, std::nullopt, false,        "0"},
+        // enable_thinking=false takes top precedence (effort "0") and prefills empty-thought content suffix.
+        {std::nullopt, std::nullopt, false,        "0",   true},
         {std::nullopt, std::nullopt, true,         "0.9"},
-        {"high",       std::nullopt, false,        "0.9"},
-        {std::nullopt, 0.7,          false,        "0.7"},
+        {"high",       std::nullopt, false,        "0",   true},
+        {std::nullopt, 0.7,          false,        "0",   true},
     };
     const std::vector<stator::ChatMessage> hi = {{"user", "Hi", "", "", "", {}}};
     for (const auto& c : cases) {
@@ -465,8 +469,9 @@ void test_chat_template(const stator::Tokenizer& tok) {
         opts.enable_thinking = c.enable_thinking;
         std::string out;
         CHECK(tmpl->render(hi, opts, &out).ok());
+        const std::string suffix = c.prefill ? "<|message_model|><|content_text|>" : "";
         CHECK_EQ(out, "<|message_system|><|content_text|>Thinking effort level: " + c.expected +
-                          "<|end_message|><|message_user|><|content_text|>Hi<|end_message|>");
+                          "<|end_message|><|message_user|><|content_text|>Hi<|end_message|>" + suffix);
     }
     {
         stator::ChatRenderOptions opts;
@@ -1870,14 +1875,13 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    test_bpe_core();
-
     std::unique_ptr<stator::Tokenizer> tok;
     stator::Status st = stator::Tokenizer::load({stator::tokenizer_kind_name(stator::TokenizerKind::InklingTiktokenO200k), fixture.string()}, &tok);
     if (!st.ok()) {
         std::fprintf(stderr, "FATAL: synthetic fixture load failed: %s\n", st.message.c_str());
         return 1;
     }
+    test_bpe_core(*tok);
     test_loader(fixture, *tok);
     test_chat_template(*tok);
     test_reasoning_parser(*tok);

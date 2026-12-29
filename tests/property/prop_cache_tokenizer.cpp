@@ -14,8 +14,6 @@
 #include "cache/suffix_automaton.hpp"
 #include "stator/kv_cache.hpp"
 #include "stator/tokenizer.hpp"
-#include "tokenizer/bpe_core.hpp"
-#include "tokenizer/qwen4_specials.hpp"
 #include "tokenizer/tokenizer_internal.hpp"
 
 #include <algorithm>
@@ -378,7 +376,7 @@ void prop_align_resume_and_grid(PropRng& rng) {
 // ============================================================================
 // Property 3: BPE encode/decode roundtrip & naive-oracle equivalence
 // ============================================================================
-std::vector<int32_t> naive_bpe_encode(const bpe::BpeCore& core, std::string_view piece) {
+std::vector<int32_t> naive_bpe_encode(const std::unordered_map<std::string, int32_t>& ranks, std::string_view piece) {
     std::vector<size_t> cuts;
     cuts.reserve(piece.size() + 1);
     for (size_t i = 0; i <= piece.size(); ++i) cuts.push_back(i);
@@ -388,7 +386,8 @@ std::vector<int32_t> naive_bpe_encode(const bpe::BpeCore& core, std::string_view
         size_t  best_idx  = SIZE_MAX;
         for (size_t i = 0; i + 2 < cuts.size(); ++i) {
             std::string_view merged = piece.substr(cuts[i], cuts[i + 2] - cuts[i]);
-            int32_t rk = core.rank_of(merged);
+            auto it = ranks.find(std::string(merged));
+            int32_t rk = (it != ranks.end()) ? it->second : -1;
             if (rk >= 0 && rk < best_rank) {
                 best_rank = rk;
                 best_idx  = i;
@@ -401,7 +400,8 @@ std::vector<int32_t> naive_bpe_encode(const bpe::BpeCore& core, std::string_view
     std::vector<int32_t> out;
     out.reserve(cuts.size() - 1);
     for (size_t i = 0; i + 1 < cuts.size(); ++i) {
-        out.push_back(core.rank_of(piece.substr(cuts[i], cuts[i + 1] - cuts[i])));
+        auto it = ranks.find(std::string(piece.substr(cuts[i], cuts[i + 1] - cuts[i])));
+        out.push_back(it != ranks.end() ? it->second : -1);
     }
     return out;
 }
@@ -451,34 +451,10 @@ void prop_bpe_encode_decode_roundtrip(PropRng& rng) {
         }
     }
 
-    // 3a. Direct BpeCore::encode_piece vs naive oracle on 600 random pieces (short <= 128 B & long 129..320 B)
-    auto core = std::make_unique<bpe::BpeCore>();
-    core->resize_vocab(static_cast<uint32_t>(pieces.size()));
+    std::unordered_map<std::string, int32_t> ranks;
+    ranks.reserve(pieces.size());
     for (size_t i = 0; i < pieces.size(); ++i) {
-        core->set_token(static_cast<int32_t>(i), core->append_to_arena(pieces[i]));
-    }
-    core->build({});
-
-    for (uint32_t t = 0; t < 600; ++t) {
-        const uint32_t len = (t < 450) ? rng.uniform_u32(1, 128) : rng.uniform_u32(129, 320);
-        std::string piece(len, '\0');
-        for (uint32_t j = 0; j < len; ++j) {
-            // Bias towards frequent printable ASCII + occasional full-byte range
-            piece[j] = (rng.uniform_u32(0, 3) == 0)
-                           ? static_cast<char>(rng.uniform_u32(0, 255))
-                           : static_cast<char>(rng.uniform_u32(32, 126));
-        }
-        std::vector<int32_t> fast_ids;
-        core->encode_piece(piece, &fast_ids);
-        std::vector<int32_t> oracle_ids = naive_bpe_encode(*core, piece);
-        PROP_ASSERT(fast_ids == oracle_ids, "BpeCore::encode_piece must match naive rank-merge oracle identically");
-
-        std::string reconstructed;
-        for (int32_t id : fast_ids) {
-            PROP_ASSERT(id >= 0 && static_cast<size_t>(id) < pieces.size(), "valid rank id");
-            reconstructed.append(pieces[static_cast<size_t>(id)]);
-        }
-        PROP_ASSERT(reconstructed == piece, "BPE piece reconstruction must be byte-exact");
+        ranks.emplace(pieces[i], static_cast<int32_t>(i));
     }
 
     // 3b. Full Tokenizer::load roundtrip & special-token injection safety for BOTH Inkling2 and Qwen4 loaders
@@ -528,6 +504,43 @@ void prop_bpe_encode_decode_roundtrip(PropRng& rng) {
     PROP_ASSERT(load_qwen4_tokenizer(TokenizerKind::Qwen4Tiktoken, qw_dir.string(), &qw_tok,
                                      /*require_canonical_vocab=*/false).ok(),
                 "load synthetic Qwen4 tokenizer");
+
+    // 3a. BPE rank-merge vs naive oracle on 600 random inputs (short <= 128 B & single-pretoken long 129..320 B)
+    for (uint32_t t = 0; t < 600; ++t) {
+        const bool single_long = (t >= 450);
+        const uint32_t len = single_long ? rng.uniform_u32(129, 320) : rng.uniform_u32(1, 128);
+        std::string piece(len, '\0');
+        for (uint32_t j = 0; j < len; ++j) {
+            if (single_long) {
+                piece[j] = static_cast<char>('a' + rng.uniform_u32(0, 25));
+            } else {
+                piece[j] = (rng.uniform_u32(0, 3) == 0)
+                               ? static_cast<char>(rng.uniform_u32(0, 255))
+                               : static_cast<char>(rng.uniform_u32(32, 126));
+            }
+        }
+        if (single_long) {
+            PROP_ASSERT(bpe::o200k_next_pretoken_end(piece, 0) == piece.size(),
+                        "long letter run stays a single >128 B pretoken");
+        }
+        std::vector<int32_t> fast_ids;
+        PROP_ASSERT(ink_tok->encode(piece, /*allow_special=*/false, &fast_ids).ok(), "encode piece");
+        std::vector<int32_t> oracle_ids;
+        for (size_t pos = 0; pos < piece.size();) {
+            const size_t end = bpe::o200k_next_pretoken_end(piece, pos);
+            const auto sub = naive_bpe_encode(ranks, std::string_view(piece).substr(pos, end - pos));
+            oracle_ids.insert(oracle_ids.end(), sub.begin(), sub.end());
+            pos = end;
+        }
+        PROP_ASSERT(fast_ids == oracle_ids, "Tokenizer BPE encode must match naive rank-merge oracle identically");
+
+        std::string reconstructed;
+        for (int32_t id : fast_ids) {
+            PROP_ASSERT(id >= 0 && static_cast<size_t>(id) < pieces.size(), "valid rank id");
+            reconstructed.append(pieces[static_cast<size_t>(id)]);
+        }
+        PROP_ASSERT(reconstructed == piece, "BPE piece reconstruction must be byte-exact");
+    }
 
     const std::vector<std::string> special_lits = {
         "<|endoftext|>", "<|content_model_end_sampling|>", "<|message_user|>", "<|content_thinking|>",

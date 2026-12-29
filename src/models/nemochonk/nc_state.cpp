@@ -256,6 +256,167 @@ void NcStatePool::accept_spec(uint32_t slot, uint32_t new_len, uint32_t accepted
     s.state_valid = new_len > 0u;
 }
 
+uint64_t NcStatePool::prefix_snapshot_bytes(uint32_t prefix_tokens) const noexcept {
+    if (prefix_tokens == 0u || cfg_.page_tokens == 0u || (prefix_tokens % cfg_.page_tokens) != 0u) return 0u;
+    const uint64_t n_pages = prefix_tokens / cfg_.page_tokens;
+    return cfg_.gdp_state_record_bytes() + cfg_.gdp_conv_record_bytes() + n_pages * cfg_.page_bytes_all_layers();
+}
+
+Status NcStatePool::export_prefix(uint32_t slot, uint32_t prefix_tokens, CudaStream& stream,
+                                  std::span<uint8_t> out) const {
+    if (slot >= cfg_.num_slots || !slots_[slot].active || !slots_[slot].state_valid) {
+        return serr("export_prefix: slot inactive or state invalid");
+    }
+    if (prefix_tokens == 0u || (prefix_tokens % cfg_.page_tokens) != 0u) {
+        return serr("export_prefix: prefix_tokens must be a positive multiple of page_tokens");
+    }
+    const SlotHost& s = slots_[slot];
+    if (s.seq_len != prefix_tokens) {
+        return serr("export_prefix: slot seq_len must match prefix_tokens for recurrent state snapshot");
+    }
+    const uint32_t n_pages = prefix_tokens / cfg_.page_tokens;
+    if (cfg_.num_dsa_layers > 0u && s.pages.size() < n_pages) {
+        return serr("export_prefix: insufficient allocated KV pages on slot");
+    }
+    const uint64_t total = prefix_snapshot_bytes(prefix_tokens);
+    if (out.size() != total) return serr("export_prefix: output buffer size mismatch");
+
+    uint8_t*       dst       = out.data();
+    uint64_t       off       = 0u;
+    const uint64_t gdp_s_len = cfg_.gdp_state_record_bytes();
+    const uint64_t gdp_c_len = cfg_.gdp_conv_record_bytes();
+    const uint32_t cur       = static_cast<uint32_t>(s.cur_record);
+
+    if (gdp_s_len > 0u) {
+        Status st = stream.copy_d2h_async(dst + off, gdp_state_.view(uint64_t(cur) * gdp_s_len, gdp_s_len), gdp_s_len);
+        if (!st.ok()) return st;
+        off += gdp_s_len;
+    }
+    if (gdp_c_len > 0u) {
+        Status st = stream.copy_d2h_async(dst + off, gdp_conv_.view(uint64_t(cur) * gdp_c_len, gdp_c_len), gdp_c_len);
+        if (!st.ok()) return st;
+        off += gdp_c_len;
+    }
+
+    if (cfg_.num_dsa_layers > 0u && n_pages > 0u) {
+        const uint64_t kv_pb = cfg_.kv_page_layer_bytes();
+        const uint64_t ik_pb = cfg_.ik_page_layer_bytes();
+        const uint64_t sc_pb = cfg_.kv_scale_page_layer_bytes();
+        for (uint32_t d = 0; d < cfg_.num_dsa_layers; ++d) {
+            const uint64_t k_base  = uint64_t(d) * k_layer_bytes_;
+            const uint64_t v_base  = v_off_ + uint64_t(d) * k_layer_bytes_;
+            const uint64_t ik_base = ik_off_ + uint64_t(d) * ik_layer_bytes_;
+            const uint64_t ks_base = ks_off_ + uint64_t(d) * ks_layer_bytes_;
+            const uint64_t vs_base = vs_off_ + uint64_t(d) * ks_layer_bytes_;
+            const uint64_t is_base = iks_off_ + uint64_t(d) * ks_layer_bytes_;
+            for (uint32_t p = 0; p < n_pages; ++p) {
+                const uint64_t pid = static_cast<uint64_t>(static_cast<uint32_t>(s.pages[p]));
+                Status st = stream.copy_d2h_async(dst + off, kv_.view(k_base + pid * kv_pb, kv_pb), kv_pb);
+                if (!st.ok()) return st;
+                off += kv_pb;
+                st = stream.copy_d2h_async(dst + off, kv_.view(v_base + pid * kv_pb, kv_pb), kv_pb);
+                if (!st.ok()) return st;
+                off += kv_pb;
+                st = stream.copy_d2h_async(dst + off, kv_.view(ik_base + pid * ik_pb, ik_pb), ik_pb);
+                if (!st.ok()) return st;
+                off += ik_pb;
+                if (cfg_.kv_fp8 && sc_pb > 0u) {
+                    st = stream.copy_d2h_async(dst + off, kv_.view(ks_base + pid * sc_pb, sc_pb), sc_pb);
+                    if (!st.ok()) return st;
+                    off += sc_pb;
+                    st = stream.copy_d2h_async(dst + off, kv_.view(vs_base + pid * sc_pb, sc_pb), sc_pb);
+                    if (!st.ok()) return st;
+                    off += sc_pb;
+                    st = stream.copy_d2h_async(dst + off, kv_.view(is_base + pid * sc_pb, sc_pb), sc_pb);
+                    if (!st.ok()) return st;
+                    off += sc_pb;
+                }
+            }
+        }
+    }
+
+    return stream.synchronize();
+}
+
+Status NcStatePool::import_prefix(uint32_t slot, uint32_t prefix_tokens, CudaStream& stream,
+                                  std::span<const uint8_t> data) {
+    if (slot >= cfg_.num_slots || !slots_[slot].active) return serr("import_prefix: inactive slot");
+    if (prefix_tokens == 0u || (prefix_tokens % cfg_.page_tokens) != 0u) {
+        return serr("import_prefix: prefix_tokens must be a positive multiple of page_tokens");
+    }
+    if (prefix_tokens > cfg_.max_model_len) {
+        return Status::Err(ErrorCode::ContextOverflow, "nc_state: import_prefix exceeds max_model_len");
+    }
+    const uint64_t total = prefix_snapshot_bytes(prefix_tokens);
+    if (data.size() != total) return serr("import_prefix: input buffer size mismatch");
+
+    Status st = reset_slot(slot);
+    if (!st.ok()) return st;
+    st = ensure_capacity(slot, prefix_tokens, stream);
+    if (!st.ok()) return st;
+
+    const SlotHost& s        = slots_[slot];
+    const uint8_t*  src      = data.data();
+    uint64_t        off      = 0u;
+    const uint64_t gdp_s_len = cfg_.gdp_state_record_bytes();
+    const uint64_t gdp_c_len = cfg_.gdp_conv_record_bytes();
+    const uint32_t cur       = static_cast<uint32_t>(s.cur_record);
+    const uint32_t n_pages   = prefix_tokens / cfg_.page_tokens;
+
+    if (gdp_s_len > 0u) {
+        st = stream.copy_h2d_async(gdp_state_.view(uint64_t(cur) * gdp_s_len, gdp_s_len), src + off, gdp_s_len);
+        if (!st.ok()) return st;
+        off += gdp_s_len;
+    }
+    if (gdp_c_len > 0u) {
+        st = stream.copy_h2d_async(gdp_conv_.view(uint64_t(cur) * gdp_c_len, gdp_c_len), src + off, gdp_c_len);
+        if (!st.ok()) return st;
+        off += gdp_c_len;
+    }
+
+    if (cfg_.num_dsa_layers > 0u && n_pages > 0u) {
+        const uint64_t kv_pb = cfg_.kv_page_layer_bytes();
+        const uint64_t ik_pb = cfg_.ik_page_layer_bytes();
+        const uint64_t sc_pb = cfg_.kv_scale_page_layer_bytes();
+        for (uint32_t d = 0; d < cfg_.num_dsa_layers; ++d) {
+            const uint64_t k_base  = uint64_t(d) * k_layer_bytes_;
+            const uint64_t v_base  = v_off_ + uint64_t(d) * k_layer_bytes_;
+            const uint64_t ik_base = ik_off_ + uint64_t(d) * ik_layer_bytes_;
+            const uint64_t ks_base = ks_off_ + uint64_t(d) * ks_layer_bytes_;
+            const uint64_t vs_base = vs_off_ + uint64_t(d) * ks_layer_bytes_;
+            const uint64_t is_base = iks_off_ + uint64_t(d) * ks_layer_bytes_;
+            for (uint32_t p = 0; p < n_pages; ++p) {
+                const uint64_t pid = static_cast<uint64_t>(static_cast<uint32_t>(s.pages[p]));
+                st = stream.copy_h2d_async(kv_.view(k_base + pid * kv_pb, kv_pb), src + off, kv_pb);
+                if (!st.ok()) return st;
+                off += kv_pb;
+                st = stream.copy_h2d_async(kv_.view(v_base + pid * kv_pb, kv_pb), src + off, kv_pb);
+                if (!st.ok()) return st;
+                off += kv_pb;
+                st = stream.copy_h2d_async(kv_.view(ik_base + pid * ik_pb, ik_pb), src + off, ik_pb);
+                if (!st.ok()) return st;
+                off += ik_pb;
+                if (cfg_.kv_fp8 && sc_pb > 0u) {
+                    st = stream.copy_h2d_async(kv_.view(ks_base + pid * sc_pb, sc_pb), src + off, sc_pb);
+                    if (!st.ok()) return st;
+                    off += sc_pb;
+                    st = stream.copy_h2d_async(kv_.view(vs_base + pid * sc_pb, sc_pb), src + off, sc_pb);
+                    if (!st.ok()) return st;
+                    off += sc_pb;
+                    st = stream.copy_h2d_async(kv_.view(is_base + pid * sc_pb, sc_pb), src + off, sc_pb);
+                    if (!st.ok()) return st;
+                    off += sc_pb;
+                }
+            }
+        }
+    }
+
+    st = stream.synchronize();
+    if (!st.ok()) return st;
+    commit_tokens(slot, prefix_tokens);
+    return Status::Ok();
+}
+
 NcRecordView NcStatePool::gdp_state(uint32_t gdp_ordinal) const noexcept {
     if (!gdp_state_.valid() || gdp_ordinal >= cfg_.num_gdp_layers) return {};
     const uint64_t off    = uint64_t(gdp_ordinal) * cfg_.gdp_state_layer_bytes();

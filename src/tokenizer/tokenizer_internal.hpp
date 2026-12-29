@@ -1,17 +1,24 @@
 #pragma once
 
-// src/tokenizer/tokenizer_internal.hpp — Re-exports `armature`'s internal tokenizer factories
+// src/tokenizer/tokenizer_internal.hpp — Re-exports `armature`'s public tokenizer factories
 // and JSON/UTF-8 helpers into `namespace stator` for model backends and contract tests.
 
 #include "stator/tokenizer.hpp"
-#include "../../third_party/armature/src/tokenizer/tokenizer_internal.hpp"
+#include "armature/tokenizer.hpp"
 
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <string_view>
 
 namespace armature {
-namespace bpe {}
+namespace bpe {
+size_t o200k_next_pretoken_end(std::string_view text, size_t pos) noexcept;
+size_t qwen4_next_pretoken_end(std::string_view text, size_t pos) noexcept;
+size_t dsv41_next_pretoken_end(std::string_view text, size_t pos) noexcept;
+bool   decode_base64(std::string_view in, std::string* out);
+bool   unmap_gpt2_byte_level(std::string_view utf8_sym, std::string* out);
+} // namespace bpe
 namespace dsv41_tok {}
 namespace muse_glimmer_tok {}
 namespace nemochonk_tok {}

@@ -132,6 +132,11 @@ public:
     void    truncate(uint32_t slot, uint32_t new_len) noexcept;
     void    accept_spec(uint32_t slot, uint32_t new_len, uint32_t accepted_rows) noexcept;
 
+    // Page-aligned prefix snapshot export / import (GDP recurrent state + GDP conv history + paged DSA KV/IK slabs)
+    uint64_t prefix_snapshot_bytes(uint32_t prefix_tokens) const noexcept;
+    Status   export_prefix(uint32_t slot, uint32_t prefix_tokens, CudaStream& stream, std::span<uint8_t> out) const;
+    Status   import_prefix(uint32_t slot, uint32_t prefix_tokens, CudaStream& stream, std::span<const uint8_t> data);
+
     // Kernel views
     NcRecordView   gdp_state(uint32_t gdp_ordinal) const noexcept;
     NcRecordView   gdp_conv(uint32_t gdp_ordinal) const noexcept;

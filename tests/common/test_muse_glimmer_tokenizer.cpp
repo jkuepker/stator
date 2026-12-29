@@ -17,7 +17,6 @@
 // Exit 0 iff all pass.
 
 #include "stator/tokenizer.hpp"
-#include "tokenizer/muse_glimmer_specials.hpp"
 #include "tokenizer/tokenizer_internal.hpp"
 
 #include <algorithm>
@@ -42,7 +41,15 @@ namespace fs = std::filesystem;
 namespace {
 
 using namespace stator;
-namespace mg = stator::muse_glimmer_tok;
+namespace mg {
+inline constexpr int32_t kIdBos        = 200000;
+inline constexpr int32_t kIdEom        = 200007;
+inline constexpr int32_t kIdEot        = 200008;
+inline constexpr int32_t kIdPad        = 200018;
+inline constexpr int32_t kIdStart      = 200022;
+inline constexpr int32_t kIdMessage    = 200023;
+inline constexpr int32_t kIdDflashMask = 201818;
+} // namespace mg
 
 int g_failures = 0;
 

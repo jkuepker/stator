@@ -22,7 +22,19 @@ include(StatorDeps)
 set(ARMATURE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(ARMATURE_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(ARMATURE_WERROR ${STATOR_WERROR} CACHE BOOL "" FORCE)
-add_subdirectory(third_party/armature)
+set(_armature_default_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/armature")
+if(NOT EXISTS "${_armature_default_dir}/include/armature/hash.hpp")
+    foreach(_cand IN ITEMS
+        "${CMAKE_CURRENT_SOURCE_DIR}/../armature"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../../armature")
+        if(EXISTS "${_cand}/include/armature/hash.hpp")
+            get_filename_component(_armature_default_dir "${_cand}" REALPATH)
+            break()
+        endif()
+    endforeach()
+endif()
+set(ARMATURE_SOURCE_DIR "${_armature_default_dir}" CACHE PATH "Path to armature source tree")
+add_subdirectory("${ARMATURE_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/armature")
 include(StatorModules)
 include(CTest)
 
@@ -84,12 +96,10 @@ stator_add_module(stator_format src/format
 stator_add_module(stator_kernels_common src/kernels DEPS stator_cuda)
 
 stator_add_module(stator_cache src/cache DEPS stator_cuda armature::cache)
-target_include_directories(stator_cache PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/armature/src")
 
 # Tokenizer module is provided directly by `armature::tokenizer` (third_party/armature).
 add_library(stator_tokenizer INTERFACE)
 target_link_libraries(stator_tokenizer INTERFACE stator_headers armature::tokenizer)
-target_include_directories(stator_tokenizer INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/armature/src")
 
 set(STATOR_MODEL_FAMILIES qwen4 inkling2 deepseek_v41 muse_glimmer nemochonk)
 foreach(_fam IN LISTS STATOR_MODEL_FAMILIES)
@@ -104,7 +114,6 @@ stator_add_module(stator_models src/models
 # Server delegates HTTP/SSE/OpenAI/Prometheus to `armature::server` via thin bridge.
 stator_add_module(stator_server src/server
     DEPS stator_tokenizer armature::server stator::LLHTTP stator::FMT stator::SIMDJSON)
-target_include_directories(stator_server PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/armature/src")
 
 # -----------------------------------------------------------------------------
 # Executables
