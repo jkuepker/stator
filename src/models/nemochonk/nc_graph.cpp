@@ -13,6 +13,7 @@
 
 #include "kernels/nc_dsa_gdp_prefill.hpp"
 #include "kernels/nc_dsa_moe.hpp"
+#include "kernels/nc_fp8_trunk_mma.hpp"
 #include "kernels/nc_gemm_lt.hpp"
 #include "kernels/nc_linear.hpp"
 #include "kernels/nc_wide_gdp.hpp"
@@ -452,6 +453,10 @@ struct NemoChonkEngine::Impl {
     bool             use_moe_mma        = true;
     bool             moe_mxf8f4_on      = true;
     bool             sparse_w2_on       = true;
+    bool             sparse_w2_4w_on    = true;
+    bool             fp8_trunk_mma_on   = false; // Wave 7 opt-in (approximate: FP8 activations)
+    bool             int4_fp8_mma_on    = false; // Wave 7 opt-in (approximate: FP8 activations)
+    bool             gemv_pdl_on        = true;
     bool             dsa_dense2k_on     = true;
     bool             early_reject_lm_on = true;
     bool             context_copy_on    = true;
@@ -545,6 +550,7 @@ struct NemoChonkEngine::Impl {
     CudaBuffer     am_pinned;         // pinned host for argmax / xchg D2H
     CudaBuffer     lt_ws_buf;            // 32 MiB cuBLASLt workspace
     CudaBuffer     dequant_buf;          // reusable prefill BF16 dequant scratch (0 B in Bf16 mode; excludes lm_head)
+    CudaBuffer     fp8_act_buf;          // Wave 7 FP8 MMA activation codes + row scales (only when opted in)
     CudaBuffer     lmhead_screen_ws_buf; // U8  2-bit MTP draft lm_head screener workspace
     CudaBuffer     early_reject_active_buf; // U32 [1] active verify rows for SpecEarlyReject lm_head
 
@@ -725,6 +731,16 @@ struct NemoChonkEngine::Impl {
                 off += take;
             }
             return Status::Ok();
+        }
+
+        // Wave 7: quantized weight directly on FP8 Tensor Cores (no BF16 expansion into dequant_buf).
+        if (!wt.bf16.valid() && !is_lm_head && nc_fp8_trunk_mma_shape_ok(M, N, K) && fp8_act_buf.valid() &&
+            dev->caps().sm_major >= 9) {
+            const bool int4 = wt.int4.valid();
+            if (int4 ? int4_fp8_mma_on : (fp8_trunk_mma_on && wt.fp8.valid())) {
+                return nc_fp8_trunk_mma(*stream, x, int4 ? wt.int4.q : wt.fp8.q, int4 ? wt.int4.meta : wt.fp8.scale,
+                                        fp8_act_buf.view(), out, M, N, K, eff_ldc, out_f32, int4);
+            }
         }
 
         BufferView b_bf16 = wt.bf16;
@@ -3894,6 +3910,10 @@ Status NemoChonkEngine::create(const EngineConfig& cfg_in, const BundleInfo& inf
                            nc_verify_mxf8f6f4_device_once(*I.dev, *I.stream);
     I.sparse_w2_on       = !env_flag("STATOR_NO_NC_SPARSE_W2");
     I.dsa_dense2k_on     = !env_flag("STATOR_NO_NC_DSA_DENSE2K");
+    I.sparse_w2_4w_on    = I.sparse_w2_on && nc_moe_sparse_w2_4w_enabled();
+    I.fp8_trunk_mma_on   = nc_fp8_trunk_mma_enabled();
+    I.int4_fp8_mma_on    = nc_int4_fp8_mma_enabled();
+    I.gemv_pdl_on        = nc_gemv_pdl_enabled();
     I.early_reject_lm_on = !env_flag("STATOR_NO_NC_EARLY_REJECT_LM");
     I.context_copy_on    = !env_flag("STATOR_NO_NC_CONTEXT_COPY");
     I.token_recycler_on  = env_flag("STATOR_NC_TOKEN_RECYCLER");
@@ -3939,7 +3959,11 @@ Status NemoChonkEngine::create(const EngineConfig& cfg_in, const BundleInfo& inf
             (I.early_reject_lm_on ? 65536u : 0u) |
             (I.context_copy_on ? 131072u : 0u) |
             (I.token_recycler_on ? 262144u : 0u) |
-            (I.adaptive_mtp_on ? 524288u : 0u);
+            (I.adaptive_mtp_on ? 524288u : 0u) |
+            (I.sparse_w2_4w_on ? (1u << 20u) : 0u) |
+            (I.fp8_trunk_mma_on ? (1u << 21u) : 0u) |
+            (I.int4_fp8_mma_on ? (1u << 22u) : 0u) |
+            (I.gemv_pdl_on ? (1u << 23u) : 0u);
         const uint32_t my_sig[8] = {
             kNcFamilyConfigVersion, static_cast<uint32_t>(ModelFamily::NemoChonk), I.mc.dim, I.mc.vocab_size,
             I.mc.n_layers, I.mtp_depth, flag_bits, I.cfg.max_model_len,
@@ -3984,7 +4008,7 @@ Status NemoChonkEngine::create(const EngineConfig& cfg_in, const BundleInfo& inf
         format::Blake3Hasher fh;
         fh.update(I.build_fp.data(), I.build_fp.size());
         fh.update(I.w->model_fp().data(), I.w->model_fp().size());
-        const uint32_t layout_words[11] = {
+        const uint32_t layout_words[12] = {
             sc.page_tokens,
             sc.kv_fp8 ? 1u : 0u,
             sc.num_gdp_layers,
@@ -3996,6 +4020,8 @@ Status NemoChonkEngine::create(const EngineConfig& cfg_in, const BundleInfo& inf
             sc.index_head_dim,
             I.tp_size,
             I.tp_rank,
+            // Prefill numerics differ with FP8 activations: never reuse cached state across these modes.
+            (I.fp8_trunk_mma_on ? 1u : 0u) | (I.int4_fp8_mma_on ? 2u : 0u),
         };
         fh.update(layout_words, sizeof(layout_words));
 
@@ -4131,6 +4157,9 @@ Status NemoChonkEngine::create(const EngineConfig& cfg_in, const BundleInfo& inf
     NCE_TRY(I.alloc_scratch(16u, &I.early_reject_active_buf));
     if (I.w->max_dequant_bf16_bytes() > 0u) {
         NCE_TRY(I.alloc_scratch(I.w->max_dequant_bf16_bytes(), &I.dequant_buf));
+    }
+    if (I.fp8_trunk_mma_on || I.int4_fp8_mma_on) {
+        NCE_TRY(I.alloc_scratch(32ull << 20, &I.fp8_act_buf)); // nc_fp8_trunk_mma splits M to fit
     }
     if (I.mtp_on && I.mtp_head_screen_on && I.w->output_q2.valid() && I.w->output_q4.valid()) {
         NCE_TRY(I.alloc_scratch(nc_lmhead_screen_workspace_bytes(4u, kNcLmHeadScreenMaxCtas),

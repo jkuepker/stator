@@ -2537,6 +2537,65 @@ void test_sparse_w2_and_early_reject(CudaDevice& dev, CudaStream& st) {
                "sparse_w2 (T=%u) 0-bit == dense incl. -0.0f->+0.0f & UE8M0=255 NaN (diffs=%zu)", T, diffs);
     }
 
+    // 9a'. 4-wide group skip: scattered zero groups inside otherwise-live 32-blocks, both MoE paths, dense == skip.
+    for (uint32_t trial = 0u; trial < 12u; ++trial) {
+        const uint32_t       T = 1u + trial % 5u, E = 6u, topk = 3u, K = 128u, I = (trial % 2u) ? 256u : 1024u;
+        std::vector<uint8_t> w1p, w1s, w2p, w2s;
+        std::vector<double>  w1d, w2d;
+        rand_mxfp4(rng, uint64_t(E) * I, K, &w1p, &w1s, &w1d);
+        rand_mxfp4(rng, uint64_t(E) * K, I, &w2p, &w2s, &w2d);
+        std::vector<uint16_t> x(size_t(T) * K);
+        for (size_t i = 0; i < x.size(); ++i) x[i] = f2bf(rng.unif(0.2f, 1.0f));
+        // Each aligned group of 4 W1 rows is forced all-negative (-> ReLU^2 == 0) with p ~ 0.75.
+        for (size_t grp = 0u; grp < size_t(E) * I / 4u; ++grp) {
+            if (rng.unif(0.0f, 1.0f) < 0.75f) {
+                for (size_t c = grp * 4u * (K / 2u); c < (grp + 1u) * 4u * (K / 2u); ++c) w1p[c] |= 0x88u;
+            }
+        }
+        for (uint32_t e = 0u; e < E; ++e) w2s[(size_t(e) * K + 1u) * (I / 32u)] = 255u; // NaN must survive skips
+        std::vector<int32_t> ids(size_t(T) * topk);
+        std::vector<float>   wts(size_t(T) * topk, 0.5f);
+        for (size_t i = 0; i < ids.size(); ++i) ids[i] = static_cast<int32_t>((i % topk + i / topk) % E);
+
+        DevBuf dx, dw1p, dw1s, dw2p, dw2s, dids, dwts, dws, dded;
+        REQUIRE_OK(dx.upload(dev, st, x));
+        REQUIRE_OK(dw1p.upload(dev, st, w1p));
+        REQUIRE_OK(dw1s.upload(dev, st, w1s));
+        REQUIRE_OK(dw2p.upload(dev, st, w2p));
+        REQUIRE_OK(dw2s.upload(dev, st, w2s));
+        REQUIRE_OK(dids.upload(dev, st, ids));
+        REQUIRE_OK(dwts.upload(dev, st, wts));
+        REQUIRE_OK(dws.alloc(dev, nc_mxfp4_moe_workspace_bytes(T, topk, I, K)));
+
+        const bool dedup = nc_mxfp4_moe_small_dedup_supported(T, E, topk);
+        if (dedup) REQUIRE_OK(dded.alloc(dev, nc_mxfp4_moe_small_dedup_scratch_bytes(T, topk)));
+        std::vector<uint16_t> ref, got;
+        size_t                diffs = 0u;
+        for (uint32_t mode = 0u; mode < 3u; ++mode) { // 0 = dense, 1 = 4-wide grid path, 2 = 4-wide dedup path
+            if (mode == 2u && !dedup) break;
+            DevBuf out;
+            REQUIRE_OK(out.alloc_sentinel(dev, st, uint64_t(T) * K * 2u, 0x5A));
+            nc_set_moe_sparse_w2_override_for_test(mode == 0u ? 0 : 1);
+            nc_set_moe_sparse_w2_4w_override_for_test(mode == 0u ? 0 : 1);
+            nc_set_moe_dedup_override_for_test(mode == 2u ? 1 : 0);
+            const Status s =
+                mode == 2u ? nc_mxfp4_moe_small_dedup(st, dx.view(), dw1p.view(), dw1s.view(), dw2p.view(), dw2s.view(),
+                                                      dids.view(), dwts.view(), dws.view(), dded.view(), out.view(), T,
+                                                      E, topk, K, I, 16.0f, true)
+                           : nc_mxfp4_moe_forward(st, dx.view(), dw1p.view(), dw1s.view(), dw2p.view(), dw2s.view(),
+                                                  dids.view(), dwts.view(), dws.view(), out.view(), T, E, topk, K, I,
+                                                  16.0f, true);
+            nc_set_moe_sparse_w2_override_for_test(-1);
+            nc_set_moe_sparse_w2_4w_override_for_test(-1);
+            nc_set_moe_dedup_override_for_test(-1);
+            REQUIRE_OK(s);
+            REQUIRE_OK(out.download(st, mode == 0u ? &ref : &got, size_t(T) * K));
+            if (mode != 0u) diffs += count_bit_diffs(ref, got);
+        }
+        report(diffs == 0u, "sparse_w2 4-wide (T=%u I=%u) 0-bit == dense, scattered zero groups (diffs=%zu)", T, I,
+               diffs);
+    }
+
     // 9b. Speculative Prefix Early-Rejection `lm_head` across BF16, FP8, and INT4-g32 (both legacy & W4 GEMV)
     for (uint32_t fmt = 0u; fmt < 3u; ++fmt) {
         const uint32_t        R = 4u, V = 256u, K = 256u;
@@ -2626,6 +2685,75 @@ void test_sparse_w2_and_early_reject(CudaDevice& dev, CudaStream& st) {
     }
 }
 
+// =====================================================================================================================
+// 10. PDL: rmsnorm -> GEMV with programmatic launch is 0-bit identical to serialized, eager and inside a CUDA Graph
+// =====================================================================================================================
+void test_gemv_pdl(CudaDevice& dev, CudaStream& st) {
+    std::printf("\n[10] PDL rmsnorm -> GEMV 0-bit parity (eager + CUDA Graph)\n");
+    TestRng        rng(10010);
+    const uint32_t R = 4u, D = 4096u, N = 2048u;
+    const auto     w  = rand_bf16(rng, size_t(N) * D, -0.2f, 0.2f);
+    const auto     nw = rand_bf16(rng, D, 0.5f, 1.5f);
+    DevBuf         dx, dw, dnw, dy, dout;
+    REQUIRE_OK(dw.upload(dev, st, w));
+    REQUIRE_OK(dnw.upload(dev, st, nw));
+    REQUIRE_OK(dx.alloc(dev, uint64_t(R) * D * 2u));
+    REQUIRE_OK(dy.alloc_sentinel(dev, st, uint64_t(R) * D * 2u, 0xFF));
+    REQUIRE_OK(dout.alloc_sentinel(dev, st, uint64_t(R) * N * 2u, 0xFF));
+
+    NcGemvSeg seg{};
+    seg.w   = dw.view();
+    seg.n   = N;
+    seg.ldc = N;
+    seg.out = dout.view();
+
+    const auto run = [&]() {
+        Status s = launch_rmsnorm_bf16(st, dx.view(), dnw.view(), dy.view(), R, D, 1e-5f);
+        if (s.ok()) s = launch_nc_gemv(st, dy.view(), R, D, &seg, 1u);
+        return s;
+    };
+
+    const cudaStream_t cs = static_cast<cudaStream_t>(st.raw_stream());
+    cudaGraph_t        graph{};
+    cudaGraphExec_t    exec{};
+    nc_set_gemv_pdl_override_for_test(1);
+    const cudaError_t begin = cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal);
+    const Status      cap   = run();
+    const cudaError_t end   = cudaStreamEndCapture(cs, &graph);
+    nc_set_gemv_pdl_override_for_test(-1);
+    REQUIRE_OK(cap);
+    const bool have_graph = begin == cudaSuccess && end == cudaSuccess &&
+                            cudaGraphInstantiate(&exec, graph, 0) == cudaSuccess;
+    report(have_graph, "PDL chain captures into a CUDA Graph");
+    if (!have_graph) return;
+
+    size_t diffs = 0u;
+    for (uint32_t it = 0u; it < 16u; ++it) {
+        const auto x = rand_bf16(rng, size_t(R) * D);
+        // In-place updates only: the captured graph holds these device addresses.
+        REQUIRE_OK(st.copy_h2d_async(dx.view(), x.data(), x.size() * 2u));
+        std::vector<uint16_t> out[3];
+        for (uint32_t mode = 0u; mode < 3u; ++mode) { // serialized, PDL eager, PDL graph
+            REQUIRE_OK(st.memset_async(dy.view(), 0xFF, uint64_t(R) * D * 2u));
+            REQUIRE_OK(st.memset_async(dout.view(), 0xFF, uint64_t(R) * N * 2u));
+            if (mode < 2u) {
+                nc_set_gemv_pdl_override_for_test(mode == 0u ? 0 : 1);
+                const Status s = run();
+                nc_set_gemv_pdl_override_for_test(-1);
+                REQUIRE_OK(s);
+            } else {
+                const cudaError_t le = cudaGraphLaunch(exec, cs);
+                report(le == cudaSuccess, "cudaGraphLaunch (PDL chain)");
+            }
+            REQUIRE_OK(dout.download(st, &out[mode], size_t(R) * N));
+        }
+        diffs += count_bit_diffs(out[0], out[1]) + count_bit_diffs(out[0], out[2]);
+    }
+    (void)cudaGraphExecDestroy(exec);
+    (void)cudaGraphDestroy(graph);
+    report(diffs == 0u, "PDL eager + graph 0-bit == serialized (diffs=%zu)", diffs);
+}
+
 } // namespace
 
 int main() {
@@ -2660,6 +2788,7 @@ int main() {
     test_mtp_kernels(*dev, *st);
     test_gemm_lt(*dev, *st);
     test_sparse_w2_and_early_reject(*dev, *st);
+    test_gemv_pdl(*dev, *st);
 
     std::printf("\n=== test_nc_kernels: %d checks, %d failures ===\n", g_checks, g_failures);
     return g_failures ? 1 : 0;

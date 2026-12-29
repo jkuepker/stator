@@ -778,6 +778,9 @@ __global__ void nc_gemv_exact(const NcGemvDevParams prm) {
     extern __shared__ uint4 s_gv[];
     const uint32_t b = blockIdx.x;
     if (b >= prm.total_blocks) return;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaGridDependencySynchronize(); // PDL: no global read/write before this (no-op without the launch attribute)
+#endif
     const uint32_t eff_M = (prm.d_active_m != nullptr) ? min(prm.M, __ldg(prm.d_active_m)) : prm.M;
     if (eff_M == 0u) return;
     NcGemvDevSeg sg = prm.seg[0];
@@ -970,6 +973,9 @@ __global__ void nc_gemv_exact_w4(const NcGemvDevParams prm) {
     extern __shared__ uint4 s_gv[];
     const uint32_t b = blockIdx.x;
     if (b >= prm.total_blocks) return;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaGridDependencySynchronize(); // PDL: no global read/write before this (no-op without the launch attribute)
+#endif
     const uint32_t eff_M = (prm.d_active_m != nullptr) ? min(prm.M, __ldg(prm.d_active_m)) : prm.M;
     if (eff_M == 0u) return;
     NcGemvDevSeg sg = prm.seg[0];
@@ -2015,6 +2021,32 @@ bool nc_overlap(const BufferView& a, uint64_t na, const BufferView& b, uint64_t 
 
 constexpr uint64_t kMaxGridX = 0x7FFFFFFFull;
 
+std::atomic<int> g_nc_pdl_override{-1};
+
+bool nc_pdl_device_ok() noexcept {
+    int dev = 0, major = 0;
+    return cudaGetDevice(&dev) == cudaSuccess &&
+           cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 9;
+}
+
+// Launch with Programmatic Dependent Launch allowed. Only for kernels that call cudaGridDependencySynchronize()
+// before their first global access. Captured as a programmatic edge inside CUDA Graphs.
+template <class Fn>
+cudaError_t nc_launch_pdl(Fn kernel, cudaStream_t st, uint32_t gx, size_t lds, const NcGemvDevParams& prm) {
+    cudaLaunchAttribute attr{};
+    attr.id                                         = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr.val.programmaticStreamSerializationAllowed = 1;
+
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim          = dim3(gx);
+    cfg.blockDim         = dim3(kGvThreads);
+    cfg.dynamicSmemBytes = lds;
+    cfg.stream           = st;
+    cfg.attrs            = &attr;
+    cfg.numAttrs         = (nc_gemv_pdl_enabled() && nc_pdl_device_ok()) ? 1u : 0u;
+    return cudaLaunchKernelEx(&cfg, kernel, prm);
+}
+
 template <uint32_t kM, uint32_t kRW, uint32_t kFmt>
 Status nc_launch_gemv_t(cudaStream_t st, uint32_t gx, uint32_t max_k, const NcGemvDevParams& prm) {
     constexpr bool kLds = kM >= 4u;
@@ -2028,8 +2060,7 @@ Status nc_launch_gemv_t(cudaStream_t st, uint32_t gx, uint32_t max_k, const NcGe
             lds = size_t(kM) * size_t(tile_k) * 2u;
         }
     }
-    nc_gemv_exact<kM, kRW, kLds, kFmt><<<dim3(gx), dim3(kGvThreads), lds, st>>>(prm);
-    return nc_cuda(cudaGetLastError(), "launch_nc_gemv");
+    return nc_cuda(nc_launch_pdl(nc_gemv_exact<kM, kRW, kLds, kFmt>, st, gx, lds, prm), "launch_nc_gemv");
 }
 
 template <uint32_t kM, uint32_t kFmt>
@@ -2098,8 +2129,7 @@ Status nc_launch_gemv_w4_t(cudaStream_t st, uint32_t gx, uint32_t max_k, const N
             lds = size_t(kM) * size_t(tile_k) * 2u;
         }
     }
-    nc_gemv_exact_w4<kM, kRW, kLds, kFmt><<<dim3(gx), dim3(kGvThreads), lds, st>>>(prm);
-    return nc_cuda(cudaGetLastError(), "launch_nc_gemv(w4)");
+    return nc_cuda(nc_launch_pdl(nc_gemv_exact_w4<kM, kRW, kLds, kFmt>, st, gx, lds, prm), "launch_nc_gemv(w4)");
 }
 
 template <uint32_t kM, uint32_t kFmt>
@@ -2346,6 +2376,20 @@ Status launch_nc_lmhead_screen_int4_draft(CudaStream& stream, BufferView x_bf16,
             x4, q4_4, m4, cands, ids_out, vals_out, V_loc, K, num_cand);
     }
     return nc_cuda(cudaGetLastError(), "launch_nc_lmhead_screen_int4_draft(pass2)");
+}
+
+bool nc_gemv_pdl_enabled() noexcept {
+    const int ov = g_nc_pdl_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool on = []() {
+        const char* e = std::getenv("STATOR_NO_NC_W7_PDL");
+        return e == nullptr || e[0] == '\0' || std::string_view(e) == "0";
+    }();
+    return on;
+}
+
+void nc_set_gemv_pdl_override_for_test(int mode) noexcept {
+    g_nc_pdl_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
 }
 
 Status launch_nc_gemv(CudaStream& stream, BufferView x_bf16, uint32_t M, uint32_t K, const NcGemvSeg* segs,

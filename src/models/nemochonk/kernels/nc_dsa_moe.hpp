@@ -119,6 +119,9 @@ void nc_set_moe_mxf8f4_override_for_test(int mode) noexcept;
 bool nc_moe_mxf8f4_device_supported() noexcept;
 bool nc_moe_sparse_w2_enabled() noexcept;
 void nc_set_moe_sparse_w2_override_for_test(int mode) noexcept;
+// STATOR_NO_NC_W7_SPARSE_W2_4W=1 -> keep only the 32-wide skip (both are 0-bit identical to dense).
+bool nc_moe_sparse_w2_4w_enabled() noexcept;
+void nc_set_moe_sparse_w2_4w_override_for_test(int mode) noexcept;
 
 // out[i] = bf16(pow(max(0.0f, clamp_scale * tanhf(f32(in[i]) / clamp_scale)), 2))   (clamp_scale > 0, finite)
 Status nc_clamped_relu2_bf16(CudaStream& stream, BufferView in_bf16, BufferView out_bf16, uint64_t num_elems,

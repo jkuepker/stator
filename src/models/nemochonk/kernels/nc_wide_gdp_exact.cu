@@ -134,6 +134,9 @@ __global__ void nc_wide_read_rmsnorm(const uint16_t* __restrict__ streams,
                                      const uint16_t* __restrict__ norm_w,
                                      uint16_t* __restrict__ out, uint32_t T, uint32_t S,
                                      uint32_t D, float eps) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaTriggerProgrammaticLaunchCompletion(); // PDL: a dependent GEMV may launch; it syncs before reading
+#endif
     __shared__ float s_w[kMaxStreams];
     __shared__ float red[8];
     const uint32_t t = blockIdx.x;
@@ -261,6 +264,9 @@ __global__ void nc_wide_fused(uint16_t* __restrict__ streams, const uint16_t* __
                               uint16_t* __restrict__ out0, const float* __restrict__ rd1,
                               const uint16_t* __restrict__ nw1, uint16_t* __restrict__ out1,
                               uint32_t T, uint32_t S, uint32_t D, float eps, uint32_t chain1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaTriggerProgrammaticLaunchCompletion(); // PDL: a dependent GEMV may launch; it syncs before reading
+#endif
     __shared__ float s_r[kMaxStreams];
     __shared__ float s_w[kMaxStreams];
     __shared__ float s_a[2][kMaxStreams];
@@ -389,6 +395,9 @@ template <bool kBlock>
 __launch_bounds__(256)
 __global__ void nc_rmsnorm(const uint16_t* x, const uint16_t* __restrict__ w, uint16_t* y,
                            uint32_t T, uint32_t D, float eps) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaTriggerProgrammaticLaunchCompletion(); // PDL: a dependent GEMV may launch; it syncs before reading
+#endif
     __shared__ float red[8];
     const uint32_t row = kBlock ? blockIdx.x : (blockIdx.x * 8u + (threadIdx.x >> 5));
     if (row >= T) return;  // block-uniform (kBlock) / warp-uniform (no barriers)

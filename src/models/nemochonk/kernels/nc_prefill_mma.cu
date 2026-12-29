@@ -18,6 +18,7 @@
 //   * SMEM: 2 x (A [128 x 40] + B [128 x 40] uint16) = 40 KiB (+ 512 B spair -> 2 CTAs/SM on sm_121a).
 
 #include "nc_dsa_moe.hpp"
+#include "nc_fp8_trunk_mma.hpp"
 
 #include <cuda_runtime.h>
 
@@ -1196,6 +1197,372 @@ Status nc_mxfp4_moe_forward_grouped(CudaStream& stream, BufferView x_bf16, Buffe
         part, topk_ids_i32.dev_ptr<const int32_t>(), topk_weights_f32.dev_ptr<const float>(),
         out_bf16.dev_ptr<uint16_t>(), num_tokens, num_experts, topk, k_in);
     return nc_cuda(cudaGetLastError(), "nc_mxfp4_moe_forward_grouped(reduce)");
+}
+
+// =====================================================================================================================
+// Wave 7: FP8 E4M3 m16n8k32 trunk projection (see nc_fp8_trunk_mma.hpp).
+// =====================================================================================================================
+namespace {
+
+constexpr uint32_t kTmThreads = 256u;
+constexpr uint32_t kTmTile    = 128u; // M and N tile
+constexpr uint32_t kTmRowB    = 36u;  // SMEM row stride: 32 E4M3 bytes + 4 B pad (conflict-free 32-bit reads)
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+// low byte = e4m3(f0), high byte = e4m3(f1)
+__device__ __forceinline__ uint16_t nc_tm_e4m3x2(float f0, float f1) {
+    uint16_t d;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(d) : "f"(f0), "f"(f1));
+    return d;
+}
+
+// Integer v in [-15, 15] -> E4M3 (exact: 1.mmm * 2^e with e in 0..3).
+__device__ __forceinline__ uint32_t nc_tm_int_e4m3(int32_t v) {
+    if (v == 0) return 0u;
+    const uint32_t a    = static_cast<uint32_t>(v < 0 ? -v : v);
+    const uint32_t e    = 31u - static_cast<uint32_t>(__clz(a));
+    const uint32_t sign = v < 0 ? 0x80u : 0u;
+    return sign | ((e + 7u) << 3) | (((a << 3) >> e) & 7u);
+}
+
+// 8 INT4 nibbles (low nibble first) -> two words of 4 E4M3 codes of (q - zp).
+__device__ __forceinline__ void nc_tm_int4x8(uint32_t q, int32_t zp, uint32_t& lo, uint32_t& hi) {
+    lo = 0u;
+    hi = 0u;
+#pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        lo |= nc_tm_int_e4m3(static_cast<int32_t>((q >> (4u * i)) & 15u) - zp) << (8u * i);
+        hi |= nc_tm_int_e4m3(static_cast<int32_t>((q >> (16u + 4u * i)) & 15u) - zp) << (8u * i);
+    }
+}
+#endif
+
+// One block per row: scale = amax / 448, codes = e4m3(x * 448 / amax). Non-finite rows yield a NaN scale.
+__launch_bounds__(kTmThreads)
+__global__ void nc_fp8_act_quant_kernel(const uint16_t* __restrict__ x, uint8_t* __restrict__ codes,
+                                        float* __restrict__ scale, uint32_t K) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    __shared__ uint32_t s_max[kTmThreads / kWarp];
+    const uint32_t      row  = blockIdx.x;
+    const uint4*        src  = reinterpret_cast<const uint4*>(x + uint64_t(row) * K);
+    uint2*              dst  = reinterpret_cast<uint2*>(codes + uint64_t(row) * K);
+    const uint32_t      n4   = K / 8u;
+    uint32_t            amax = 0u; // BF16 magnitude bits
+    for (uint32_t i = threadIdx.x; i < n4; i += kTmThreads) {
+        const uint4    u    = src[i];
+        const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) amax = max(amax, max(w[j] & 0x7FFFu, (w[j] >> 16) & 0x7FFFu));
+    }
+#pragma unroll
+    for (uint32_t off = 16u; off >= 1u; off >>= 1u) amax = max(amax, __shfl_xor_sync(kFullMask, amax, off));
+    if (nc_lane() == 0u) s_max[threadIdx.x >> 5] = amax;
+    __syncthreads();
+    amax = 0u;
+#pragma unroll
+    for (uint32_t i = 0u; i < kTmThreads / kWarp; ++i) amax = max(amax, s_max[i]);
+
+    const bool  bad = amax >= 0x7F80u;
+    const float am  = __uint_as_float(amax << 16);
+    const bool  nz  = !bad && am > 1e-30f;
+    const float inv = nz ? __fdiv_rn(448.0f, am) : 0.0f;
+    if (threadIdx.x == 0u) scale[row] = bad ? __uint_as_float(0x7FC00000u) : (nz ? __fdiv_rn(am, 448.0f) : 0.0f);
+    for (uint32_t i = threadIdx.x; i < n4; i += kTmThreads) {
+        const uint4    u    = src[i];
+        const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+        uint32_t       c[4];
+#pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            const float f0 = bad ? 0.0f : __uint_as_float(w[j] << 16) * inv;
+            const float f1 = bad ? 0.0f : __uint_as_float(w[j] & 0xFFFF0000u) * inv;
+            c[j]           = nc_tm_e4m3x2(f0, f1);
+        }
+        dst[i] = make_uint2(c[0] | (c[1] << 16), c[2] | (c[3] << 16));
+    }
+#else
+    (void)x;
+    (void)codes;
+    (void)scale;
+    (void)K;
+#endif
+}
+
+// Grid (ceil(M / 128), ceil(N / 128)); 8 warps = 4 row slices x 2 column slices, each 32 x 64 = m16 x 2, n8 x 8.
+// SMEM is double-buffered: one barrier per k-step.
+// INT4 keeps per-column scales and a zero-initialised MMA tile live on top of the 64 accumulators, which spills at the
+// 128-register cap of 2 blocks / SM; it therefore only asks for 1 (cap 255).
+template <bool kInt4, bool kOutF32>
+__launch_bounds__(kTmThreads, kInt4 ? 1 : 2)
+__global__ void nc_fp8_trunk_mma_kernel(const uint8_t* __restrict__ x8, const float* __restrict__ xs,
+                                        const void* __restrict__ wq, const void* __restrict__ waux,
+                                        void* __restrict__ out, uint32_t M, uint32_t N, uint32_t K, uint32_t ldc) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    __shared__ __align__(16) uint32_t s_a[2][kTmTile][kTmRowB / 4u];
+    __shared__ __align__(16) uint32_t s_b[2][kTmTile][kTmRowB / 4u];
+    __shared__ float                  s_sc[2][kTmTile];
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = nc_lane();
+    const uint32_t gid  = lane >> 2;
+    const uint32_t tig  = lane & 3u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t wm   = warp & 3u;
+    const uint32_t wn   = warp >> 2;
+    const uint32_t m0   = blockIdx.x * kTmTile;
+    const uint32_t n0   = blockIdx.y * kTmTile;
+    const uint32_t kc   = K / 32u;
+
+    // Staging: A = one uint4 per thread (row tid / 2, half tid & 1). B = the same for FP8; for INT4 one packed uint4
+    // (32 nibbles) per column, loaded by threads 0..127.
+    const uint32_t lr    = tid >> 1;
+    const uint32_t half  = tid & 1u;
+    const bool     a_on  = m0 + lr < M;
+    const uint32_t b_row = kInt4 ? tid : lr;
+    const bool     b_on  = b_row < kTmTile && n0 + b_row < N;
+
+    float acc[2][8][4];
+#pragma unroll
+    for (uint32_t i = 0u; i < 2u; ++i) {
+#pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+#pragma unroll
+            for (uint32_t e = 0u; e < 4u; ++e) acc[i][j][e] = 0.0f;
+        }
+    }
+
+    for (uint32_t ks = 0u; ks < kc; ++ks) {
+        const uint32_t st = ks & 1u;
+        uint4          a  = make_uint4(0u, 0u, 0u, 0u);
+        if (a_on) a = *reinterpret_cast<const uint4*>(x8 + uint64_t(m0 + lr) * K + ks * 32u + half * 16u);
+        uint32_t* da = &s_a[st][lr][half * 4u];
+        da[0]        = a.x;
+        da[1]        = a.y;
+        da[2]        = a.z;
+        da[3]        = a.w;
+        if constexpr (kInt4) {
+            if (tid < kTmTile) {
+                uint4   q  = make_uint4(0u, 0u, 0u, 0u);
+                int32_t zp = 0;
+                float   sc = 0.0f;
+                if (b_on) {
+                    const uint64_t g    = uint64_t(n0 + b_row) * kc + ks;
+                    const uint32_t meta = static_cast<const uint32_t*>(waux)[g];
+                    q                   = static_cast<const uint4*>(wq)[g];
+                    zp                  = static_cast<int32_t>((meta >> 16) & 0xFu);
+                    sc                  = __uint_as_float((meta & 0xFFFFu) << 16);
+                }
+                const uint32_t qw[4] = {q.x, q.y, q.z, q.w};
+                uint32_t*      db    = &s_b[st][b_row][0];
+#pragma unroll
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    uint32_t lo = 0u, hi = 0u;
+                    if (b_on) nc_tm_int4x8(qw[j], zp, lo, hi);
+                    db[2u * j]      = lo;
+                    db[2u * j + 1u] = hi;
+                }
+                s_sc[st][b_row] = sc;
+            }
+        } else {
+            uint4 b = make_uint4(0u, 0u, 0u, 0u);
+            if (b_on) {
+                b = *reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(wq) + uint64_t(n0 + b_row) * K +
+                                                    ks * 32u + half * 16u);
+            }
+            uint32_t* db = &s_b[st][b_row][half * 4u];
+            db[0]        = b.x;
+            db[1]        = b.y;
+            db[2]        = b.z;
+            db[3]        = b.w;
+        }
+        __syncthreads();
+
+        // m16n8k32 fragments: a0..a3 = rows {gid, gid+8} x k {4 tig, 16 + 4 tig}; b0, b1 = column gid.
+        uint32_t fa[2][4];
+#pragma unroll
+        for (uint32_t mi = 0u; mi < 2u; ++mi) {
+            const uint32_t r = wm * 32u + mi * 16u + gid;
+            fa[mi][0]        = s_a[st][r][tig];
+            fa[mi][1]        = s_a[st][r + 8u][tig];
+            fa[mi][2]        = s_a[st][r][4u + tig];
+            fa[mi][3]        = s_a[st][r + 8u][4u + tig];
+        }
+#pragma unroll
+        for (uint32_t nt = 0u; nt < 8u; ++nt) {
+            const uint32_t c  = wn * 64u + nt * 8u;
+            const uint32_t b0 = s_b[st][c + gid][tig];
+            const uint32_t b1 = s_b[st][c + gid][4u + tig];
+            float          sc0 = 1.0f, sc1 = 1.0f;
+            if constexpr (kInt4) {
+                sc0 = s_sc[st][c + 2u * tig];
+                sc1 = s_sc[st][c + 2u * tig + 1u];
+            }
+#pragma unroll
+            for (uint32_t mi = 0u; mi < 2u; ++mi) {
+                float d0, d1, d2, d3;
+                if constexpr (kInt4) {
+                    d0 = d1 = d2 = d3 = 0.0f;
+                } else {
+                    d0 = acc[mi][nt][0];
+                    d1 = acc[mi][nt][1];
+                    d2 = acc[mi][nt][2];
+                    d3 = acc[mi][nt][3];
+                }
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                    : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                    : "r"(fa[mi][0]), "r"(fa[mi][1]), "r"(fa[mi][2]), "r"(fa[mi][3]), "r"(b0), "r"(b1));
+                if constexpr (kInt4) {
+                    acc[mi][nt][0] = fmaf(d0, sc0, acc[mi][nt][0]);
+                    acc[mi][nt][1] = fmaf(d1, sc1, acc[mi][nt][1]);
+                    acc[mi][nt][2] = fmaf(d2, sc0, acc[mi][nt][2]);
+                    acc[mi][nt][3] = fmaf(d3, sc1, acc[mi][nt][3]);
+                } else {
+                    acc[mi][nt][0] = d0;
+                    acc[mi][nt][1] = d1;
+                    acc[mi][nt][2] = d2;
+                    acc[mi][nt][3] = d3;
+                }
+            }
+        }
+    }
+
+    // c0, c1 = row gid, cols {2 tig, 2 tig + 1}; c2, c3 = row gid + 8, same cols.
+#pragma unroll
+    for (uint32_t mi = 0u; mi < 2u; ++mi) {
+#pragma unroll
+        for (uint32_t h = 0u; h < 2u; ++h) {
+            const uint32_t m = m0 + wm * 32u + mi * 16u + gid + h * 8u;
+            if (m >= M) continue;
+            const float    sx   = xs[m];
+            const uint64_t base = uint64_t(m) * ldc;
+#pragma unroll
+            for (uint32_t nt = 0u; nt < 8u; ++nt) {
+                const uint32_t n = n0 + wn * 64u + nt * 8u + 2u * tig;
+                if (n >= N) continue; // N is even: both columns of the pair are valid together
+                float v0 = acc[mi][nt][2u * h] * sx;
+                float v1 = acc[mi][nt][2u * h + 1u] * sx;
+                if constexpr (!kInt4) {
+                    v0 *= static_cast<const float*>(waux)[n];
+                    v1 *= static_cast<const float*>(waux)[n + 1u];
+                }
+                if constexpr (kOutF32) {
+                    float* o = static_cast<float*>(out) + base + n;
+                    o[0]     = v0;
+                    o[1]     = v1;
+                } else {
+                    uint16_t* o = static_cast<uint16_t*>(out) + base + n;
+                    o[0]        = nc_f2bf16(v0);
+                    o[1]        = nc_f2bf16(v1);
+                }
+            }
+        }
+    }
+#else
+    (void)x8;
+    (void)xs;
+    (void)wq;
+    (void)waux;
+    (void)out;
+    (void)M;
+    (void)N;
+    (void)K;
+    (void)ldc;
+#endif
+}
+
+std::atomic<int> g_nc_fp8_trunk_mma_override{-1};
+std::atomic<int> g_nc_int4_fp8_mma_override{-1};
+
+bool nc_tm_env_set(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
+
+} // namespace
+
+bool nc_fp8_trunk_mma_enabled() noexcept {
+    const int ov = g_nc_fp8_trunk_mma_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool on =
+        nc_tm_env_set("STATOR_NC_W7_FP8_TRUNK_MMA") && !nc_tm_env_set("STATOR_NO_NC_W7_FP8_TRUNK_MMA");
+    return on;
+}
+
+bool nc_int4_fp8_mma_enabled() noexcept {
+    const int ov = g_nc_int4_fp8_mma_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool on =
+        nc_tm_env_set("STATOR_NC_W7_INT4_FP8_MMA") && !nc_tm_env_set("STATOR_NO_NC_W7_INT4_FP8_MMA");
+    return on;
+}
+
+void nc_set_fp8_trunk_mma_override_for_test(int mode) noexcept {
+    g_nc_fp8_trunk_mma_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+void nc_set_int4_fp8_mma_override_for_test(int mode) noexcept {
+    g_nc_int4_fp8_mma_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+Status nc_fp8_trunk_mma(CudaStream& stream, BufferView x_bf16, BufferView w_q, BufferView w_aux, BufferView scratch,
+                        BufferView out, uint32_t M, uint32_t N, uint32_t K, uint32_t ldc, bool out_f32, bool int4) {
+    constexpr const char* fn = "nc_fp8_trunk_mma";
+    if (M == 0u) return Status::Ok();
+    if (!nc_fp8_trunk_mma_shape_ok(M, N, K) || ldc < N) return nc_bad(fn, "unsupported shape");
+    const uint32_t elem = out_f32 ? 4u : 2u;
+    if (!nc_holds(x_bf16, uint64_t(M) * K * 2u) || !nc_holds(w_q, uint64_t(N) * (int4 ? K / 2u : K)) ||
+        !nc_holds(w_aux, int4 ? uint64_t(N) * (K / 32u) * 4u : uint64_t(N) * 4u) || !scratch.valid() ||
+        !nc_holds(out, (uint64_t(M - 1u) * ldc + N) * elem)) {
+        return nc_bad(fn, "views too small");
+    }
+    if (!nc_aligned(x_bf16, 16u) || !nc_aligned(w_q, 16u) || !nc_aligned(w_aux, 4u) || !nc_aligned(scratch, 16u) ||
+        !nc_aligned(out, elem)) {
+        return nc_bad(fn, "alignment (x/weights/scratch 16 B) required");
+    }
+    // Activation quantization is per row, so M may be split into any chunks that fit the scratch without changing bits.
+    uint32_t chunk = M;
+    if (scratch.size < nc_fp8_trunk_scratch_bytes(M, K)) {
+        const uint64_t fit = scratch.size > 16u ? (scratch.size - 16u) / (uint64_t(K) + 4u) : 0u;
+        chunk              = static_cast<uint32_t>(std::min<uint64_t>(fit, M)) / kTmTile * kTmTile;
+        if (chunk == 0u) return nc_bad(fn, "scratch smaller than one 128-row chunk");
+    }
+
+    const cudaStream_t st    = static_cast<cudaStream_t>(stream.raw_stream());
+    uint8_t*           codes = scratch.dev_ptr<uint8_t>();
+    const void*        wq    = w_q.dev_ptr<const uint8_t>();
+    const void*        wa    = w_aux.dev_ptr<const uint8_t>();
+    for (uint32_t off = 0u; off < M; off += chunk) {
+        const uint32_t  rows = std::min(chunk, M - off);
+        float*          xs  = reinterpret_cast<float*>(codes + ((uint64_t(rows) * K + 15u) & ~uint64_t(15u)));
+        const uint16_t* x   = x_bf16.dev_ptr<const uint16_t>() + uint64_t(off) * K;
+        void*           dst = out.dev_ptr<uint8_t>() + uint64_t(off) * ldc * elem;
+        nc_fp8_act_quant_kernel<<<rows, kTmThreads, 0, st>>>(x, codes, xs, K);
+        const Status q = nc_cuda(cudaGetLastError(), "nc_fp8_trunk_mma(quantize)");
+        if (!q.ok()) return q;
+
+        const dim3 grid((rows + kTmTile - 1u) / kTmTile, (N + kTmTile - 1u) / kTmTile);
+        if (int4) {
+            if (out_f32) {
+                nc_fp8_trunk_mma_kernel<true, true><<<grid, kTmThreads, 0, st>>>(codes, xs, wq, wa, dst, rows, N, K,
+                                                                                 ldc);
+            } else {
+                nc_fp8_trunk_mma_kernel<true, false><<<grid, kTmThreads, 0, st>>>(codes, xs, wq, wa, dst, rows, N, K,
+                                                                                  ldc);
+            }
+        } else {
+            if (out_f32) {
+                nc_fp8_trunk_mma_kernel<false, true><<<grid, kTmThreads, 0, st>>>(codes, xs, wq, wa, dst, rows, N, K,
+                                                                                  ldc);
+            } else {
+                nc_fp8_trunk_mma_kernel<false, false><<<grid, kTmThreads, 0, st>>>(codes, xs, wq, wa, dst, rows, N, K,
+                                                                                   ldc);
+            }
+        }
+        const Status m = nc_cuda(cudaGetLastError(), "nc_fp8_trunk_mma(mma)");
+        if (!m.ok()) return m;
+    }
+    return Status::Ok();
 }
 
 } // namespace stator::nemochonk

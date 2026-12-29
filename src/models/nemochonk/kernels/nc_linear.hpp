@@ -121,6 +121,11 @@ struct NcGemvSeg {
 Status launch_nc_gemv(CudaStream& stream, BufferView x_bf16, uint32_t M, uint32_t K, const NcGemvSeg* segs,
                       uint32_t nseg, BufferView active_rows_u32 = {});
 
+// Programmatic Dependent Launch for the decode GEMV (launch overlap with the preceding rmsnorm; ordering only, 0-bit).
+// STATOR_NO_NC_W7_PDL=1 disables. Test override: -1 = env, 0 = off, 1 = on.
+bool nc_gemv_pdl_enabled() noexcept;
+void nc_set_gemv_pdl_override_for_test(int mode) noexcept;
+
 // ============================================================================
 // 2b. CUDA-Graph-Safe Speculative Prefix Early-Rejection lm_head Seed Kernel
 // ============================================================================
