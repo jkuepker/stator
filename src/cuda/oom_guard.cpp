@@ -5,7 +5,10 @@
 // so tests can feed synthetic /proc/meminfo text on any host.
 
 #include "cuda/cuda_internal.hpp"
+#include "cuda/oom_guard.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -105,28 +108,39 @@ Status parse_meminfo_text(std::string_view text, MemInfoSnapshot* out) {
     return Status::Ok();
 }
 
-bool budget_fits(const MemInfoSnapshot& snap, uint64_t requested_bytes, uint64_t reserve_bytes) noexcept {
-    const uint64_t avail = snap.mem_available_bytes;
+bool budget_fits(const MemInfoSnapshot& snap, uint64_t requested_bytes, uint64_t reserve_bytes,
+                 uint64_t hot_mmap_floor_bytes) noexcept {
+    const uint64_t avail = OomGuard::effective_available_bytes(snap, hot_mmap_floor_bytes);
     return requested_bytes <= avail && reserve_bytes <= avail - requested_bytes;
 }
 
 Status check_budget_snapshot(const MemInfoSnapshot& snap, uint64_t requested_bytes, uint64_t reserve_bytes,
-                             const char* what) {
-    if (budget_fits(snap, requested_bytes, reserve_bytes)) return Status::Ok();
+                             uint64_t hot_mmap_floor_bytes, const char* what) {
+    if (budget_fits(snap, requested_bytes, reserve_bytes, hot_mmap_floor_bytes)) return Status::Ok();
     constexpr double kGiB = static_cast<double>(1ULL << 30);
-    char buf[256];
-    std::snprintf(buf, sizeof(buf),
-                  "OOM guard: %s needs %.2f GiB but MemAvailable is %.2f GiB with a %.2f GiB OS reserve",
-                  (what != nullptr) ? what : "allocation", static_cast<double>(requested_bytes) / kGiB,
-                  static_cast<double>(snap.mem_available_bytes) / kGiB,
-                  static_cast<double>(reserve_bytes) / kGiB);
+    char buf[320];
+    if (hot_mmap_floor_bytes > 0u) {
+        std::snprintf(buf, sizeof(buf),
+                      "OOM guard: %s needs %.2f GiB but MemAvailable is %.2f GiB with a %.2f GiB OS reserve "
+                      "and %.2f GiB hot_mmap_floor",
+                      (what != nullptr) ? what : "allocation", static_cast<double>(requested_bytes) / kGiB,
+                      static_cast<double>(snap.mem_available_bytes) / kGiB,
+                      static_cast<double>(reserve_bytes) / kGiB,
+                      static_cast<double>(hot_mmap_floor_bytes) / kGiB);
+    } else {
+        std::snprintf(buf, sizeof(buf),
+                      "OOM guard: %s needs %.2f GiB but MemAvailable is %.2f GiB with a %.2f GiB OS reserve",
+                      (what != nullptr) ? what : "allocation", static_cast<double>(requested_bytes) / kGiB,
+                      static_cast<double>(snap.mem_available_bytes) / kGiB,
+                      static_cast<double>(reserve_bytes) / kGiB);
+    }
     return Status::Err(ErrorCode::OutOfMemory, buf);
 }
 
 uint64_t kv_budget_from_snapshot(const MemInfoSnapshot& snap, uint64_t requested_bytes,
-                                 uint64_t reserve_bytes) noexcept {
-    const uint64_t headroom =
-        (snap.mem_available_bytes > reserve_bytes) ? snap.mem_available_bytes - reserve_bytes : 0;
+                                 uint64_t reserve_bytes, uint64_t hot_mmap_floor_bytes) noexcept {
+    const uint64_t avail = OomGuard::effective_available_bytes(snap, hot_mmap_floor_bytes);
+    const uint64_t headroom = (avail > reserve_bytes) ? avail - reserve_bytes : 0;
     if (requested_bytes == 0) return headroom;
     return requested_bytes < headroom ? requested_bytes : headroom;
 }
@@ -224,12 +238,112 @@ uint64_t OomGuard::recommended_os_reserve_bytes() noexcept {
     return detail::os_reserve_for(is_earlyoom_active());
 }
 
+namespace {
+
+std::atomic<uint64_t> g_registered_hot_mmap_bytes{0u};
+
+uint64_t saturating_add_u64(uint64_t a, uint64_t b) noexcept {
+    return (a > UINT64_MAX - b) ? UINT64_MAX : (a + b);
+}
+
+} // namespace
+
+uint64_t OomGuard::parse_hot_mmap_floor_mb(const char* env_val) noexcept {
+    if (env_val == nullptr || env_val[0] == '\0') return 0u;
+    uint64_t mb = 0u;
+    constexpr uint64_t kMaxMb = UINT64_MAX >> 20;
+    for (const char* p = env_val; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') return 0u;
+        const uint64_t d = static_cast<uint64_t>(*p - '0');
+        if (mb > (kMaxMb - d) / 10u) return 0u;
+        mb = mb * 10u + d;
+    }
+    return mb << 20;
+}
+
+uint64_t OomGuard::env_hot_mmap_floor_bytes() noexcept {
+    return parse_hot_mmap_floor_mb(std::getenv(cuda::kHotMmapFloorEnv));
+}
+
+void OomGuard::register_hot_mmap_bytes(uint64_t bytes) noexcept {
+    if (bytes == 0u) return;
+    uint64_t cur = g_registered_hot_mmap_bytes.load(std::memory_order_relaxed);
+    while (!g_registered_hot_mmap_bytes.compare_exchange_weak(
+        cur, saturating_add_u64(cur, bytes), std::memory_order_acq_rel, std::memory_order_relaxed)) {
+    }
+}
+
+void OomGuard::unregister_hot_mmap_bytes(uint64_t bytes) noexcept {
+    if (bytes == 0u) return;
+    uint64_t cur = g_registered_hot_mmap_bytes.load(std::memory_order_relaxed);
+    while (!g_registered_hot_mmap_bytes.compare_exchange_weak(
+        cur, (cur > bytes) ? (cur - bytes) : 0u, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+    }
+}
+
+uint64_t OomGuard::registered_hot_mmap_bytes() noexcept {
+    return g_registered_hot_mmap_bytes.load(std::memory_order_acquire);
+}
+
+uint64_t OomGuard::hot_mmap_floor_bytes() noexcept {
+    return saturating_add_u64(env_hot_mmap_floor_bytes(), registered_hot_mmap_bytes());
+}
+
+uint64_t OomGuard::effective_available_bytes(const MemInfoSnapshot& snap,
+                                             uint64_t hot_mmap_floor_bytes) noexcept {
+    return (snap.mem_available_bytes > hot_mmap_floor_bytes)
+               ? (snap.mem_available_bytes - hot_mmap_floor_bytes)
+               : 0u;
+}
+
 Status OomGuard::check_budget(uint64_t requested_bytes, uint64_t os_reserve_bytes, const char* what) {
     MemInfoSnapshot snap{};
     const Status st = read_meminfo(&snap);
     if (st.code == ErrorCode::Unsupported) return Status::Ok();  // cannot guard; fail open
     if (!st.ok()) return st;
-    return detail::check_budget_snapshot(snap, requested_bytes, os_reserve_bytes, what);
+    return detail::check_budget_snapshot(snap, requested_bytes, os_reserve_bytes, hot_mmap_floor_bytes(), what);
 }
+
+Status OomGuard::check_budget(uint64_t requested_bytes, const OomGuardConfig& cfg, const char* what) {
+    MemInfoSnapshot snap{};
+    const Status st = read_meminfo(&snap);
+    if (st.code == ErrorCode::Unsupported) return Status::Ok();  // cannot guard; fail open
+    if (!st.ok()) return st;
+    const uint64_t reserve =
+        (cfg.os_reserve_bytes != 0u) ? cfg.os_reserve_bytes : recommended_os_reserve_bytes();
+    const uint64_t floor =
+        (cfg.hot_mmap_floor_bytes != 0u) ? cfg.hot_mmap_floor_bytes : hot_mmap_floor_bytes();
+    return detail::check_budget_snapshot(snap, requested_bytes, reserve, floor, what);
+}
+
+namespace cuda {
+
+Status plan_uma_memory_budget(const MemInfoSnapshot& snap,
+                              const OomGuardConfig& guard_cfg,
+                              armature::cache::MemoryBudgetRequest req,
+                              armature::cache::MemoryBudgetPlan* out) {
+    if (out == nullptr) {
+        return Status::Err(ErrorCode::InvalidArgument, "plan_uma_memory_budget: null out");
+    }
+    const uint64_t reserve =
+        (guard_cfg.os_reserve_bytes != 0u) ? guard_cfg.os_reserve_bytes : OomGuard::recommended_os_reserve_bytes();
+    const uint64_t floor =
+        (guard_cfg.hot_mmap_floor_bytes != 0u) ? guard_cfg.hot_mmap_floor_bytes : OomGuard::hot_mmap_floor_bytes();
+    if (req.total_bytes == 0u) req.total_bytes = snap.mem_available_bytes;
+    if (req.reserve_bytes == 0u) req.reserve_bytes = reserve;
+    req.hot_mmap_floor_bytes = std::max(req.hot_mmap_floor_bytes, floor);
+    return armature::cache::plan_memory_budget(req, out);
+}
+
+Status plan_uma_memory_budget(const OomGuardConfig& guard_cfg,
+                              armature::cache::MemoryBudgetRequest req,
+                              armature::cache::MemoryBudgetPlan* out) {
+    MemInfoSnapshot snap{};
+    const Status st = OomGuard::read_meminfo(&snap);
+    if (!st.ok()) return st;
+    return plan_uma_memory_budget(snap, guard_cfg, req, out);
+}
+
+} // namespace cuda
 
 } // namespace stator

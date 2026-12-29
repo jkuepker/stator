@@ -98,13 +98,32 @@ struct MemInfoSnapshot {
     uint64_t swap_free_bytes     = 0;
 };
 
+struct OomGuardConfig {
+    uint64_t os_reserve_bytes     = 0; // 0 => OomGuard::recommended_os_reserve_bytes()
+    uint64_t hot_mmap_floor_bytes = 0; // 0 => OomGuard::hot_mmap_floor_bytes() (env + registered)
+};
+
 // Pre-allocation OOM guard reading /proc/meminfo before heavy GB10 allocations.
 class OomGuard {
 public:
-    static Status read_meminfo(MemInfoSnapshot* out);
-    static bool   is_earlyoom_active() noexcept;
+    static Status   read_meminfo(MemInfoSnapshot* out);
+    static bool     is_earlyoom_active() noexcept;
     static uint64_t recommended_os_reserve_bytes() noexcept;
-    static Status check_budget(uint64_t requested_bytes, uint64_t os_reserve_bytes, const char* what);
+    static Status   check_budget(uint64_t requested_bytes, uint64_t os_reserve_bytes, const char* what);
+    static Status   check_budget(uint64_t requested_bytes, const OomGuardConfig& cfg, const char* what);
+
+    // GB10 UMA hot-set protection: Linux MemAvailable counts clean mmap'd weight/table files
+    // (e.g. Qwen4 PLE 38 GiB, DSV41 Engram) as reclaimable page cache. Track resident hot-mmap
+    // working sets plus optional STATOR_HOT_MMAP_FLOOR_MB (MiB) and subtract from MemAvailable
+    // before admitting KV pool expansion.
+    static uint64_t parse_hot_mmap_floor_mb(const char* env_val) noexcept;
+    static uint64_t env_hot_mmap_floor_bytes() noexcept;
+    static void     register_hot_mmap_bytes(uint64_t bytes) noexcept;
+    static void     unregister_hot_mmap_bytes(uint64_t bytes) noexcept;
+    static uint64_t registered_hot_mmap_bytes() noexcept;
+    static uint64_t hot_mmap_floor_bytes() noexcept;
+    static uint64_t effective_available_bytes(const MemInfoSnapshot& snap,
+                                              uint64_t hot_mmap_floor_bytes) noexcept;
 };
 
 // CUDA execution context: device selection, unified/device allocation, OOM guard, cuBLASLt handle.

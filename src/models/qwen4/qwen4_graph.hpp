@@ -93,6 +93,7 @@ struct EngineMemoryReport {
     bool     spec_mtp            = false;
     bool     spec_dflash         = false;
     bool     spec_solospec       = false;
+    bool     spec_dual_drafter   = false;
 };
 
 class Qwen4Engine final : public Engine {

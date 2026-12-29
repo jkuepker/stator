@@ -48,6 +48,7 @@
 //                                  min(cap, 3) continuation tokens, else `try_suffix_propose` declines and the neural
 //                                  block drafts the full k. Read LIVE on every `try_suffix_propose` call.
 
+#include "armature/spec_sampling.hpp"
 #include "stator/cuda_ctx.hpp"
 #include "stator/types.hpp"
 
@@ -110,6 +111,7 @@ inline constexpr uint32_t kDFlashStepKind      = 6;    // GraphKey::step_kind (0
 inline constexpr const char* kDFlashNoGraphsEnv = "STATOR_NO_V25_DFLASH_GRAPHS";
 inline constexpr const char* kDFlashNoSuffixEnv = "STATOR_NO_V25_DFLASH_SUFFIX";
 inline constexpr const char* kDFlashNoSuffixGateEnv = "STATOR_NO_V25_DFLASH_SUFFIX_GATE";
+inline constexpr const char* kQwen4DualDrafterEnv   = "STATOR_Q4_DUAL_DRAFTER";
 
 // ---------------------------------------------------------------------------------------------------------------------
 // GPU-free logic (unit / property tested). Everything here is also what the drafter itself calls.
@@ -417,6 +419,116 @@ constexpr uint32_t dflash_bucket_5tier_down(uint32_t k) noexcept {
     if (k >= 3u) return 3u;
     return k; // 0, 1, 2
 }
+
+} // namespace dflash_detail
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Wave 7: Qwen4 Online Dual-Drafter Bandit Router (`MTP <-> DFlash-2`) & Calibrated Cost-Aware Tree Planner
+// ---------------------------------------------------------------------------------------------------------------------
+// Opt-in via `STATOR_Q4_DUAL_DRAFTER=1` (unset / "" / "0" leaves DFlash-2 and MTP 100% unchanged).
+inline bool qwen4_dual_drafter_enabled() noexcept {
+    return dflash_detail::env_flag_disables(std::getenv(kQwen4DualDrafterEnv));
+}
+
+enum class Qwen4DrafterArm : uint32_t {
+    DFlash = 0u, // Arm 0: DFlash-2 block-diffusion drafter (wins math, code, file_edit)
+    Mtp    = 1u, // Arm 1: built-in 1-layer MTP drafter (wins summarization, reasoning, chat, prose)
+};
+
+// Per-sequence online bandit controller routing between DFlash-2 and MTP using `armature::cache::DualDrafterSelector`.
+class Qwen4DualDrafterController {
+public:
+    static armature::cache::DualDrafterConfig default_config() noexcept {
+        armature::cache::DualDrafterConfig cfg{};
+        cfg.drafters       = 2u;
+        cfg.ema_alpha      = 0.20;
+        cfg.hysteresis     = 0.08;
+        cfg.min_dwell      = 16u;
+        cfg.probe_interval = 48u;
+        cfg.probe_window   = 4u;
+        return cfg;
+    }
+
+    explicit Qwen4DualDrafterController(const armature::cache::DualDrafterConfig& cfg = default_config())
+        : selector_(cfg) {}
+
+    void reset() noexcept {
+        selector_.reset();
+        steps_[0] = 0u;
+        steps_[1] = 0u;
+    }
+
+    Qwen4DrafterArm select() const noexcept {
+        return selector_.select() == 1u ? Qwen4DrafterArm::Mtp : Qwen4DrafterArm::DFlash;
+    }
+
+    Qwen4DrafterArm active() const noexcept {
+        return selector_.active() == 1u ? Qwen4DrafterArm::Mtp : Qwen4DrafterArm::DFlash;
+    }
+
+    bool probing() const noexcept { return selector_.probing(); }
+
+    void observe(Qwen4DrafterArm arm, uint32_t emitted_tokens, double elapsed_ms) noexcept {
+        const uint32_t idx = static_cast<uint32_t>(arm);
+        if (idx < 2u && elapsed_ms > 0.0 && std::isfinite(elapsed_ms)) {
+            ++steps_[idx];
+        }
+        selector_.observe(idx, emitted_tokens, elapsed_ms);
+    }
+
+    double rate_tok_per_ms(Qwen4DrafterArm arm) const noexcept {
+        return selector_.rate(static_cast<uint32_t>(arm));
+    }
+
+    uint64_t switches() const noexcept { return selector_.switches(); }
+    uint64_t arm_steps(Qwen4DrafterArm arm) const noexcept {
+        const uint32_t idx = static_cast<uint32_t>(arm);
+        return idx < 2u ? steps_[idx] : 0u;
+    }
+
+    const armature::cache::DualDrafterSelector& selector() const noexcept { return selector_; }
+
+private:
+    armature::cache::DualDrafterSelector selector_;
+    uint64_t                             steps_[2] = {0u, 0u};
+};
+
+// Calibrated GB10 Qwen4 MoE verify latency curve (`11.2 + 2.15 * R` ms for R in [1, max_rows]).
+inline armature::cache::TreePlannerConfig qwen4_gb10_tree_planner_config(
+    uint32_t max_rows   = 8u,
+    uint32_t max_depth  = 7u,
+    double   t_draft_ms = 2.2,
+    uint32_t batch_size = 1u,
+    double   t_base_ms  = static_cast<double>(dflash_detail::kDFlashRewardBaseMs),
+    double   t_row_ms   = static_cast<double>(dflash_detail::kDFlashRewardRowMs)) {
+    armature::cache::TreePlannerConfig cfg{};
+    const uint32_t r_max = std::max<uint32_t>(1u, max_rows);
+    cfg.t_verify_ms.resize(r_max);
+    for (uint32_t r = 1u; r <= r_max; ++r) {
+        cfg.t_verify_ms[r - 1u] = t_base_ms + t_row_ms * static_cast<double>(r);
+    }
+    cfg.t_draft_ms = t_draft_ms;
+    cfg.max_nodes  = r_max - 1u;
+    cfg.max_depth  = max_depth;
+    cfg.batch_size = std::max<uint32_t>(1u, batch_size);
+    return cfg;
+}
+
+// Plans a GB10 MoE-cost-calibrated speculative draft tree via `armature::cache::plan_cost_aware_tree`.
+inline Status qwen4_plan_cost_aware_tree(
+    std::span<const armature::cache::TreeCandidate> candidates,
+    armature::cache::TreePlan* out,
+    uint32_t max_rows   = 8u,
+    uint32_t max_depth  = 7u,
+    double   t_draft_ms = 2.2,
+    uint32_t batch_size = 1u,
+    double   t_base_ms  = static_cast<double>(dflash_detail::kDFlashRewardBaseMs),
+    double   t_row_ms   = static_cast<double>(dflash_detail::kDFlashRewardRowMs)) {
+    const auto cfg = qwen4_gb10_tree_planner_config(max_rows, max_depth, t_draft_ms, batch_size, t_base_ms, t_row_ms);
+    return armature::cache::plan_cost_aware_tree(candidates, cfg, out);
+}
+
+namespace dflash_detail {
 
 // ---- suffix / prompt-lookup bypass ---------------------------------------------------------------------------------
 inline constexpr uint32_t kSuffixMinMatch  = 6u;    // the last 6 accepted tokens must occur earlier in the history

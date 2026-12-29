@@ -130,7 +130,8 @@ Status CudaDeviceImpl::init(int device_id) {
 uint64_t CudaDeviceImpl::kv_budget_bytes(uint64_t requested_budget) const noexcept {
     MemInfoSnapshot snap{};
     if (!OomGuard::read_meminfo(&snap).ok()) return requested_budget;
-    return detail::kv_budget_from_snapshot(snap, requested_budget, caps_.os_reserve_bytes);
+    return detail::kv_budget_from_snapshot(snap, requested_budget, caps_.os_reserve_bytes,
+                                           OomGuard::hot_mmap_floor_bytes());
 }
 
 Status CudaDeviceImpl::alloc_kind(MemKind kind, uint64_t bytes, uint64_t alignment, CudaBuffer* out) {

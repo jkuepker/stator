@@ -87,7 +87,7 @@ endif()
 # Modular static libraries (AGENTS.md §4)
 # Layering: cuda <- format, kernels_common, cache <- model_<family> <- models <- executables
 # -----------------------------------------------------------------------------
-stator_add_module(stator_cuda src/cuda DEPS stator_cuda_libs)
+stator_add_module(stator_cuda src/cuda DEPS stator_cuda_libs armature::cache)
 
 stator_add_module(stator_format src/format
     DEPS stator_cuda armature::format
@@ -153,6 +153,12 @@ if(STATOR_BUILD_TESTS)
         FAMILY common
         DIR tests/common
         DEPS stator_cuda stator_format stator_kernels_common stator_cache stator_tokenizer
+    )
+
+    stator_add_family_tests(
+        FAMILY cuda
+        DIR tests/cuda
+        DEPS stator_cuda
     )
 
     stator_add_family_tests(

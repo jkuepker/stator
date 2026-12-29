@@ -71,14 +71,26 @@ inline bool align_up_checked(uint64_t v, uint64_t a, uint64_t* out) noexcept {
 // ---- OomGuard seams (pure; no I/O) ----
 // Parse the text of /proc/meminfo ("MemTotal:  123 kB\n..."). Requires MemTotal and MemAvailable.
 Status parse_meminfo_text(std::string_view text, MemInfoSnapshot* out);
-// requested + reserve <= MemAvailable, evaluated subtractively so UINT64_MAX inputs cannot wrap.
-bool budget_fits(const MemInfoSnapshot& snap, uint64_t requested_bytes, uint64_t reserve_bytes) noexcept;
+// requested + reserve + hot_mmap_floor <= MemAvailable, evaluated subtractively so UINT64_MAX cannot wrap.
+bool budget_fits(const MemInfoSnapshot& snap, uint64_t requested_bytes, uint64_t reserve_bytes,
+                 uint64_t hot_mmap_floor_bytes) noexcept;
+inline bool budget_fits(const MemInfoSnapshot& snap, uint64_t requested_bytes, uint64_t reserve_bytes) noexcept {
+    return budget_fits(snap, requested_bytes, reserve_bytes, 0u);
+}
 // OutOfMemory Status (naming `what`) when the budget does not fit; Ok otherwise.
 Status check_budget_snapshot(const MemInfoSnapshot& snap, uint64_t requested_bytes, uint64_t reserve_bytes,
-                             const char* what);
-// KV budget: 0 => everything above the reserve; otherwise min(requested, avail - reserve).
+                             uint64_t hot_mmap_floor_bytes, const char* what);
+inline Status check_budget_snapshot(const MemInfoSnapshot& snap, uint64_t requested_bytes, uint64_t reserve_bytes,
+                                    const char* what) {
+    return check_budget_snapshot(snap, requested_bytes, reserve_bytes, 0u, what);
+}
+// KV budget: 0 => everything above (reserve + hot_mmap_floor); otherwise min(requested, eff_avail - reserve).
 uint64_t kv_budget_from_snapshot(const MemInfoSnapshot& snap, uint64_t requested_bytes,
-                                 uint64_t reserve_bytes) noexcept;
+                                 uint64_t reserve_bytes, uint64_t hot_mmap_floor_bytes) noexcept;
+inline uint64_t kv_budget_from_snapshot(const MemInfoSnapshot& snap, uint64_t requested_bytes,
+                                        uint64_t reserve_bytes) noexcept {
+    return kv_budget_from_snapshot(snap, requested_bytes, reserve_bytes, 0u);
+}
 inline uint64_t os_reserve_for(bool earlyoom_active) noexcept {
     return earlyoom_active ? kOsReserveEarlyoomBytes : kOsReserveNoEarlyoomBytes;
 }
