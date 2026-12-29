@@ -700,6 +700,419 @@ bool prop_gdp_householder_wy(CudaDevice& dev, CudaStream& st, const Config& cfg)
         });
 }
 
+// =====================================================================================================================
+// Unit Oracle & Property 4: sm_121a Native `mxf8f6f4` (`e4m3 x e2m1`, `m16n8k32`, `UE8M0`) Micro-Kernel & Grouped MoE
+// =====================================================================================================================
+inline double host_e4m3_to_d(uint8_t b) noexcept {
+    const uint32_t s = (b >> 7) & 1u;
+    const uint32_t e = (b >> 3) & 15u;
+    const uint32_t m = b & 7u;
+    if (e == 15u && m == 7u) return 0.0;
+    const double mag = (e == 0u) ? std::ldexp(double(m), -9) : std::ldexp(1.0 + double(m) * 0.125, int(e) - 7);
+    return s ? -mag : mag;
+}
+
+inline double host_e2m1_to_d(uint8_t nib) noexcept {
+    static constexpr double kLut[16] = {
+        0.0,  0.5,  1.0,  1.5,  2.0,  3.0,  4.0,  6.0,
+        -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+    };
+    return kLut[nib & 15u];
+}
+
+bool run_mxf8f6f4_probe_trial(CudaDevice& dev, CudaStream& st, uint64_t seed, uint32_t num_tiles, bool use_cin,
+                              std::string* why) {
+    static constexpr uint8_t kE4M3Vals[16] = {
+        0x00u, 0x30u, 0x34u, 0x38u, 0x3Cu, 0x40u, 0x44u, 0x48u,
+        0x80u, 0xB0u, 0xB4u, 0xB8u, 0xBCu, 0xC0u, 0xC4u, 0xC8u,
+    };
+    Rng                   rng(seed);
+    std::vector<uint32_t> h_a(size_t(num_tiles) * 128u, 0u);
+    std::vector<uint32_t> h_b(size_t(num_tiles) * 64u, 0u);
+    std::vector<uint32_t> h_sa(size_t(num_tiles) * 32u, 0u);
+    std::vector<uint32_t> h_sb(size_t(num_tiles) * 32u, 0u);
+    std::vector<float>    h_c(size_t(num_tiles) * 128u, 0.0f);
+    std::vector<float>    h_ref(size_t(num_tiles) * 128u, 0.0f);
+
+    for (uint32_t tile = 0u; tile < num_tiles; ++tile) {
+        uint8_t matA[16][32];
+        uint8_t matB[8][32];
+        uint8_t scA[16];
+        uint8_t scB[8];
+        for (uint32_t m = 0u; m < 16u; ++m) {
+            // Distinct non-symmetric row scales on tile 0; randomized on subsequent tiles
+            scA[m] = (tile == 0u) ? static_cast<uint8_t>(120u + m)
+                                  : static_cast<uint8_t>(118u + rng.below(17u));
+            for (uint32_t k = 0u; k < 32u; ++k) {
+                matA[m][k] = kE4M3Vals[rng.below(16u)];
+            }
+        }
+        for (uint32_t n = 0u; n < 8u; ++n) {
+            scB[n] = (tile == 0u) ? static_cast<uint8_t>(123u + n)
+                                  : static_cast<uint8_t>(118u + rng.below(17u));
+            for (uint32_t k = 0u; k < 32u; ++k) {
+                matB[n][k] = static_cast<uint8_t>(rng.below(16u));
+            }
+        }
+
+        for (uint32_t lane = 0u; lane < 32u; ++lane) {
+            const uint32_t gid = lane >> 2;
+            const uint32_t tig = lane & 3u;
+            uint32_t       a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
+            uint32_t       b0 = 0u, b1 = 0u;
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                a0 |= uint32_t(matA[gid][4u * tig + j]) << (8u * j);
+                a1 |= uint32_t(matA[gid + 8u][4u * tig + j]) << (8u * j);
+                a2 |= uint32_t(matA[gid][16u + 4u * tig + j]) << (8u * j);
+                a3 |= uint32_t(matA[gid + 8u][16u + 4u * tig + j]) << (8u * j);
+                b0 |= (uint32_t(matB[gid][4u * tig + j] & 15u) << 2) << (8u * j);
+                b1 |= (uint32_t(matB[gid][16u + 4u * tig + j] & 15u) << 2) << (8u * j);
+            }
+            const size_t base4  = (size_t(tile) * 32u + lane) * 4u;
+            const size_t base2  = (size_t(tile) * 32u + lane) * 2u;
+            const size_t base1  = size_t(tile) * 32u + lane;
+            h_a[base4 + 0u]     = a0;
+            h_a[base4 + 1u]     = a1;
+            h_a[base4 + 2u]     = a2;
+            h_a[base4 + 3u]     = a3;
+            h_b[base2 + 0u]     = b0;
+            h_b[base2 + 1u]     = b1;
+            h_sa[base1]         = uint32_t(scA[gid + 8u * (tig & 1u)]);
+            h_sb[base1]         = uint32_t(scB[gid]);
+
+            for (uint32_t dr = 0u; dr < 4u; ++dr) {
+                const float cin = use_cin ? static_cast<float>(int(rng.below(33u)) - 16) * 0.25f : 0.0f;
+                h_c[base4 + dr] = cin;
+                const uint32_t m = gid + ((dr >= 2u) ? 8u : 0u);
+                const uint32_t n = tig * 2u + (dr & 1u);
+                double         s = 0.0;
+                for (uint32_t k = 0u; k < 32u; ++k) {
+                    s += host_e4m3_to_d(matA[m][k]) * host_e2m1_to_d(matB[n][k]);
+                }
+                const double sc = std::ldexp(1.0, int(scA[m]) - 127 + int(scB[n]) - 127);
+                h_ref[base4 + dr] = static_cast<float>(double(cin) + s * sc);
+            }
+        }
+    }
+
+    DevBuf da, db, dsa, dsb, dc, dd;
+    PROP_OK(da.upload(dev, st, h_a));
+    PROP_OK(db.upload(dev, st, h_b));
+    PROP_OK(dsa.upload(dev, st, h_sa));
+    PROP_OK(dsb.upload(dev, st, h_sb));
+    if (use_cin) PROP_OK(dc.upload(dev, st, h_c));
+    PROP_OK(dd.alloc_fill(dev, st, uint64_t(num_tiles) * 512u, 0xAA));
+
+    PROP_OK(nc_mxf8f6f4_mma_probe(st, da.view(), db.view(), dsa.view(), dsb.view(),
+                                  use_cin ? dc.view() : BufferView{}, dd.view(), num_tiles));
+    std::vector<float> h_got;
+    PROP_OK(dd.download(st, &h_got, h_ref.size()));
+
+    const ErrStats e = compare_f32(h_got, h_ref);
+    if (e.non_finite || e.max_abs > 1e-4f || e.rel_l2 > 1e-6) {
+        if (why != nullptr) {
+            char buf[180];
+            std::snprintf(buf, sizeof(buf), "mxf8f6f4 probe mismatch: non_finite=%d max_abs=%.6e rel_l2=%.6e",
+                          e.non_finite ? 1 : 0, e.max_abs, e.rel_l2);
+            *why = buf;
+        }
+        return false;
+    }
+    return true;
+}
+
+bool test_mxf8f6f4_mma_oracle(CudaDevice& dev, CudaStream& st) {
+    if (dev.caps().sm_major < 12 || !nc_moe_mxf8f4_device_supported()) {
+        if (nc_verify_mxf8f6f4_device_once(dev, st)) {
+            std::fprintf(stderr, "[UNIT FAIL] nc_verify_mxf8f6f4_device_once returned true on < sm_120\n");
+            return false;
+        }
+        std::printf("[unit] SKIP mxf8f6f4 micro-kernel oracle (device sm_%d%d < sm_120)\n",
+                    dev.caps().sm_major, dev.caps().sm_minor);
+        return true;
+    }
+
+    if (!nc_verify_mxf8f6f4_device_once(dev, st)) {
+        std::fprintf(stderr, "[UNIT FAIL] nc_verify_mxf8f6f4_device_once failed on sm_%d%d\n",
+                     dev.caps().sm_major, dev.caps().sm_minor);
+        return false;
+    }
+    std::string why;
+    if (!run_mxf8f6f4_probe_trial(dev, st, 0x121A0F84ULL, 4u, /*use_cin=*/false, &why) ||
+        !run_mxf8f6f4_probe_trial(dev, st, 0x121AC1A0ULL, 4u, /*use_cin=*/true, &why)) {
+        std::fprintf(stderr, "[UNIT FAIL] mxf8f6f4 non-symmetric [16,32]x[8,32] oracle: %s\n", why.c_str());
+        return false;
+    }
+    std::printf("[unit] PASS mxf8f6f4_mma_oracle ([16,32]x[8,32] distinct row/col UE8M0 scales)\n");
+    return true;
+}
+
+bool prop_mxf8f6f4_mma_probe(CudaDevice& dev, CudaStream& st, const Config& cfg) {
+    if (dev.caps().sm_major < 12 || !nc_moe_mxf8f4_device_supported()) return true;
+    struct ProbeIn {
+        uint32_t num_tiles = 4u;
+        bool     use_cin   = false;
+        uint64_t seed      = 1u;
+    };
+    return stator::prop::check<ProbeIn>(
+        "nc_mxf8f6f4_mma_m16n8k32_exact_oracle", cfg,
+        [](Rng& r) {
+            ProbeIn p;
+            p.num_tiles = static_cast<uint32_t>(r.range(1u, 8u));
+            p.use_cin   = r.chance(1, 2);
+            p.seed      = r.next_u64();
+            return p;
+        },
+        [&](const ProbeIn& p, std::string* why) -> bool {
+            return run_mxf8f6f4_probe_trial(dev, st, p.seed, p.num_tiles, p.use_cin, why);
+        },
+        [](const ProbeIn& p) {
+            return "tiles=" + std::to_string(p.num_tiles) + " cin=" + std::to_string(p.use_cin ? 1 : 0);
+        });
+}
+
+struct MoeGroupedCase {
+    uint32_t num_tokens    = 64u;
+    uint32_t num_experts   = 16u;
+    uint32_t topk          = 4u;
+    uint32_t k_in          = 128u;
+    uint32_t n_inter       = 128u;
+    bool     has_zero_sc   = false;
+    bool     has_oob_eid   = false;
+    uint64_t seed          = 1u;
+};
+
+inline uint8_t host_f32_to_e4m3_rne(float v) noexcept {
+    if (!std::isfinite(v)) return 0x7Fu;
+    const uint8_t sign = std::signbit(v) ? 0x80u : 0x00u;
+    const double  av   = std::fabs(double(v));
+    if (av >= 464.0) return static_cast<uint8_t>(sign | 0x7Eu); // satfinite -> 448.0
+    uint8_t best_c = 0u;
+    double  best_d = av; // code 0 -> 0.0
+    for (uint8_t c = 1u; c <= 0x7Eu; ++c) {
+        const double val = host_e4m3_to_d(c);
+        const double d   = std::fabs(av - val);
+        if (d < best_d || (d == best_d && ((c & 1u) == 0u))) {
+            best_d = d;
+            best_c = c;
+        }
+    }
+    return static_cast<uint8_t>(sign | best_c);
+}
+
+inline void host_quant_mxf8_row(const uint16_t* bf_row, uint32_t K, std::vector<double>* out_d) {
+    out_d->resize(K);
+    for (uint32_t b0 = 0u; b0 < K; b0 += 32u) {
+        float amax = 0.0f;
+        float fv[32];
+        for (uint32_t j = 0u; j < 32u; ++j) {
+            fv[j] = bf2f(bf_row[b0 + j]);
+            amax  = std::max(amax, std::fabs(fv[j]));
+        }
+        uint32_t am_u = 0u;
+        std::memcpy(&am_u, &amax, 4);
+        uint32_t exp_a = 127u;
+        float    inv_s = 0.0f;
+        if (am_u >= 0x7F800000u) {
+            exp_a = 255u;
+            inv_s = 1.0f;
+        } else if (am_u != 0u) {
+            const uint32_t e_ceil = (am_u + 0x1FFFFFu) >> 23;
+            exp_a                 = (e_ceil <= 9u) ? 1u : ((e_ceil >= 262u) ? 254u : (e_ceil - 8u));
+            const uint32_t inv_u  = (exp_a < 254u) ? ((254u - exp_a) << 23) : 0x00400000u;
+            std::memcpy(&inv_s, &inv_u, 4);
+        }
+        const double sc_a = std::ldexp(1.0, int(exp_a) - 127);
+        for (uint32_t j = 0u; j < 32u; ++j) {
+            const uint8_t q      = host_f32_to_e4m3_rne(fv[j] * inv_s);
+            (*out_d)[b0 + j]     = host_e4m3_to_d(q) * sc_a;
+        }
+    }
+}
+
+inline std::vector<uint16_t> host_mxf8f6f4_moe_oracle(const std::vector<uint16_t>& x_h,
+                                                      const std::vector<uint8_t>& w1p,
+                                                      const std::vector<uint8_t>& w1s,
+                                                      const std::vector<uint8_t>& w2p,
+                                                      const std::vector<uint8_t>& w2s,
+                                                      const std::vector<int32_t>& ids,
+                                                      const std::vector<float>& wts,
+                                                      const MoeGroupedCase& c,
+                                                      float clamp_scale) {
+    auto deq_w_val = [](const std::vector<uint8_t>& wp, const std::vector<uint8_t>& ws,
+                        size_t row, uint32_t K, uint32_t col) -> double {
+        const uint8_t sc_u8 = ws[row * (K / 32u) + (col >> 5)];
+        if (sc_u8 == 0u) return 0.0;
+        const uint8_t byte = wp[row * (K / 2u) + (col >> 1)];
+        const uint8_t nib  = (col & 1u) ? (byte >> 4) : (byte & 15u);
+        return host_e2m1_to_d(nib) * std::ldexp(1.0, int(sc_u8) - 127);
+    };
+
+    std::vector<uint16_t> out(size_t(c.num_tokens) * c.k_in, 0u);
+    std::vector<double>   xq, iq;
+    std::vector<uint16_t> inter_bf(c.n_inter);
+    for (uint32_t t = 0u; t < c.num_tokens; ++t) {
+        host_quant_mxf8_row(x_h.data() + size_t(t) * c.k_in, c.k_in, &xq);
+        std::vector<float> acc_out(c.k_in, 0.0f);
+        for (uint32_t k = 0u; k < c.topk; ++k) {
+            const size_t  p   = size_t(t) * c.topk + k;
+            const int32_t eid = ids[p];
+            if (eid < 0 || static_cast<uint32_t>(eid) >= c.num_experts) continue;
+            for (uint32_t i = 0u; i < c.n_inter; ++i) {
+                const size_t r1 = size_t(eid) * c.n_inter + i;
+                double       s  = 0.0;
+                for (uint32_t col = 0u; col < c.k_in; ++col) {
+                    s += xq[col] * deq_w_val(w1p, w1s, r1, c.k_in, col);
+                }
+                const float vf = static_cast<float>(s);
+                const float yf = std::max(0.0f, clamp_scale * std::tanh(vf / clamp_scale));
+                inter_bf[i]    = f2bf(yf * yf);
+            }
+            host_quant_mxf8_row(inter_bf.data(), c.n_inter, &iq);
+            for (uint32_t o = 0u; o < c.k_in; ++o) {
+                const size_t r2 = size_t(eid) * c.k_in + o;
+                double       s  = 0.0;
+                for (uint32_t col = 0u; col < c.n_inter; ++col) {
+                    s += iq[col] * deq_w_val(w2p, w2s, r2, c.n_inter, col);
+                }
+                const float part_bf = bf2f(f2bf(static_cast<float>(s)));
+                acc_out[o] += wts[p] * part_bf;
+            }
+        }
+        for (uint32_t o = 0u; o < c.k_in; ++o) {
+            out[size_t(t) * c.k_in + o] = f2bf(acc_out[o]);
+        }
+    }
+    return out;
+}
+
+bool run_moe_grouped_compare(CudaDevice& dev, CudaStream& st, const MoeGroupedCase& c, std::string* why) {
+    Rng            rng(c.seed);
+    const uint64_t P    = uint64_t(c.num_tokens) * c.topk;
+    auto           x_h  = rand_bf16(rng, size_t(c.num_tokens) * c.k_in, -1.0f, 1.0f);
+
+    const size_t         w1_rows = size_t(c.num_experts) * c.n_inter;
+    const size_t         w2_rows = size_t(c.num_experts) * c.k_in;
+    std::vector<uint8_t> w1p(w1_rows * (c.k_in / 2u)), w1s(w1_rows * (c.k_in / 32u));
+    std::vector<uint8_t> w2p(w2_rows * (c.n_inter / 2u)), w2s(w2_rows * (c.n_inter / 32u));
+    rng.fill(w1p.data(), w1p.size());
+    rng.fill(w2p.data(), w2p.size());
+    for (size_t i = 0; i < w1s.size(); ++i) {
+        w1s[i] = (c.has_zero_sc && (i % 19u == 0u)) ? 0u : static_cast<uint8_t>(122u + rng.below(5u));
+    }
+    for (size_t i = 0; i < w2s.size(); ++i) {
+        w2s[i] = (c.has_zero_sc && (i % 23u == 0u)) ? 0u : static_cast<uint8_t>(122u + rng.below(5u));
+    }
+
+    std::vector<int32_t> ids(static_cast<size_t>(P));
+    std::vector<float>   wts(static_cast<size_t>(P));
+    for (uint32_t t = 0u; t < c.num_tokens; ++t) {
+        for (uint32_t k = 0u; k < c.topk; ++k) {
+            int32_t eid = static_cast<int32_t>(rng.below(c.num_experts));
+            if (c.has_oob_eid && ((t + k) % 17u == 0u)) {
+                eid = ((t + k) % 34u == 0u) ? -1 : static_cast<int32_t>(c.num_experts + 2u);
+            }
+            ids[size_t(t) * c.topk + k] = eid;
+            wts[size_t(t) * c.topk + k] = unif(rng, 0.05f, 1.0f);
+        }
+    }
+
+    DevBuf dx, dw1p, dw1s, dw2p, dw2s, dids, dwts, dws_ref, dws_grp, dout_ref, dout_bf16, dout_mxf8;
+    PROP_OK(dx.upload(dev, st, x_h));
+    PROP_OK(dw1p.upload(dev, st, w1p));
+    PROP_OK(dw1s.upload(dev, st, w1s));
+    PROP_OK(dw2p.upload(dev, st, w2p));
+    PROP_OK(dw2s.upload(dev, st, w2s));
+    PROP_OK(dids.upload(dev, st, ids));
+    PROP_OK(dwts.upload(dev, st, wts));
+    PROP_OK(dws_ref.alloc(dev, nc_mxfp4_moe_workspace_bytes(c.num_tokens, c.topk, c.n_inter, c.k_in)));
+    PROP_OK(dws_grp.alloc(dev, nc_mxfp4_moe_grouped_workspace_bytes(c.num_tokens, c.topk, c.n_inter, c.k_in,
+                                                                    c.num_experts)));
+    const uint64_t obytes = uint64_t(c.num_tokens) * c.k_in * 2u;
+    PROP_OK(dout_ref.alloc_fill(dev, st, obytes, 0xCC));
+    PROP_OK(dout_bf16.alloc_fill(dev, st, obytes, 0x55));
+    PROP_OK(dout_mxf8.alloc_fill(dev, st, obytes, 0xAA));
+
+    PROP_OK(nc_mxfp4_moe_forward(st, dx.view(), dw1p.view(), dw1s.view(), dw2p.view(), dw2s.view(), dids.view(),
+                                 dwts.view(), dws_ref.view(), dout_ref.view(), c.num_tokens, c.num_experts, c.topk,
+                                 c.k_in, c.n_inter, 16.0f));
+
+    PROP_OK(nc_mxfp4_moe_forward_grouped(st, dx.view(), dw1p.view(), dw1s.view(), dw2p.view(), dw2s.view(), dids.view(),
+                                         dwts.view(), dws_grp.view(), dout_bf16.view(), c.num_tokens, c.num_experts,
+                                         c.topk, c.k_in, c.n_inter, 16.0f, /*allow_mxf8f4=*/false));
+
+    nc_set_moe_mxf8f4_override_for_test(1);
+    const Status sm = nc_mxfp4_moe_forward_grouped(st, dx.view(), dw1p.view(), dw1s.view(), dw2p.view(), dw2s.view(),
+                                                   dids.view(), dwts.view(), dws_grp.view(), dout_mxf8.view(),
+                                                   c.num_tokens, c.num_experts, c.topk, c.k_in, c.n_inter, 16.0f,
+                                                   /*allow_mxf8f4=*/true);
+    nc_set_moe_mxf8f4_override_for_test(-1);
+    PROP_OK(sm);
+
+    const size_t          nelem = size_t(c.num_tokens) * c.k_in;
+    std::vector<uint16_t> o_ref, o_bf16, o_mxf8;
+    PROP_OK(dout_ref.download(st, &o_ref, nelem));
+    PROP_OK(dout_bf16.download(st, &o_bf16, nelem));
+    PROP_OK(dout_mxf8.download(st, &o_mxf8, nelem));
+
+    const ErrStats e_bf16 = compare_bf16(o_bf16, o_ref);
+    if (e_bf16.non_finite || e_bf16.rel_l2 >= 1e-2) {
+        if (why != nullptr) *why = "BF16 grouped MoE rel_l2=" + std::to_string(e_bf16.rel_l2);
+        return false;
+    }
+    if (dev.caps().sm_major >= 12 && nc_moe_mxf8f4_device_supported()) {
+        const auto     o_mxf8_oracle = host_mxf8f6f4_moe_oracle(x_h, w1p, w1s, w2p, w2s, ids, wts, c, 16.0f);
+        const ErrStats e_oracle      = compare_bf16(o_mxf8, o_mxf8_oracle);
+        if (e_oracle.non_finite || e_oracle.rel_l2 >= 3e-3) {
+            if (why != nullptr) {
+                char buf[180];
+                std::snprintf(buf, sizeof(buf),
+                              "mxf8f6f4 grouped MoE vs MXF8xMXF4 CPU oracle mismatch: non_finite=%d max_abs=%.6f rel_l2=%.6f",
+                              e_oracle.non_finite ? 1 : 0, e_oracle.max_abs, e_oracle.rel_l2);
+                *why = buf;
+            }
+            return false;
+        }
+    }
+    const ErrStats e_mxf8 = compare_bf16(o_mxf8, o_ref);
+    if (e_mxf8.non_finite || e_mxf8.rel_l2 >= 6.5e-2) {
+        if (why != nullptr) {
+            char buf[180];
+            std::snprintf(buf, sizeof(buf), "mxf8f6f4 grouped MoE vs SIMT mismatch: non_finite=%d max_abs=%.6f rel_l2=%.6f",
+                          e_mxf8.non_finite ? 1 : 0, e_mxf8.max_abs, e_mxf8.rel_l2);
+            *why = buf;
+        }
+        return false;
+    }
+    return true;
+}
+
+bool prop_moe_grouped_mxf8f4(CudaDevice& dev, CudaStream& st, const Config& cfg) {
+    return stator::prop::check<MoeGroupedCase>(
+        "nc_mxfp4_moe_grouped_mxf8f4_and_bf16_eq_simt", cfg,
+        [](Rng& r) {
+            static const std::vector<uint32_t> kDims = {128u, 256u};
+            static const std::vector<uint32_t> kEs   = {8u, 16u, 32u};
+            static const std::vector<uint32_t> kTks  = {2u, 4u, 8u};
+            MoeGroupedCase                     c;
+            c.num_tokens  = static_cast<uint32_t>(r.range(64u, 160u));
+            c.num_experts = r.pick(kEs);
+            c.topk        = r.pick(kTks);
+            c.k_in        = r.pick(kDims);
+            c.n_inter     = r.pick(kDims);
+            c.has_zero_sc = r.chance(1, 2);
+            c.has_oob_eid = r.chance(1, 3);
+            c.seed        = r.next_u64();
+            return c;
+        },
+        [&](const MoeGroupedCase& c, std::string* why) -> bool { return run_moe_grouped_compare(dev, st, c, why); },
+        [](const MoeGroupedCase& c) {
+            return "T=" + std::to_string(c.num_tokens) + " E=" + std::to_string(c.num_experts) +
+                   " topk=" + std::to_string(c.topk) + " K=" + std::to_string(c.k_in) +
+                   " I=" + std::to_string(c.n_inter) + " zsc=" + std::to_string(c.has_zero_sc ? 1 : 0);
+        });
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -726,8 +1139,11 @@ int main(int argc, char** argv) {
     stator::prop::print_banner("prop_nc_prefill", cfg);
     bool ok = true;
     ok      = test_unit_edge_cases(*dev, *st) && ok;
+    ok      = test_mxf8f6f4_mma_oracle(*dev, *st) && ok;
+    ok      = prop_mxf8f6f4_mma_probe(*dev, *st, cfg) && ok;
     ok      = prop_dsa_mqa_prefill_mma(*dev, *st, cfg) && ok;
     ok      = prop_dsa_mqa_long_ctx(*dev, *st, cfg) && ok;
     ok      = prop_gdp_householder_wy(*dev, *st, cfg) && ok;
+    ok      = prop_moe_grouped_mxf8f4(*dev, *st, cfg) && ok;
     return ok ? 0 : 1;
 }

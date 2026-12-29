@@ -1933,21 +1933,31 @@ void test_moe_kernels(CudaDevice& dev, CudaStream& st) {
         report(m_simt.nonfinite == 0 && m_simt.rel_l2 < 5e-3,
                "nc_mxfp4_moe_forward vs FP64 (rel_l2=%.3e max_ulp=%d)", m_simt.rel_l2, m_simt.max_ulp);
 
-        // Grouped MMA prefill on T=64, E=16, topk=4, k_in=128, n_inter=128 vs SIMT
+        // Grouped MMA prefill on T=64, E=16, topk=4, k_in=128, n_inter=128 vs SIMT (both BF16 and sm_121a mxf8f6f4)
         REQUIRE_OK(nc_mxfp4_moe_forward(st, dx.view(), dw1p.view(), dw1s.view(), dw2p.view(), dw2s.view(), dids.view(),
                                         dwts.view(), dws_simt.view(), dout_simt.view(), T_grp, E, topk, k_in, n_inter,
                                         clamp));
         REQUIRE_OK(nc_mxfp4_moe_forward_grouped(st, dx.view(), dw1p.view(), dw1s.view(), dw2p.view(), dw2s.view(),
                                                 dids.view(), dwts.view(), dws_grp.view(), dout_grp.view(), T_grp, E,
-                                                topk, k_in, n_inter, clamp));
-        std::vector<uint16_t> got_simt_64, got_grp_64;
+                                                topk, k_in, n_inter, clamp, /*allow_mxf8f4=*/false));
+        std::vector<uint16_t> got_simt_64, got_grp_bf16, got_grp_mxf8;
         REQUIRE_OK(dout_simt.download(st, &got_simt_64, size_t(T_grp) * k_in));
-        REQUIRE_OK(dout_grp.download(st, &got_grp_64, size_t(T_grp) * k_in));
+        REQUIRE_OK(dout_grp.download(st, &got_grp_bf16, size_t(T_grp) * k_in));
         std::vector<double> simt_d(got_simt_64.size());
         for (size_t i = 0; i < got_simt_64.size(); ++i) simt_d[i] = bf2d(got_simt_64[i]);
-        const Metrics m_grp = cmp_bf16_vs_d(got_grp_64, simt_d);
-        report(m_grp.nonfinite == 0 && m_grp.rel_l2 < 1e-2,
-               "nc_mxfp4_moe_forward_grouped (T=64) vs SIMT (rel_l2=%.3e max_abs=%.3e)", m_grp.rel_l2, m_grp.max_abs);
+        const Metrics m_grp_bf16 = cmp_bf16_vs_d(got_grp_bf16, simt_d);
+        report(m_grp_bf16.nonfinite == 0 && m_grp_bf16.rel_l2 < 1e-2,
+               "nc_mxfp4_moe_forward_grouped BF16 (T=64) vs SIMT (rel_l2=%.3e max_abs=%.3e)",
+               m_grp_bf16.rel_l2, m_grp_bf16.max_abs);
+
+        REQUIRE_OK(nc_mxfp4_moe_forward_grouped(st, dx.view(), dw1p.view(), dw1s.view(), dw2p.view(), dw2s.view(),
+                                                dids.view(), dwts.view(), dws_grp.view(), dout_grp.view(), T_grp, E,
+                                                topk, k_in, n_inter, clamp, /*allow_mxf8f4=*/true));
+        REQUIRE_OK(dout_grp.download(st, &got_grp_mxf8, size_t(T_grp) * k_in));
+        const Metrics m_grp_mxf8 = cmp_bf16_vs_d(got_grp_mxf8, simt_d);
+        report(m_grp_mxf8.nonfinite == 0 && m_grp_mxf8.rel_l2 < 6e-2,
+               "nc_mxfp4_moe_forward_grouped mxf8f6f4 (T=64) vs SIMT (rel_l2=%.3e max_abs=%.3e)",
+               m_grp_mxf8.rel_l2, m_grp_mxf8.max_abs);
     }
 }
 
@@ -2429,6 +2439,193 @@ void test_gemm_lt(CudaDevice& dev, CudaStream& st) {
            m_acc.rel_l2);
 }
 
+// =====================================================================================================================
+// 9. Exact ReLU^2 Activation-Sparse Stage-2 W2 & Speculative Prefix Early-Rejection `lm_head`
+// =====================================================================================================================
+void test_sparse_w2_and_early_reject(CudaDevice& dev, CudaStream& st) {
+    std::printf("\n[9] Exact ReLU^2 Sparse-W2 (0-bit == dense incl. -0.0f / UE8M0=255) & Early-Reject lm_head\n");
+    TestRng rng(9009);
+
+    // 9a. Sparse-W2 0-bit identity across T in {1, 4, 33}, ~85% block sparsity + -0.0f + UE8M0=255 NaN blocks
+    for (uint32_t T : {1u, 4u, 33u}) {
+        const uint32_t       E = 8u, topk = 3u, K = 128u, I = 128u;
+        std::vector<uint8_t> w1p, w1s, w2p, w2s;
+        std::vector<double>  w1d, w2d;
+        rand_mxfp4(rng, uint64_t(E) * I, K, &w1p, &w1s, &w1d);
+        rand_mxfp4(rng, uint64_t(E) * K, I, &w2p, &w2s, &w2d);
+
+        std::vector<uint16_t> x(size_t(T) * K);
+        for (size_t i = 0; i < x.size(); ++i) x[i] = f2bf(rng.unif(0.2f, 1.0f));
+
+        // Force blocks 1, 2, 3 of W1 negative (75% zero blocks after clamped_relu2), block 0 positive.
+        for (uint32_t e = 0u; e < E; ++e) {
+            for (uint32_t blk = 1u; blk < I / 32u; ++blk) {
+                for (uint32_t r = 0u; r < 32u; ++r) {
+                    const size_t off = (size_t(e) * I + blk * 32u + r) * (K / 2u);
+                    for (uint32_t c = 0u; c < K / 2u; ++c) w1p[off + c] |= 0x88u;
+                }
+            }
+            for (uint32_t r = 0u; r < K; ++r) {
+                const size_t p_off = (size_t(e) * K + r) * (I / 2u);
+                const size_t s_off = (size_t(e) * K + r) * (I / 32u);
+                if (r == 0u) {
+                    // Block 0 produces -0.0f; skipped blocks 1..3 must execute __fadd_rn(-0.0f, 0.0f) -> +0.0f!
+                    for (uint32_t j = 0u; j < 16u; ++j) w2p[p_off + j] = 0x88u;
+                    w2s[s_off] = 127u;
+                } else if (r == 1u) {
+                    // Inactive block 2 has UE8M0 = 255 -> 0 * inf = NaN must be preserved bit-for-bit!
+                    w2s[s_off + 2u] = 255u;
+                } else if (r == 2u) {
+                    w2s[s_off + 1u] = 0u;
+                }
+            }
+        }
+
+        std::vector<int32_t> ids(size_t(T) * topk);
+        std::vector<float>   wts(size_t(T) * topk);
+        for (uint32_t t = 0u; t < T; ++t) {
+            for (uint32_t k = 0u; k < topk; ++k) {
+                ids[size_t(t) * topk + k] = static_cast<int32_t>((t + k) % 4u);
+                wts[size_t(t) * topk + k] = 0.5f + 0.25f * float(k);
+            }
+        }
+
+        DevBuf dx, dw1p, dw1s, dw2p, dw2s, dids, dwts, dws, dded, do0, do1;
+        REQUIRE_OK(dx.upload(dev, st, x));
+        REQUIRE_OK(dw1p.upload(dev, st, w1p));
+        REQUIRE_OK(dw1s.upload(dev, st, w1s));
+        REQUIRE_OK(dw2p.upload(dev, st, w2p));
+        REQUIRE_OK(dw2s.upload(dev, st, w2s));
+        REQUIRE_OK(dids.upload(dev, st, ids));
+        REQUIRE_OK(dwts.upload(dev, st, wts));
+        REQUIRE_OK(dws.alloc(dev, nc_mxfp4_moe_workspace_bytes(T, topk, I, K)));
+        REQUIRE_OK(do0.alloc_sentinel(dev, st, uint64_t(T) * K * 2u, 0xCC));
+        REQUIRE_OK(do1.alloc_sentinel(dev, st, uint64_t(T) * K * 2u, 0x33));
+
+        REQUIRE_OK(nc_mxfp4_moe_forward(st, dx.view(), dw1p.view(), dw1s.view(), dw2p.view(), dw2s.view(), dids.view(),
+                                        dwts.view(), dws.view(), do0.view(), T, E, topk, K, I, 16.0f, false));
+        nc_set_moe_sparse_w2_override_for_test(1);
+        const Status s1 = nc_mxfp4_moe_forward(st, dx.view(), dw1p.view(), dw1s.view(), dw2p.view(), dw2s.view(),
+                                               dids.view(), dwts.view(), dws.view(), do1.view(), T, E, topk, K, I,
+                                               16.0f, true);
+        nc_set_moe_sparse_w2_override_for_test(-1);
+        REQUIRE_OK(s1);
+
+        std::vector<uint16_t> h0, h1;
+        REQUIRE_OK(do0.download(st, &h0, size_t(T) * K));
+        REQUIRE_OK(do1.download(st, &h1, size_t(T) * K));
+        size_t diffs = count_bit_diffs(h0, h1);
+        // Verify row 0 is +0.0f (0x0000, NOT -0.0f 0x8000!) and row 1 is NaN.
+        const bool sign_and_nan_ok = (h1[0] == 0x0000u) && ((h1[1] & 0x7FFFu) > 0x7F80u);
+        if (nc_mxfp4_moe_small_dedup_supported(T, E, topk)) {
+            REQUIRE_OK(dded.alloc(dev, nc_mxfp4_moe_small_dedup_scratch_bytes(T, topk)));
+            DevBuf ddd;
+            REQUIRE_OK(ddd.alloc_sentinel(dev, st, uint64_t(T) * K * 2u, 0xAA));
+            nc_set_moe_dedup_override_for_test(1);
+            nc_set_moe_sparse_w2_override_for_test(1);
+            const Status sdd = nc_mxfp4_moe_small_dedup(st, dx.view(), dw1p.view(), dw1s.view(), dw2p.view(),
+                                                        dw2s.view(), dids.view(), dwts.view(), dws.view(), dded.view(),
+                                                        ddd.view(), T, E, topk, K, I, 16.0f, true);
+            nc_set_moe_sparse_w2_override_for_test(-1);
+            nc_set_moe_dedup_override_for_test(-1);
+            REQUIRE_OK(sdd);
+            std::vector<uint16_t> hdd;
+            REQUIRE_OK(ddd.download(st, &hdd, size_t(T) * K));
+            diffs += count_bit_diffs(h0, hdd);
+        }
+        report(diffs == 0 && sign_and_nan_ok,
+               "sparse_w2 (T=%u) 0-bit == dense incl. -0.0f->+0.0f & UE8M0=255 NaN (diffs=%zu)", T, diffs);
+    }
+
+    // 9b. Speculative Prefix Early-Rejection `lm_head` across BF16, FP8, and INT4-g32 (both legacy & W4 GEMV)
+    for (uint32_t fmt = 0u; fmt < 3u; ++fmt) {
+        const uint32_t        R = 4u, V = 256u, K = 256u;
+        std::vector<uint16_t> w_bf = rand_bf16(rng, size_t(V) * K, -0.3f, 0.3f);
+        std::vector<uint16_t> x_bf = rand_bf16(rng, size_t(R) * K, -0.4f, 0.4f);
+        // Force an exact tie on row 1 between token 10 and token 42 (token 10 must win!).
+        for (uint32_t c = 0u; c < K; ++c) {
+            x_bf[size_t(1u) * K + c] = f2bf(0.5f);
+            w_bf[size_t(10u) * K + c] = f2bf(1.75f);
+            w_bf[size_t(42u) * K + c] = f2bf(1.75f);
+        }
+
+        DevBuf dw_bf, dw_fp8, dsc_fp8, dw_q4, dm_q4, dx, dlog_ref, dids_ref, dvals_ref;
+        REQUIRE_OK(dw_bf.upload(dev, st, w_bf));
+        REQUIRE_OK(dx.upload(dev, st, x_bf));
+        if (fmt == 1u) {
+            REQUIRE_OK(dw_fp8.alloc(dev, uint64_t(V) * K));
+            REQUIRE_OK(dsc_fp8.alloc(dev, uint64_t(V) * 4u));
+            REQUIRE_OK(launch_nc_fp8_quantize_rows(st, dw_bf.view(), dw_fp8.view(), dsc_fp8.view(), V, K));
+        } else if (fmt == 2u) {
+            REQUIRE_OK(dw_q4.alloc(dev, uint64_t(V) * (K / 2u)));
+            REQUIRE_OK(dm_q4.alloc(dev, uint64_t(V) * (K / 32u) * 4u));
+            REQUIRE_OK(launch_nc_int4_quantize_g32(st, dw_bf.view(), dw_q4.view(), dm_q4.view(), V, K));
+        }
+        REQUIRE_OK(dlog_ref.alloc_sentinel(dev, st, uint64_t(R) * V * 4u));
+        REQUIRE_OK(dids_ref.alloc_sentinel(dev, st, uint64_t(R) * 4u));
+        REQUIRE_OK(dvals_ref.alloc_sentinel(dev, st, uint64_t(R) * 4u));
+
+        NcGemvSeg seg{};
+        seg.n       = V;
+        seg.ldc     = V;
+        seg.out_f32 = true;
+        seg.out     = dlog_ref.view();
+        if (fmt == 2u) {
+            seg.w        = dw_q4.view();
+            seg.scale    = dm_q4.view();
+            seg.int4_g32 = true;
+        } else if (fmt == 1u) {
+            seg.w     = dw_fp8.view();
+            seg.scale = dsc_fp8.view();
+            seg.fp8   = true;
+        } else {
+            seg.w = dw_bf.view();
+        }
+        REQUIRE_OK(launch_nc_gemv(st, dx.view(), R, K, &seg, 1u));
+        REQUIRE_OK(launch_nc_argmax_f32(st, dlog_ref.view(), R, V, V, dids_ref.view(), dvals_ref.view()));
+        std::vector<int32_t> ref_ids;
+        std::vector<float>   ref_vals;
+        REQUIRE_OK(dids_ref.download(st, &ref_ids, R));
+        REQUIRE_OK(dvals_ref.download(st, &ref_vals, R));
+
+        // Row 0 matches true winner; row 1 drafts 42 while seed has tied lower-ID 10 -> must early-reject at row 1
+        // (`active_rows == 2`)!
+        const std::vector<int32_t> drafts = {ref_ids[0], 42, ref_ids[2]};
+        const std::vector<int32_t> seeds  = {0, 1, 10, 15, 99};
+        DevBuf                     ddrafts, dseeds, dact, dlog_er, dids_er, dvals_er;
+        REQUIRE_OK(ddrafts.upload(dev, st, drafts));
+        REQUIRE_OK(dseeds.upload(dev, st, seeds));
+        REQUIRE_OK(dact.alloc_sentinel(dev, st, 16u));
+        REQUIRE_OK(dlog_er.alloc_sentinel(dev, st, uint64_t(R) * V * 4u));
+        REQUIRE_OK(dids_er.alloc_sentinel(dev, st, uint64_t(R) * 4u));
+        REQUIRE_OK(dvals_er.alloc_sentinel(dev, st, uint64_t(R) * 4u));
+
+        for (int w4_mode : {0, 1}) {
+            nc_set_gemv_w4_override_for_test(w4_mode);
+            NcGemvSeg seg_er = seg;
+            seg_er.out       = dlog_er.view();
+            const BufferView act_v = dact.view(0u, 4u);
+            REQUIRE_OK(launch_nc_lmhead_early_reject_seed(st, dx.view(), seg_er, ddrafts.view(), dseeds.view(),
+                                                          static_cast<uint32_t>(seeds.size()), act_v, R, K));
+            REQUIRE_OK(launch_nc_gemv(st, dx.view(), R, K, &seg_er, 1u, act_v));
+            REQUIRE_OK(launch_nc_argmax_f32(st, dlog_er.view(), R, V, V, dids_er.view(), dvals_er.view(), act_v));
+            nc_set_gemv_w4_override_for_test(-1);
+
+            std::vector<uint32_t> h_act;
+            std::vector<int32_t>  er_ids;
+            std::vector<float>    er_vals;
+            REQUIRE_OK(dact.download(st, &h_act, 1u));
+            REQUIRE_OK(dids_er.download(st, &er_ids, R));
+            REQUIRE_OK(dvals_er.download(st, &er_vals, R));
+            const bool ok = (h_act[0] == 2u) && (er_ids[0] == ref_ids[0]) && (er_ids[1] == 10) && (er_ids[2] == -1) &&
+                            (er_ids[3] == -1) && (f2u(er_vals[0]) == f2u(ref_vals[0])) &&
+                            (f2u(er_vals[1]) == f2u(ref_vals[1]));
+            report(ok, "early_reject_lmhead (fmt=%u w4=%d) tie-reject@row1 active=%u ids=[%d,%d,%d,%d]", fmt, w4_mode,
+                   h_act[0], er_ids[0], er_ids[1], er_ids[2], er_ids[3]);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2462,6 +2659,7 @@ int main() {
     test_dsa_kernels(*dev, *st);
     test_mtp_kernels(*dev, *st);
     test_gemm_lt(*dev, *st);
+    test_sparse_w2_and_early_reject(*dev, *st);
 
     std::printf("\n=== test_nc_kernels: %d checks, %d failures ===\n", g_checks, g_failures);
     return g_failures ? 1 : 0;

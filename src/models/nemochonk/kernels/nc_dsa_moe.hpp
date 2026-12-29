@@ -105,12 +105,20 @@ inline constexpr uint64_t nc_mxfp4_moe_small_dedup_scratch_bytes(uint32_t max_to
 }
 
 // Rollback env knobs (latched once on first call; test override wins: -1 = env/default, 0 = off, other = on):
-//   STATOR_NO_NC_MQA_SPLITK=1 -> disables split-K decode MQA (falls back to single-pass `nc_dsa_sparse_mqa`)
-//   STATOR_NO_NC_MOE_DEDUP=1  -> disables small-M dedup MoE (falls back to `nc_mxfp4_moe_forward`)
+//   STATOR_NO_NC_MQA_SPLITK=1  -> disables split-K decode MQA (falls back to single-pass `nc_dsa_sparse_mqa`)
+//   STATOR_NO_NC_MOE_DEDUP=1   -> disables small-M dedup MoE (falls back to `nc_mxfp4_moe_forward`)
+//   STATOR_NO_NC_MOE_MXF8F4=1  -> disables native sm_121a `mxf8f6f4` (`e4m3 x e2m1`, `m16n8k32`, `UE8M0`) grouped MoE
+//                                 prefill (falls back to BF16 `m16n8k16` grouped MMA)
+//   STATOR_NO_NC_SPARSE_W2=1   -> disables exact ReLU^2 activation-sparse Stage-2 W2 zero-block skip
 bool nc_mqa_splitk_enabled() noexcept;
 void nc_set_mqa_splitk_override_for_test(int mode) noexcept;
 bool nc_moe_dedup_enabled() noexcept;
 void nc_set_moe_dedup_override_for_test(int mode) noexcept;
+bool nc_moe_mxf8f4_enabled() noexcept;
+void nc_set_moe_mxf8f4_override_for_test(int mode) noexcept;
+bool nc_moe_mxf8f4_device_supported() noexcept;
+bool nc_moe_sparse_w2_enabled() noexcept;
+void nc_set_moe_sparse_w2_override_for_test(int mode) noexcept;
 
 // out[i] = bf16(pow(max(0.0f, clamp_scale * tanhf(f32(in[i]) / clamp_scale)), 2))   (clamp_scale > 0, finite)
 Status nc_clamped_relu2_bf16(CudaStream& stream, BufferView in_bf16, BufferView out_bf16, uint64_t num_elems,
@@ -144,7 +152,7 @@ Status nc_mxfp4_moe_forward(CudaStream& stream, BufferView x_bf16, BufferView w1
                             BufferView w2_packed_u8, BufferView w2_scale_u8, BufferView topk_ids_i32,
                             BufferView topk_weights_f32, BufferView workspace_f32, BufferView out_bf16,
                             uint32_t num_tokens, uint32_t num_experts, uint32_t topk, uint32_t k_in,
-                            uint32_t n_inter_local, float clamp_scale);
+                            uint32_t n_inter_local, float clamp_scale, bool allow_sparse_w2 = true);
 
 // Small-M (`2 <= T <= 32`) expert-deduplicated MXFP4 decode MoE: 0-bit identical to `nc_mxfp4_moe_forward`,
 // CudaGraph-capturable (zero host sync). Falls back cleanly to `nc_mxfp4_moe_forward` when disabled by
@@ -153,18 +161,38 @@ Status nc_mxfp4_moe_small_dedup(CudaStream& stream, BufferView x_bf16, BufferVie
                                 BufferView w2_packed_u8, BufferView w2_scale_u8, BufferView topk_ids_i32,
                                 BufferView topk_weights_f32, BufferView workspace_f32, BufferView dedup_scratch_u8,
                                 BufferView out_bf16, uint32_t num_tokens, uint32_t num_experts, uint32_t topk,
-                                uint32_t k_in, uint32_t n_inter_local, float clamp_scale);
+                                uint32_t k_in, uint32_t n_inter_local, float clamp_scale, bool allow_sparse_w2 = true);
 
 // Grouped-expert MXFP4 MoE prefill (`nc_prefill_mma.cu`, fast-math TU, zero tcgen05/TMEM).
-// On-device 512-thread bucketing + tile table + grouped `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`
-// stage 1 & exact hi+lo BF16-split stage 2 + k-ascending FP32 reduce. Zero host sync (CudaGraph-capturable).
+// On sm_120+ (`sm_121a` GB10), dispatches native block-scaled `mxf8f6f4` (`e4m3 x e2m1`, `m16n8k32`, `UE8M0`)
+// when `allow_mxf8f4 && nc_moe_mxf8f4_enabled()`, with instant rollback (`STATOR_NO_NC_MOE_MXF8F4=1` or `< sm_120`)
+// to grouped `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`. Zero host sync (CudaGraph-capturable).
 // workspace_u8 >= nc_mxfp4_moe_grouped_workspace_bytes(T, topk, n_inter_local, k_in, E) (256 B aligned).
 // Requires `nc_mxfp4_moe_grouped_supported(E, k_in, n_inter_local)`.
 Status nc_mxfp4_moe_forward_grouped(CudaStream& stream, BufferView x_bf16, BufferView w1_packed_u8,
                                     BufferView w1_scale_u8, BufferView w2_packed_u8, BufferView w2_scale_u8,
                                     BufferView topk_ids_i32, BufferView topk_weights_f32, BufferView workspace_u8,
                                     BufferView out_bf16, uint32_t num_tokens, uint32_t num_experts, uint32_t topk,
-                                    uint32_t k_in, uint32_t n_inter_local, float clamp_scale);
+                                    uint32_t k_in, uint32_t n_inter_local, float clamp_scale,
+                                    bool allow_mxf8f4 = true);
+
+// Isolated single-warp micro-kernel probe for Blackwell `sm_121a` native block-scaled MMA:
+//   `mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0`
+// Per case `c < n_cases`:
+//   a_frags_u32: [n_cases, 32, 4] U32 (4 registers per lane: standard m16k32 E4M3 layout)
+//   b_frags_u32: [n_cases, 32, 2] U32 (2 registers per lane: n8k32 E2M1 in 8-bit [5:2] containers)
+//   sa_u32     : [n_cases, 32]    U32 (per-lane UE8M0 scale_a register; byte 0 used for bidA=0, tidA=0)
+//   sb_u32     : [n_cases, 32]    U32 (per-lane UE8M0 scale_b register; byte 0 used for bidB=0, tidB=0)
+//   c_frags_f32: optional [n_cases, 32, 4] F32 initial accumulator (invalid => 0.0f)
+//   d_frags_f32: [n_cases, 32, 4] F32 output accumulator per lane
+// Returns Status::Err(ErrorCode::Unsupported) on devices with compute capability < 12.0.
+Status nc_mxf8f6f4_mma_probe(CudaStream& stream, BufferView a_frags_u32, BufferView b_frags_u32, BufferView sa_u32,
+                             BufferView sb_u32, BufferView c_frags_f32, BufferView d_frags_f32, uint32_t n_cases);
+
+// Runs a one-time non-symmetric `[16, 32] x [8, 32]` micro-oracle verification of `mxf8f6f4` `m16n8k32` (`e4m3 x e2m1`
+// with 16 distinct row `UE8M0` scales and 8 distinct col `UE8M0` scales) against exact host FP32 arithmetic.
+// Safe to call at engine initialization (outside CUDA Graph capture); returns false on `< sm_120` or any mismatch.
+bool nc_verify_mxf8f6f4_device_once(CudaDevice& dev, CudaStream& stream) noexcept;
 
 // Paged DSA KV + indexer K write.
 // BF16 mode (scale views invalid): k_slab / v_slab [num_pages][page_tokens][kv_head_dim] BF16 (1 kv head);

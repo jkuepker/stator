@@ -116,8 +116,25 @@ struct NcGemvSeg {
 // Requires 1 <= M <= 16, K % 16 == 0 (K % 32 == 0 for INT4-g32), 1 <= nseg <= kNcGemvMaxSegs; x / w 16 B aligned,
 // scale 4 B aligned, out 2 B (BF16) / 4 B (F32). The launch x may be invalid when every segment brings its own.
 // Segments may mix BF16, FP8, and INT4-g32 formats (partitioned on host into up to 3 homogeneous launches).
+// Optional `active_rows_u32` (4 B aligned U32[1] on device): when valid, rows `m >= *active_rows_u32` are skipped on
+// device (0-bit identical on surviving rows `0 .. min(M, *active_rows_u32) - 1`, 100% CUDA-Graph capturable).
 Status launch_nc_gemv(CudaStream& stream, BufferView x_bf16, uint32_t M, uint32_t K, const NcGemvSeg* segs,
-                      uint32_t nseg);
+                      uint32_t nseg, BufferView active_rows_u32 = {});
+
+// ============================================================================
+// 2b. CUDA-Graph-Safe Speculative Prefix Early-Rejection lm_head Seed Kernel
+// ============================================================================
+inline constexpr uint32_t kNcEarlyRejectMaxSeeds = 64u;
+
+// Evaluates `draft_ids_i32[0 .. R - 2]` and up to `num_seeds <= 64` seed token IDs (`seed_ids_i32`, plus token 0)
+// against `x_bf16[0 .. R - 2, K]` using the EXACT `launch_nc_gemv` row dot arithmetic (INT4-g32 / FP8 / BF16 from
+// `lm_seg`), finds the earliest row `m* < R - 1` where any seed token strictly beats `draft_ids_i32[m*]` under
+// greedy argmax order (value desc, lowest token ID wins ties, NaN -> -inf), and writes `active_rows = m* + 1`
+// (`1 <= active_rows <= R`, or `R` if no draft row is rejected by the seeds) to `out_active_rows_u32` (`U32[1]`).
+// Zero host sync, 0 B extra weight VRAM, 100% CUDA-Graph capturable, 100% 0-bit greedy equivalence.
+Status launch_nc_lmhead_early_reject_seed(CudaStream& stream, BufferView x_bf16, const NcGemvSeg& lm_seg,
+                                          BufferView draft_ids_i32, BufferView seed_ids_i32, uint32_t num_seeds,
+                                          BufferView out_active_rows_u32, uint32_t R, uint32_t K);
 
 // Rollback & tuning knobs for the streamed software-pipelined GEMV variant (default on; STATOR_NO_NC_GEMV_W4=1
 // switches to the unpipelined legacy variant; 0-bit-diff by construction). Test overrides: -1 = env/default.
@@ -139,9 +156,10 @@ Status launch_nc_add_bf16(CudaStream& stream, BufferView a_bf16, BufferView b_bf
 // ============================================================================
 // Per row r < rows of logits_f32 [rows, ld] (first `cols` entries): (id, value) of the maximum with NaN treated as
 // -inf and the LOWEST index winning ties (an all -inf / NaN row returns id 0, value -inf). out_ids I32 [rows],
-// out_vals F32 [rows]. One 512-thread block per row.
+// out_vals F32 [rows]. One 512-thread block per row. When optional `active_rows_u32` (U32[1] on device) is valid,
+// blocks `r >= *active_rows_u32` early-exit immediately after writing `(0, -inf)`.
 Status launch_nc_argmax_f32(CudaStream& stream, BufferView logits_f32, uint32_t rows, uint32_t cols, uint32_t ld,
-                            BufferView out_ids_i32, BufferView out_vals_f32);
+                            BufferView out_ids_i32, BufferView out_vals_f32, BufferView active_rows_u32 = {});
 
 // ============================================================================
 // 5. Device-side MTP draft chaining

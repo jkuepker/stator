@@ -436,13 +436,42 @@ __global__ void nc_mxfp4_moe_s1_kernel(const uint16_t* __restrict__ x, const uin
 }
 
 template <uint32_t kLPR>
+__device__ __forceinline__ float nc_mx_row_dot_s2(const uint4* __restrict__ wr, const uint8_t* __restrict__ sr,
+                                                  const float4* xs, uint32_t C, uint32_t g, bool live, uint32_t m0,
+                                                  uint32_t m1, uint32_t m2, uint32_t m3) {
+    float acc = 0.0f;
+    if (live) {
+        for (uint32_t c = g; c < C; c += kLPR) {
+            const uint32_t wi    = c >> 5;
+            const uint32_t mword = (wi == 0u) ? m0 : ((wi == 1u) ? m1 : ((wi == 2u) ? m2 : m3));
+            if (((mword >> (c & 31u)) & 1u) == 0u) {
+                const uint8_t sc_u8 = sr[c];
+                if (sc_u8 != 255u) {
+                    acc = __fadd_rn(acc, 0.0f);
+                    continue;
+                }
+            }
+            const uint4 u  = wr[c];
+            const float sc = nc_ue8m0(sr[c]);
+            acc            = fmaf(nc_dot32_e2m1(u, xs + kMoeXsChunk * c), sc, acc);
+        }
+    }
+#pragma unroll
+    for (uint32_t m = kLPR >> 1; m >= 1u; m >>= 1u) {
+        acc = __fadd_rn(acc, nc_xor_f(acc, m));
+    }
+    return acc;
+}
+
+template <uint32_t kLPR>
 __launch_bounds__(kMoeThreads)
 __global__ void nc_mxfp4_moe_s2_kernel(const float* __restrict__ inter, const uint4* __restrict__ w2,
                                        const uint8_t* __restrict__ s2, const int32_t* __restrict__ ids,
                                        float* __restrict__ part, uint32_t P, uint32_t E, uint32_t k_in,
-                                       uint32_t n_inter, uint32_t row_tiles) {
+                                       uint32_t n_inter, uint32_t row_tiles, uint32_t sparse_w2) {
     constexpr uint32_t kRP = kWarp / kLPR;
-    __shared__ float4  s_x[kMoeXsF4];
+    __shared__ float4   s_x[kMoeXsF4];
+    __shared__ uint32_t s_act_w[4][kMoeWarps];
 
     const uint32_t p = blockIdx.x / row_tiles;
     if (p >= P) return; // block-uniform
@@ -455,14 +484,42 @@ __global__ void nc_mxfp4_moe_s2_kernel(const float* __restrict__ inter, const ui
     const uint32_t g    = lane - q * kLPR;
     const uint32_t row  = tile * (kMoeWarps * kRP) + wid * kRP + q;
 
-    const float4* src = reinterpret_cast<const float4*>(inter + uint64_t(p) * n_inter);
-    for (uint32_t i = threadIdx.x; i < n_inter / 4u; i += kMoeThreads) s_x[nc_xs4(i)] = src[i];
+    const float4*  src  = reinterpret_cast<const float4*>(inter + uint64_t(p) * n_inter);
+    const uint32_t n_f4 = n_inter / 4u;
+#pragma unroll
+    for (uint32_t wi = 0u; wi < 4u; ++wi) {
+        const uint32_t i  = wi * kMoeThreads + threadIdx.x;
+        uint32_t       nz = 0u;
+        if (i < n_f4) {
+            const float4 v = src[i];
+            s_x[nc_xs4(i)] = v;
+            nz             = __float_as_uint(v.x) | __float_as_uint(v.y) | __float_as_uint(v.z) | __float_as_uint(v.w);
+        }
+        const uint32_t bmask = __ballot_sync(kFullMask, nz != 0u);
+        if (lane == 0u) {
+            const uint32_t w4 = ((bmask & 0x000000FFu) ? 1u : 0u) | ((bmask & 0x0000FF00u) ? 2u : 0u) |
+                                ((bmask & 0x00FF0000u) ? 4u : 0u) | ((bmask & 0xFF000000u) ? 8u : 0u);
+            s_act_w[wi][wid] = w4 << (wid * 4u);
+        }
+    }
     __syncthreads();
+
+    uint32_t m0 = 0xFFFFFFFFu, m1 = 0xFFFFFFFFu, m2 = 0xFFFFFFFFu, m3 = 0xFFFFFFFFu;
+    if (sparse_w2 != 0u) {
+        m0 = s_act_w[0][0] | s_act_w[0][1] | s_act_w[0][2] | s_act_w[0][3] |
+             s_act_w[0][4] | s_act_w[0][5] | s_act_w[0][6] | s_act_w[0][7];
+        m1 = s_act_w[1][0] | s_act_w[1][1] | s_act_w[1][2] | s_act_w[1][3] |
+             s_act_w[1][4] | s_act_w[1][5] | s_act_w[1][6] | s_act_w[1][7];
+        m2 = s_act_w[2][0] | s_act_w[2][1] | s_act_w[2][2] | s_act_w[2][3] |
+             s_act_w[2][4] | s_act_w[2][5] | s_act_w[2][6] | s_act_w[2][7];
+        m3 = s_act_w[3][0] | s_act_w[3][1] | s_act_w[3][2] | s_act_w[3][3] |
+             s_act_w[3][4] | s_act_w[3][5] | s_act_w[3][6] | s_act_w[3][7];
+    }
 
     const uint32_t C     = n_inter / 32u;
     const bool     live  = row < k_in;
     const uint64_t rbase = uint64_t(static_cast<uint32_t>(eid)) * k_in + (live ? row : 0u);
-    const float    v     = nc_mx_row_dot<kLPR>(w2 + rbase * C, s2 + rbase * C, s_x, C, g, live);
+    const float    v     = nc_mx_row_dot_s2<kLPR>(w2 + rbase * C, s2 + rbase * C, s_x, C, g, live, m0, m1, m2, m3);
     if (live && g == 0u) part[uint64_t(p) * k_in + row] = v;
 }
 
@@ -561,11 +618,16 @@ template <uint32_t kLPR, uint32_t kM, bool kIsStage1>
 __device__ __forceinline__ void nc_dedup_run_tile(const void* __restrict__ act, const uint4* __restrict__ wr,
                                                   const uint8_t* __restrict__ sr,
                                                   const uint32_t* __restrict__ pair_list, float* __restrict__ out,
-                                                  float4 (&s_x)[kNcMoeSmallDedupTileM][kDedupWinF4], uint32_t off,
+                                                  float4 (&s_x)[kNcMoeSmallDedupTileM][kDedupWinF4],
+                                                  uint32_t* s_win_act, uint32_t sparse_w2, uint32_t off,
                                                   uint32_t m0, uint32_t topk, uint32_t cols, uint32_t out_stride,
                                                   uint32_t row, uint32_t g, bool live, float clamp_scale) {
     const uint32_t tid = threadIdx.x;
     const uint32_t C   = cols / 32u;
+    if constexpr (kIsStage1) {
+        (void)s_win_act;
+        (void)sparse_w2;
+    }
 
     uint32_t pids[kM];
     uint32_t tids[kM];
@@ -607,21 +669,48 @@ __device__ __forceinline__ void nc_dedup_run_tile(const void* __restrict__ act, 
             }
         } else {
             const float* inter = static_cast<const float*>(act);
+            uint32_t     nz    = 0u;
             if (tid < win_f4) {
                 const uint32_t lds_i = nc_xs4(tid);
                 const uint32_t i4    = c0 * 8u + tid;
 #pragma unroll
                 for (uint32_t m = 0u; m < kM; ++m) {
-                    const float4* src = reinterpret_cast<const float4*>(inter + uint64_t(pids[m]) * cols);
-                    s_x[m][lds_i]     = src[i4];
+                    const float4 v = reinterpret_cast<const float4*>(inter + uint64_t(pids[m]) * cols)[i4];
+                    s_x[m][lds_i]  = v;
+                    nz |= __float_as_uint(v.x) | __float_as_uint(v.y) | __float_as_uint(v.z) | __float_as_uint(v.w);
                 }
+            }
+            const uint32_t bmask = __ballot_sync(kFullMask, nz != 0u);
+            if ((tid & 31u) == 0u) {
+                const uint32_t wid = tid >> 5;
+                const uint32_t w4  = ((bmask & 0x000000FFu) ? 1u : 0u) | ((bmask & 0x0000FF00u) ? 2u : 0u) |
+                                     ((bmask & 0x00FF0000u) ? 4u : 0u) | ((bmask & 0xFF000000u) ? 8u : 0u);
+                s_win_act[wid] = w4 << (wid * 4u);
             }
         }
         __syncthreads();
 
+        uint32_t win_mask = 0xFFFFFFFFu;
+        if constexpr (!kIsStage1) {
+            if (sparse_w2 != 0u) {
+                win_mask = s_win_act[0] | s_win_act[1] | s_win_act[2] | s_win_act[3] |
+                           s_win_act[4] | s_win_act[5] | s_win_act[6] | s_win_act[7];
+            }
+        }
+
         if (live) {
             for (uint32_t cw = g; cw < win_c; cw += kLPR) {
-                const uint32_t c  = c0 + cw;
+                const uint32_t c = c0 + cw;
+                if constexpr (!kIsStage1) {
+                    if (((win_mask >> cw) & 1u) == 0u) {
+                        const uint8_t sc_u8 = sr[c];
+                        if (sc_u8 != 255u) {
+#pragma unroll
+                            for (uint32_t m = 0u; m < kM; ++m) acc[m] = __fadd_rn(acc[m], 0.0f);
+                            continue;
+                        }
+                    }
+                }
                 const uint4    u  = wr[c];
                 const float    sc = nc_ue8m0(sr[c]);
                 const uint32_t xo = kMoeXsChunk * cw;
@@ -702,31 +791,32 @@ __global__ void nc_mxfp4_moe_dedup_s1_kernel(
         if (m0 > 0u) __syncthreads();
         const uint32_t rem = cnt - m0;
         if (rem >= 4u) {
-            nc_dedup_run_tile<kLPR, 4u, true>(x, wr, sr, pair_list, inter, s_x, off, m0, topk, k_in, n_inter, row, g,
-                                              live, clamp_scale);
+            nc_dedup_run_tile<kLPR, 4u, true>(x, wr, sr, pair_list, inter, s_x, nullptr, 0u, off, m0, topk, k_in,
+                                              n_inter, row, g, live, clamp_scale);
         } else if (rem == 3u) {
-            nc_dedup_run_tile<kLPR, 3u, true>(x, wr, sr, pair_list, inter, s_x, off, m0, topk, k_in, n_inter, row, g,
-                                              live, clamp_scale);
+            nc_dedup_run_tile<kLPR, 3u, true>(x, wr, sr, pair_list, inter, s_x, nullptr, 0u, off, m0, topk, k_in,
+                                              n_inter, row, g, live, clamp_scale);
         } else if (rem == 2u) {
-            nc_dedup_run_tile<kLPR, 2u, true>(x, wr, sr, pair_list, inter, s_x, off, m0, topk, k_in, n_inter, row, g,
-                                              live, clamp_scale);
+            nc_dedup_run_tile<kLPR, 2u, true>(x, wr, sr, pair_list, inter, s_x, nullptr, 0u, off, m0, topk, k_in,
+                                              n_inter, row, g, live, clamp_scale);
         } else {
-            nc_dedup_run_tile<kLPR, 1u, true>(x, wr, sr, pair_list, inter, s_x, off, m0, topk, k_in, n_inter, row, g,
-                                              live, clamp_scale);
+            nc_dedup_run_tile<kLPR, 1u, true>(x, wr, sr, pair_list, inter, s_x, nullptr, 0u, off, m0, topk, k_in,
+                                              n_inter, row, g, live, clamp_scale);
         }
     }
 }
 
 template <uint32_t kLPR>
-__launch_bounds__(kMoeThreads)
+__launch_bounds__(kMoeThreads, 2)
 __global__ void nc_mxfp4_moe_dedup_s2_kernel(
     const float* __restrict__ inter, const uint4* __restrict__ w2, const uint8_t* __restrict__ s2,
     const uint32_t* __restrict__ unique_eid, const uint32_t* __restrict__ bucket_off,
     const uint32_t* __restrict__ bucket_cnt, const uint32_t* __restrict__ pair_list,
     const uint32_t* __restrict__ d_u_count, float* __restrict__ part, uint32_t max_u, uint32_t k_in, uint32_t n_inter,
-    uint32_t row_tiles) {
+    uint32_t row_tiles, uint32_t sparse_w2) {
     constexpr uint32_t kRP = kWarp / kLPR;
-    __shared__ float4  s_x[kNcMoeSmallDedupTileM][kDedupWinF4];
+    __shared__ float4   s_x[kNcMoeSmallDedupTileM][kDedupWinF4];
+    __shared__ uint32_t s_win_act[kMoeWarps];
 
     const uint32_t u = blockIdx.x / row_tiles;
     if (u >= max_u || u >= d_u_count[0]) return; // block-uniform early exit
@@ -749,17 +839,17 @@ __global__ void nc_mxfp4_moe_dedup_s2_kernel(
         if (m0 > 0u) __syncthreads();
         const uint32_t rem = cnt - m0;
         if (rem >= 4u) {
-            nc_dedup_run_tile<kLPR, 4u, false>(inter, wr, sr, pair_list, part, s_x, off, m0, 0u, n_inter, k_in, row, g,
-                                               live, 0.0f);
+            nc_dedup_run_tile<kLPR, 4u, false>(inter, wr, sr, pair_list, part, s_x, s_win_act, sparse_w2, off, m0, 0u,
+                                               n_inter, k_in, row, g, live, 0.0f);
         } else if (rem == 3u) {
-            nc_dedup_run_tile<kLPR, 3u, false>(inter, wr, sr, pair_list, part, s_x, off, m0, 0u, n_inter, k_in, row, g,
-                                               live, 0.0f);
+            nc_dedup_run_tile<kLPR, 3u, false>(inter, wr, sr, pair_list, part, s_x, s_win_act, sparse_w2, off, m0, 0u,
+                                               n_inter, k_in, row, g, live, 0.0f);
         } else if (rem == 2u) {
-            nc_dedup_run_tile<kLPR, 2u, false>(inter, wr, sr, pair_list, part, s_x, off, m0, 0u, n_inter, k_in, row, g,
-                                               live, 0.0f);
+            nc_dedup_run_tile<kLPR, 2u, false>(inter, wr, sr, pair_list, part, s_x, s_win_act, sparse_w2, off, m0, 0u,
+                                               n_inter, k_in, row, g, live, 0.0f);
         } else {
-            nc_dedup_run_tile<kLPR, 1u, false>(inter, wr, sr, pair_list, part, s_x, off, m0, 0u, n_inter, k_in, row, g,
-                                               live, 0.0f);
+            nc_dedup_run_tile<kLPR, 1u, false>(inter, wr, sr, pair_list, part, s_x, s_win_act, sparse_w2, off, m0, 0u,
+                                               n_inter, k_in, row, g, live, 0.0f);
         }
     }
 }
@@ -1532,6 +1622,7 @@ Status nc_launch_mqa_hg(uint32_t hg, cudaStream_t st, uint32_t T, uint32_t Hq, c
 // Rollback env knobs (STATOR_NO_NC_*=1 disables; default enabled).
 std::atomic<int> g_nc_mqa_splitk_override{-1};
 std::atomic<int> g_nc_moe_dedup_override{-1};
+std::atomic<int> g_nc_moe_sparse_w2_override{-1};
 
 bool nc_env_disables(const char* name) noexcept {
     const char* v = std::getenv(name);
@@ -1545,6 +1636,11 @@ bool nc_mqa_splitk_env() noexcept {
 
 bool nc_moe_dedup_env() noexcept {
     static const bool on = !nc_env_disables("STATOR_NO_NC_MOE_DEDUP");
+    return on;
+}
+
+bool nc_moe_sparse_w2_env() noexcept {
+    static const bool on = !nc_env_disables("STATOR_NO_NC_SPARSE_W2");
     return on;
 }
 
@@ -1675,6 +1771,16 @@ void nc_set_moe_dedup_override_for_test(int mode) noexcept {
     g_nc_moe_dedup_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
 }
 
+bool nc_moe_sparse_w2_enabled() noexcept {
+    const int ov = g_nc_moe_sparse_w2_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    return nc_moe_sparse_w2_env();
+}
+
+void nc_set_moe_sparse_w2_override_for_test(int mode) noexcept {
+    g_nc_moe_sparse_w2_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
 // =====================================================================================================================
 // Public launchers
 // =====================================================================================================================
@@ -1744,7 +1850,7 @@ Status nc_mxfp4_moe_forward(CudaStream& stream, BufferView x_bf16, BufferView w1
                             BufferView w2_packed_u8, BufferView w2_scale_u8, BufferView topk_ids_i32,
                             BufferView topk_weights_f32, BufferView workspace_f32, BufferView out_bf16,
                             uint32_t num_tokens, uint32_t num_experts, uint32_t topk, uint32_t k_in,
-                            uint32_t n_inter_local, float clamp_scale) {
+                            uint32_t n_inter_local, float clamp_scale, bool allow_sparse_w2) {
     constexpr const char* fn = "nc_mxfp4_moe_forward";
     if (num_tokens == 0u) return Status::Ok();
     if (num_experts == 0u || topk == 0u) return nc_bad(fn, "num_experts and topk must be > 0");
@@ -1801,15 +1907,16 @@ Status nc_mxfp4_moe_forward(CudaStream& stream, BufferView x_bf16, BufferView w1
                     xb, w1, s1, id, inter, pp, num_experts, topk, k_in, n_inter_local, tiles, clamp_scale);
             }
         } else {
+            const uint32_t sp_w2 = (allow_sparse_w2 && nc_moe_sparse_w2_enabled()) ? 1u : 0u;
             if (lpr == 32u) {
                 nc_mxfp4_moe_s2_kernel<32u><<<dim3(gx), dim3(kMoeThreads), 0, st>>>(
-                    inter, w2, s2, id, part, pp, num_experts, k_in, n_inter_local, tiles);
+                    inter, w2, s2, id, part, pp, num_experts, k_in, n_inter_local, tiles, sp_w2);
             } else if (lpr == 16u) {
                 nc_mxfp4_moe_s2_kernel<16u><<<dim3(gx), dim3(kMoeThreads), 0, st>>>(
-                    inter, w2, s2, id, part, pp, num_experts, k_in, n_inter_local, tiles);
+                    inter, w2, s2, id, part, pp, num_experts, k_in, n_inter_local, tiles, sp_w2);
             } else {
                 nc_mxfp4_moe_s2_kernel<8u><<<dim3(gx), dim3(kMoeThreads), 0, st>>>(
-                    inter, w2, s2, id, part, pp, num_experts, k_in, n_inter_local, tiles);
+                    inter, w2, s2, id, part, pp, num_experts, k_in, n_inter_local, tiles, sp_w2);
             }
         }
         const Status s = nc_cuda(cudaGetLastError(), stage == 1u ? "nc_mxfp4_moe_forward(stage1)"
@@ -1824,14 +1931,14 @@ Status nc_mxfp4_moe_small_dedup(CudaStream& stream, BufferView x_bf16, BufferVie
                                 BufferView w2_packed_u8, BufferView w2_scale_u8, BufferView topk_ids_i32,
                                 BufferView topk_weights_f32, BufferView workspace_f32, BufferView dedup_scratch_u8,
                                 BufferView out_bf16, uint32_t num_tokens, uint32_t num_experts, uint32_t topk,
-                                uint32_t k_in, uint32_t n_inter_local, float clamp_scale) {
+                                uint32_t k_in, uint32_t n_inter_local, float clamp_scale, bool allow_sparse_w2) {
     constexpr const char* fn = "nc_mxfp4_moe_small_dedup";
     if (num_tokens == 0u) return Status::Ok();
     if (!nc_moe_dedup_enabled() || !nc_mxfp4_moe_small_dedup_supported(num_tokens, num_experts, topk) ||
         !dedup_scratch_u8.valid()) {
         return nc_mxfp4_moe_forward(stream, x_bf16, w1_packed_u8, w1_scale_u8, w2_packed_u8, w2_scale_u8, topk_ids_i32,
                                     topk_weights_f32, workspace_f32, out_bf16, num_tokens, num_experts, topk, k_in,
-                                    n_inter_local, clamp_scale);
+                                    n_inter_local, clamp_scale, allow_sparse_w2);
     }
     if (k_in == 0u || k_in % 32u != 0u || k_in > kNcMoeMaxDim) return nc_bad(fn, "k_in must be a multiple of 32 <= 4096");
     if (n_inter_local == 0u || n_inter_local % 32u != 0u || n_inter_local > kNcMoeMaxDim) {
@@ -1906,18 +2013,19 @@ Status nc_mxfp4_moe_small_dedup(CudaStream& stream, BufferView x_bf16, BufferVie
                     n_inter_local, tiles, clamp_scale);
             }
         } else {
+            const uint32_t sp_w2 = (allow_sparse_w2 && nc_moe_sparse_w2_enabled()) ? 1u : 0u;
             if (lpr == 32u) {
                 nc_mxfp4_moe_dedup_s2_kernel<32u><<<dim3(gx), dim3(kMoeThreads), 0, st>>>(
                     inter, w2, s2, unique_eid, bucket_off, bucket_cnt, pair_list, d_u_count, part, max_u, k_in,
-                    n_inter_local, tiles);
+                    n_inter_local, tiles, sp_w2);
             } else if (lpr == 16u) {
                 nc_mxfp4_moe_dedup_s2_kernel<16u><<<dim3(gx), dim3(kMoeThreads), 0, st>>>(
                     inter, w2, s2, unique_eid, bucket_off, bucket_cnt, pair_list, d_u_count, part, max_u, k_in,
-                    n_inter_local, tiles);
+                    n_inter_local, tiles, sp_w2);
             } else {
                 nc_mxfp4_moe_dedup_s2_kernel<8u><<<dim3(gx), dim3(kMoeThreads), 0, st>>>(
                     inter, w2, s2, unique_eid, bucket_off, bucket_cnt, pair_list, d_u_count, part, max_u, k_in,
-                    n_inter_local, tiles);
+                    n_inter_local, tiles, sp_w2);
             }
         }
         st_err = nc_cuda(cudaGetLastError(), stage == 1u ? "nc_mxfp4_moe_small_dedup(stage1)"

@@ -1804,6 +1804,363 @@ bool prop_lmhead_screen_int4_draft_invariants(CudaDevice& dev, CudaStream& st, c
     return true;
 }
 
+// =====================================================================================================================
+// Property 11: Exact ReLU^2 Activation-Sparse Stage-2 W2 == Dense Stage-2 (100% 0-bit-diff across T=1..32,
+//              0% / ~85% / 100% zero blocks, -0.0f accumulator cancellation, UE8M0 = 0 and UE8M0 = 255 NaN)
+// =====================================================================================================================
+bool prop_sparse_w2_zero_bit_diff(CudaDevice& dev, CudaStream& st, const Config& cfg) {
+    struct In {
+        uint32_t T       = 4u;
+        uint32_t E       = 16u;
+        uint32_t topk    = 4u;
+        uint32_t k_in    = 64u;
+        uint32_t n_inter = 128u;
+        uint32_t regime  = 0u;  // 0=~85% sparse, 1=100% zero, 2=0% zero, 3=UE8M0=255 NaN + -0.0f cancellation
+        uint64_t seed    = 1u;
+    };
+    Config sub = cfg;
+    sub.trials = std::max<uint32_t>(cfg.trials, 48u);
+    return stator::prop::check<In>(
+        "sparse_w2_zero_bit_diff_simt_and_dedup", sub,
+        [](Rng& r) {
+            static const std::vector<uint32_t> kKs = {64u, 128u, 256u};
+            static const std::vector<uint32_t> kIs = {64u, 128u, 256u};
+            static const std::vector<uint32_t> kEs = {4u, 16u, 32u};
+            In                                 in;
+            in.T       = static_cast<uint32_t>(r.range(1u, 32u));
+            in.E       = r.pick(kEs);
+            in.topk    = static_cast<uint32_t>(r.range(1u, std::min<uint32_t>(in.E, 8u)));
+            in.k_in    = r.pick(kKs);
+            in.n_inter = r.pick(kIs);
+            in.regime  = static_cast<uint32_t>(r.below(4u));
+            in.seed    = r.next_u64();
+            return in;
+        },
+        [&](const In& in, std::string* why) -> bool {
+            Rng                  dr(in.seed);
+            std::vector<uint8_t> w1p, w1s, w2p, w2s;
+            rand_mxfp4_raw(dr, uint64_t(in.E) * in.n_inter, in.k_in, &w1p, &w1s);
+            rand_mxfp4_raw(dr, uint64_t(in.E) * in.k_in, in.n_inter, &w2p, &w2s);
+
+            std::vector<uint16_t> x(size_t(in.T) * in.k_in);
+            for (size_t i = 0; i < x.size(); ++i) x[i] = f2bf(unif(dr, 0.25f, 1.25f)); // strictly positive x
+
+            const uint32_t w1_pcols  = in.k_in / 2u;
+            const uint32_t n_iblks   = in.n_inter / 32u;
+            const uint32_t w2_scols  = n_iblks;
+
+            if (in.regime == 1u) {
+                // Force every W1 nibble negative (0x8..0xF -> <= -0.0f) so 100% of clamped_relu2 outputs are +0.0f.
+                for (uint8_t& b : w1p) b = static_cast<uint8_t>(b | 0x88u);
+            } else if (in.regime == 2u) {
+                // Force positive W1 nibbles (0x1..0x7) so 0% of blocks are zero.
+                for (uint8_t& b : w1p) {
+                    const uint8_t lo = std::max<uint8_t>(1u, b & 0x7u);
+                    const uint8_t hi = std::max<uint8_t>(1u, (b >> 4) & 0x7u);
+                    b                = static_cast<uint8_t>(lo | (hi << 4));
+                }
+            } else {
+                // ~85% block sparsity: force ~85% of 32-row W1 blocks negative so whole 32-element inter blocks == 0.
+                for (uint32_t e = 0u; e < in.E; ++e) {
+                    for (uint32_t blk = 0u; blk < n_iblks; ++blk) {
+                        const bool make_zero = (dr.below(100u) < 85u);
+                        for (uint32_t r = 0u; r < 32u; ++r) {
+                            const size_t row_off = (size_t(e) * in.n_inter + blk * 32u + r) * w1_pcols;
+                            for (uint32_t col = 0u; col < w1_pcols; ++col) {
+                                if (make_zero) {
+                                    w1p[row_off + col] |= 0x88u;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (in.regime == 3u) {
+                    // Sprinkle UE8M0 = 0 and UE8M0 = 255 (+inf -> 0 * inf = NaN) into W2 scales, and negative-zero
+                    // nibbles (0x88 = {-0.0, -0.0}) to stress IEEE-754 (-0.0f) + (+0.0f) = +0.0f & NaN propagation!
+                    for (size_t i = 0; i < w2s.size(); ++i) {
+                        if (i % 29u == 0u) w2s[i] = 255u;
+                        else if (i % 17u == 0u) w2s[i] = 0u;
+                    }
+                    for (uint32_t e = 0u; e < in.E; ++e) {
+                        for (uint32_t row = 0u; row < in.k_in; ++row) {
+                            const size_t p_off = (size_t(e) * in.k_in + row) * (in.n_inter / 2u);
+                            const size_t s_off = (size_t(e) * in.k_in + row) * w2_scols;
+                            if ((row & 3u) == 0u) {
+                                // Active block 0 produces -0.0f (-0.0 * pos = -0.0); skipped block > 0 must turn it +0.0f!
+                                for (uint32_t j = 0u; j < 16u; ++j) w2p[p_off + j] = 0x88u;
+                                w2s[s_off] = 127u;
+                            }
+                        }
+                    }
+                }
+            }
+
+            std::vector<int32_t> ids(size_t(in.T) * in.topk);
+            std::vector<float>   wts(size_t(in.T) * in.topk);
+            for (uint32_t t = 0u; t < in.T; ++t) {
+                for (uint32_t k = 0u; k < in.topk; ++k) {
+                    ids[size_t(t) * in.topk + k] = static_cast<int32_t>(dr.below(std::min<uint32_t>(in.E, 6u)));
+                    wts[size_t(t) * in.topk + k] = unif(dr, 0.1f, 1.5f);
+                }
+            }
+
+            DevBuf dx, dw1p, dw1s, dw2p, dw2s, dids, dwts, dws, dded, do_dense, do_sparse;
+            PROP_OK(dx.upload(dev, st, x));
+            PROP_OK(dw1p.upload(dev, st, w1p));
+            PROP_OK(dw1s.upload(dev, st, w1s));
+            PROP_OK(dw2p.upload(dev, st, w2p));
+            PROP_OK(dw2s.upload(dev, st, w2s));
+            PROP_OK(dids.upload(dev, st, ids));
+            PROP_OK(dwts.upload(dev, st, wts));
+            PROP_OK(dws.alloc(dev, nc_mxfp4_moe_workspace_bytes(in.T, in.topk, in.n_inter, in.k_in)));
+            const uint64_t obytes = uint64_t(in.T) * in.k_in * 2u;
+            PROP_OK(do_dense.alloc_fill(dev, st, obytes, 0xCC));
+            PROP_OK(do_sparse.alloc_fill(dev, st, obytes, 0x33));
+
+            PROP_OK(nc_mxfp4_moe_forward(st, dx.view(), dw1p.view(), dw1s.view(), dw2p.view(), dw2s.view(),
+                                         dids.view(), dwts.view(), dws.view(), do_dense.view(), in.T, in.E, in.topk,
+                                         in.k_in, in.n_inter, 16.0f, /*allow_sparse_w2=*/false));
+            nc_set_moe_sparse_w2_override_for_test(1);
+            const Status s_fw = nc_mxfp4_moe_forward(st, dx.view(), dw1p.view(), dw1s.view(), dw2p.view(), dw2s.view(),
+                                                     dids.view(), dwts.view(), dws.view(), do_sparse.view(), in.T, in.E,
+                                                     in.topk, in.k_in, in.n_inter, 16.0f, /*allow_sparse_w2=*/true);
+            nc_set_moe_sparse_w2_override_for_test(-1);
+            PROP_OK(s_fw);
+
+            std::vector<uint16_t> h_dense, h_sparse;
+            PROP_OK(do_dense.download(st, &h_dense, size_t(in.T) * in.k_in));
+            PROP_OK(do_sparse.download(st, &h_sparse, size_t(in.T) * in.k_in));
+            if (std::memcmp(h_dense.data(), h_sparse.data(), obytes) != 0) {
+                if (why != nullptr) *why = "nc_mxfp4_moe_forward sparse_w2 != dense (bit mismatch)";
+                return false;
+            }
+
+            if (nc_mxfp4_moe_small_dedup_supported(in.T, in.E, in.topk)) {
+                PROP_OK(dded.alloc(dev, nc_mxfp4_moe_small_dedup_scratch_bytes(in.T, in.topk)));
+                DevBuf do_dd_dense, do_dd_sparse;
+                PROP_OK(do_dd_dense.alloc_fill(dev, st, obytes, 0x55));
+                PROP_OK(do_dd_sparse.alloc_fill(dev, st, obytes, 0xAA));
+                nc_set_moe_dedup_override_for_test(1);
+                const Status sd0 = nc_mxfp4_moe_small_dedup(st, dx.view(), dw1p.view(), dw1s.view(), dw2p.view(),
+                                                            dw2s.view(), dids.view(), dwts.view(), dws.view(),
+                                                            dded.view(), do_dd_dense.view(), in.T, in.E, in.topk,
+                                                            in.k_in, in.n_inter, 16.0f, /*allow_sparse_w2=*/false);
+                nc_set_moe_sparse_w2_override_for_test(1);
+                const Status sd1 = nc_mxfp4_moe_small_dedup(st, dx.view(), dw1p.view(), dw1s.view(), dw2p.view(),
+                                                            dw2s.view(), dids.view(), dwts.view(), dws.view(),
+                                                            dded.view(), do_dd_sparse.view(), in.T, in.E, in.topk,
+                                                            in.k_in, in.n_inter, 16.0f, /*allow_sparse_w2=*/true);
+                nc_set_moe_sparse_w2_override_for_test(-1);
+                nc_set_moe_dedup_override_for_test(-1);
+                PROP_OK(sd0);
+                PROP_OK(sd1);
+                std::vector<uint16_t> hd0, hd1;
+                PROP_OK(do_dd_dense.download(st, &hd0, size_t(in.T) * in.k_in));
+                PROP_OK(do_dd_sparse.download(st, &hd1, size_t(in.T) * in.k_in));
+                if (std::memcmp(h_dense.data(), hd0.data(), obytes) != 0 ||
+                    std::memcmp(h_dense.data(), hd1.data(), obytes) != 0) {
+                    if (why != nullptr) *why = "nc_mxfp4_moe_small_dedup sparse_w2 != dense SIMT (bit mismatch)";
+                    return false;
+                }
+            }
+            return true;
+        },
+        [](const In& in) {
+            return "T=" + std::to_string(in.T) + " E=" + std::to_string(in.E) + " topk=" + std::to_string(in.topk) +
+                   " K=" + std::to_string(in.k_in) + " I=" + std::to_string(in.n_inter) +
+                   " reg=" + std::to_string(in.regime);
+        });
+}
+
+// =====================================================================================================================
+// Property 12: CUDA-Graph-Safe Speculative Prefix Early-Rejection `lm_head` == Full R-Row Greedy Verify (0-bit diff)
+// =====================================================================================================================
+bool prop_early_reject_lmhead_zero_bit_greedy(CudaDevice& dev, CudaStream& st, const Config& cfg) {
+    struct In {
+        uint32_t R         = 4u;   // 2..4
+        uint32_t V         = 256u;
+        uint32_t K         = 128u;
+        uint32_t fmt       = 2u;   // 0=BF16, 1=FP8, 2=INT4-g32
+        uint32_t num_seeds = 32u;
+        uint32_t scenario  = 0u;   // 0=random drafts, 1=all accept, 2=reject@m*, 3=exact tie, 4=NaN/OOB
+        uint64_t seed      = 1u;
+    };
+    Config sub = cfg;
+    sub.trials = std::max<uint32_t>(cfg.trials, 96u);
+    return stator::prop::check<In>(
+        "early_reject_lmhead_zero_bit_greedy", sub,
+        [](Rng& r) {
+            static const std::vector<uint32_t> kKs = {64u, 128u, 512u, 1536u};
+            static const std::vector<uint32_t> kVs = {64u, 192u, 1024u};
+            static const std::vector<uint32_t> kNs = {0u, 1u, 16u, 64u};
+            In                                 in;
+            in.R         = static_cast<uint32_t>(r.range(2u, 4u));
+            in.V         = r.pick(kVs);
+            in.K         = r.pick(kKs);
+            in.fmt       = static_cast<uint32_t>(r.below(3u));
+            in.num_seeds = r.pick(kNs);
+            in.scenario  = static_cast<uint32_t>(r.below(5u));
+            in.seed      = r.next_u64();
+            return in;
+        },
+        [&](const In& in, std::string* why) -> bool {
+            Rng                   dr(in.seed);
+            std::vector<uint16_t> w_bf = rand_bf16(dr, size_t(in.V) * in.K, -0.35f, 0.35f);
+            std::vector<uint16_t> x_bf = rand_bf16(dr, size_t(in.R) * in.K, -0.45f, 0.45f);
+
+            uint32_t tie_lo = 0u, tie_hi = 1u;
+            if (in.scenario == 3u) {
+                tie_lo = static_cast<uint32_t>(1u + dr.below(in.V / 3u));
+                tie_hi = tie_lo + 1u + static_cast<uint32_t>(dr.below(in.V - tie_lo - 1u));
+                for (uint32_t c = 0u; c < in.K; ++c) {
+                    x_bf[c]                        = f2bf(0.5f);
+                    w_bf[size_t(tie_lo) * in.K + c] = f2bf(2.0f);
+                    w_bf[size_t(tie_hi) * in.K + c] = f2bf(2.0f);
+                }
+            } else if (in.scenario == 4u && dr.chance(1, 2)) {
+                x_bf[dr.below(in.K)] = 0x7FC0u; // NaN in row 0
+            }
+
+            DevBuf dw_bf, dw_fp8, dsc_fp8, dw_q4, dm_q4, dx;
+            PROP_OK(dw_bf.upload(dev, st, w_bf));
+            PROP_OK(dx.upload(dev, st, x_bf));
+            if (in.fmt == 1u) {
+                PROP_OK(dw_fp8.alloc(dev, uint64_t(in.V) * in.K));
+                PROP_OK(dsc_fp8.alloc(dev, uint64_t(in.V) * 4u));
+                PROP_OK(launch_nc_fp8_quantize_rows(st, dw_bf.view(), dw_fp8.view(), dsc_fp8.view(), in.V, in.K));
+            } else if (in.fmt == 2u) {
+                PROP_OK(dw_q4.alloc(dev, uint64_t(in.V) * (in.K / 2u)));
+                PROP_OK(dm_q4.alloc(dev, uint64_t(in.V) * (in.K / 32u) * 4u));
+                PROP_OK(launch_nc_int4_quantize_g32(st, dw_bf.view(), dw_q4.view(), dm_q4.view(), in.V, in.K));
+            }
+
+            // 1. Run full R-row reference GEMV + argmax
+            DevBuf dlog_ref, dids_ref, dvals_ref;
+            PROP_OK(dlog_ref.alloc_fill(dev, st, uint64_t(in.R) * in.V * 4u, 0xCC));
+            PROP_OK(dids_ref.alloc_fill(dev, st, uint64_t(in.R) * 4u, 0xFF));
+            PROP_OK(dvals_ref.alloc_fill(dev, st, uint64_t(in.R) * 4u, 0xFF));
+
+            NcGemvSeg seg_ref{};
+            seg_ref.n       = in.V;
+            seg_ref.ldc     = in.V;
+            seg_ref.out_f32 = true;
+            seg_ref.out     = dlog_ref.view();
+            if (in.fmt == 2u) {
+                seg_ref.w        = dw_q4.view();
+                seg_ref.scale    = dm_q4.view();
+                seg_ref.int4_g32 = true;
+            } else if (in.fmt == 1u) {
+                seg_ref.w     = dw_fp8.view();
+                seg_ref.scale = dsc_fp8.view();
+                seg_ref.fp8   = true;
+            } else {
+                seg_ref.w = dw_bf.view();
+            }
+            PROP_OK(launch_nc_gemv(st, dx.view(), in.R, in.K, &seg_ref, 1u));
+            PROP_OK(launch_nc_argmax_f32(st, dlog_ref.view(), in.R, in.V, in.V, dids_ref.view(), dvals_ref.view()));
+
+            std::vector<int32_t> ref_ids;
+            std::vector<float>   ref_vals;
+            PROP_OK(dids_ref.download(st, &ref_ids, in.R));
+            PROP_OK(dvals_ref.download(st, &ref_vals, in.R));
+
+            // 2. Construct draft_ids[0..R-2] and seed_ids[0..num_seeds-1] according to scenario
+            const uint32_t       Kd = in.R - 1u;
+            std::vector<int32_t> drafts(Kd);
+            std::vector<int32_t> seeds(std::max<uint32_t>(in.num_seeds, 1u), -1);
+            for (uint32_t i = 0u; i < in.num_seeds; ++i) {
+                seeds[i] = (i % 9u == 0u) ? -1 : static_cast<int32_t>(dr.below(in.V + 4u));
+            }
+            if (in.scenario == 1u) {
+                for (uint32_t m = 0u; m < Kd; ++m) drafts[m] = ref_ids[m];
+            } else if (in.scenario == 2u) {
+                const uint32_t m_rej = static_cast<uint32_t>(dr.below(Kd));
+                for (uint32_t m = 0u; m < m_rej; ++m) drafts[m] = ref_ids[m];
+                drafts[m_rej] = static_cast<int32_t>((uint32_t(ref_ids[m_rej]) + 1u) % in.V);
+                if (in.num_seeds > 0u) seeds[dr.below(in.num_seeds)] = ref_ids[m_rej];
+                for (uint32_t m = m_rej + 1u; m < Kd; ++m) drafts[m] = static_cast<int32_t>(dr.below(in.V));
+            } else if (in.scenario == 3u) {
+                // Exact tie on row 0: test either tie_hi (must reject when tie_lo is in seeds) or tie_lo (must accept!)
+                const bool test_reject = dr.chance(1, 2);
+                drafts[0]              = static_cast<int32_t>(test_reject ? tie_hi : tie_lo);
+                if (in.num_seeds > 0u) seeds[0] = static_cast<int32_t>(test_reject ? tie_lo : tie_hi);
+                for (uint32_t m = 1u; m < Kd; ++m) drafts[m] = ref_ids[m];
+            } else if (in.scenario == 4u) {
+                drafts[0] = dr.chance(1, 2) ? -5 : static_cast<int32_t>(in.V + 7u);
+                for (uint32_t m = 1u; m < Kd; ++m) drafts[m] = static_cast<int32_t>(dr.below(in.V));
+            } else {
+                for (uint32_t m = 0u; m < Kd; ++m) {
+                    drafts[m] = dr.chance(1, 2) ? ref_ids[m] : static_cast<int32_t>(dr.below(in.V));
+                }
+            }
+
+            DevBuf ddrafts, dseeds, dact, dlog_er, dids_er, dvals_er;
+            PROP_OK(ddrafts.upload(dev, st, drafts));
+            PROP_OK(dseeds.upload(dev, st, seeds));
+            PROP_OK(dact.alloc_fill(dev, st, 16u, 0xFF));
+            PROP_OK(dlog_er.alloc_fill(dev, st, uint64_t(in.R) * in.V * 4u, 0x77));
+            PROP_OK(dids_er.alloc_fill(dev, st, uint64_t(in.R) * 4u, 0x55));
+            PROP_OK(dvals_er.alloc_fill(dev, st, uint64_t(in.R) * 4u, 0x55));
+
+            NcGemvSeg seg_er = seg_ref;
+            seg_er.out       = dlog_er.view();
+            const BufferView act_v = dact.view(0u, 4u);
+            PROP_OK(launch_nc_lmhead_early_reject_seed(st, dx.view(), seg_er, ddrafts.view(),
+                                                       in.num_seeds > 0u ? dseeds.view() : BufferView{}, in.num_seeds,
+                                                       act_v, in.R, in.K));
+            PROP_OK(launch_nc_gemv(st, dx.view(), in.R, in.K, &seg_er, 1u, act_v));
+            PROP_OK(launch_nc_argmax_f32(st, dlog_er.view(), in.R, in.V, in.V, dids_er.view(), dvals_er.view(), act_v));
+
+            std::vector<uint32_t> h_act;
+            std::vector<int32_t>  er_ids;
+            std::vector<float>    er_vals;
+            PROP_OK(dact.download(st, &h_act, 1u));
+            PROP_OK(dids_er.download(st, &er_ids, in.R));
+            PROP_OK(dvals_er.download(st, &er_vals, in.R));
+
+            const uint32_t act = h_act[0];
+            if (act < 1u || act > in.R) {
+                if (why != nullptr) *why = "invalid active_rows=" + std::to_string(act);
+                return false;
+            }
+            for (uint32_t r = act; r < in.R; ++r) {
+                if (er_ids[r] != -1) {
+                    if (why != nullptr) *why = "clamped argmax row did not write -1 sentinel";
+                    return false;
+                }
+            }
+
+            uint32_t m_ref = 0u;
+            while (m_ref < Kd && ref_ids[m_ref] == drafts[m_ref]) ++m_ref;
+            uint32_t m_er = 0u;
+            while (m_er < Kd && er_ids[m_er] == drafts[m_er]) ++m_er;
+
+            if (m_ref != m_er || (m_ref + 1u) > act) {
+                if (why != nullptr) {
+                    *why = "matched mismatch: ref=" + std::to_string(m_ref) + " er=" + std::to_string(m_er) +
+                           " act=" + std::to_string(act);
+                }
+                return false;
+            }
+            for (uint32_t j = 0u; j <= m_ref; ++j) {
+                if (er_ids[j] != ref_ids[j] || f2u(er_vals[j]) != f2u(ref_vals[j])) {
+                    if (why != nullptr) *why = "emitted greedy token/logit bit mismatch at row " + std::to_string(j);
+                    return false;
+                }
+            }
+            if (in.scenario == 1u && act != in.R) {
+                if (why != nullptr) *why = "false early rejection when all drafts were true greedy winners";
+                return false;
+            }
+            return true;
+        },
+        [](const In& in) {
+            return "R=" + std::to_string(in.R) + " V=" + std::to_string(in.V) + " K=" + std::to_string(in.K) +
+                   " fmt=" + std::to_string(in.fmt) + " seeds=" + std::to_string(in.num_seeds) +
+                   " scen=" + std::to_string(in.scenario);
+        });
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1844,5 +2201,7 @@ int main(int argc, char** argv) {
     ok      = prop_int4_gemv_rows_exact_and_mixed(*dev, *st, cfg) && ok;
     ok      = prop_int2_quantize_invariants(*dev, *st, cfg) && ok;
     ok      = prop_lmhead_screen_int4_draft_invariants(*dev, *st, cfg) && ok;
+    ok      = prop_sparse_w2_zero_bit_diff(*dev, *st, cfg) && ok;
+    ok      = prop_early_reject_lmhead_zero_bit_greedy(*dev, *st, cfg) && ok;
     return ok ? 0 : 1;
 }

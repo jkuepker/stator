@@ -1316,6 +1316,193 @@ void test_prefix_cache_and_sampled_mtp(const fs::path& fx, const std::vector<int
     }
 }
 
+// =====================================================================================================================
+// 9. Wave 6 Research & Inspiration Upgrades (Early-Reject lm_head + ContextCopyDrafter + Dense2K DSA + Sparse-W2 +
+//    mxf8f6f4 MoE): 0-bit T=0 Parity vs SpecMode::Off and Rollback Env Flags on TP=1 & TP=2 Loopback
+// =====================================================================================================================
+void test_wave6_research_and_rollbacks(const fs::path& fx, const std::vector<int32_t>& base_prompt) {
+    std::printf("\n[9] Wave 6 Research & Inspiration Upgrades (Early-Reject + ContextCopy + Dense2K + Sparse-W2 + Rollbacks)\n");
+    ScopedEnv e_no_q("STATOR_NO_NC_TRUNK_QUANT", nullptr);
+    ScopedEnv e_no_f("STATOR_NO_NC_TRUNK_FP8", nullptr);
+    ScopedEnv e_mode("STATOR_NC_TRUNK_QUANT", "e32");
+
+    // First, run a short SpecMode::Off decode on a 24-token seed span so we know its true greedy continuation,
+    // then build a repeated-context prompt `[span_24, true_cont_8, span_24]` (56 tokens total): right after prefill,
+    // the 24-token suffix matches `span_24` (>= 16 required match!) so `ContextCopyDrafter` fires immediately,
+    // bypasses neural MTP via `mtp_defer_h_buf`, gets 100% accepted on the copied tokens, and then falls back
+    // cleanly to neural MTP + `Early-Reject lm_head` once the 8-token repeat ends!
+    std::vector<int32_t> span24(base_prompt.begin(), base_prompt.begin() + std::min<size_t>(24u, base_prompt.size()));
+    while (span24.size() < 24u) span24.push_back(static_cast<int32_t>((span24.size() * 7u + 3u) % 128u));
+
+    std::vector<int32_t> seed_cont;
+    {
+        EngineConfig c = make_cfg(fx / "tiny_tp1.stator", /*cuda_graphs=*/true, SpecMode::Off, 0u);
+        c.strict_rows_exact = true;
+        std::unique_ptr<NemoChonkEngine> eng;
+        CHECK_OK(open_engine(c, &eng));
+        if (!eng) return;
+        NcDebugOptions o{};
+        o.new_tokens = 8u;
+        o.use_spec   = 0u;
+        NcDebugResult r;
+        CHECK_OK(eng->debug_generate(span24, o, &r));
+        seed_cont = r.tokens;
+    }
+
+    std::vector<int32_t> rep_prompt;
+    rep_prompt.insert(rep_prompt.end(), span24.begin(), span24.end());
+    rep_prompt.insert(rep_prompt.end(), seed_cont.begin(), seed_cont.end());
+    rep_prompt.insert(rep_prompt.end(), span24.begin(), span24.end());
+
+    // 9a. TP=1: SpecMode::Off == SpecMode::Mtp (all Wave 6 ON: debug + CB submit + serial submit) == all Wave 6 OFF
+    std::vector<int32_t> ref_off, got_dbg_on, got_cb_on, got_ser_on, got_dbg_rb;
+    std::vector<float>   logits_dense2k_on, logits_dense2k_off;
+    {
+        EngineConfig c = make_cfg(fx / "tiny_tp1.stator", /*cuda_graphs=*/true, SpecMode::Off, 0u);
+        c.strict_rows_exact = true;
+        std::unique_ptr<NemoChonkEngine> eng;
+        CHECK_OK(open_engine(c, &eng));
+        if (!eng) return;
+        NcDebugOptions o{};
+        o.new_tokens  = 16u;
+        o.use_spec    = 0u;
+        o.keep_logits = 1u;
+        NcDebugResult r;
+        CHECK_OK(eng->debug_generate(rep_prompt, o, &r));
+        ref_off           = r.tokens;
+        logits_dense2k_on = r.first_logits;
+    }
+    {
+        ScopedEnv e_d2k("STATOR_NO_NC_DSA_DENSE2K", "1");
+        ScopedEnv e_sw2("STATOR_NO_NC_SPARSE_W2", "1");
+        EngineConfig c = make_cfg(fx / "tiny_tp1.stator", /*cuda_graphs=*/true, SpecMode::Off, 0u);
+        c.strict_rows_exact = true;
+        std::unique_ptr<NemoChonkEngine> eng;
+        CHECK_OK(open_engine(c, &eng));
+        if (eng) {
+            NcDebugOptions o{};
+            o.new_tokens  = 16u;
+            o.use_spec    = 0u;
+            o.keep_logits = 1u;
+            NcDebugResult r;
+            CHECK_OK(eng->debug_generate(rep_prompt, o, &r));
+            logits_dense2k_off = r.first_logits;
+            CHECK(r.tokens == ref_off);
+        }
+    }
+    const size_t d2k_bd = bit_diff(logits_dense2k_on, logits_dense2k_off);
+    CHECK(!logits_dense2k_on.empty() && d2k_bd == 0u);
+
+    {
+        EngineConfig c = make_cfg(fx / "tiny_tp1.stator", /*cuda_graphs=*/true, SpecMode::Mtp, 3u);
+        c.strict_rows_exact = true;
+        std::unique_ptr<NemoChonkEngine> eng;
+        CHECK_OK(open_engine(c, &eng));
+        if (eng) {
+            NcDebugOptions o{};
+            o.new_tokens = 16u;
+            o.use_spec   = 1u;
+            NcDebugResult r;
+            CHECK_OK(eng->debug_generate(rep_prompt, o, &r));
+            got_dbg_on = r.tokens;
+            CHECK(r.spec_drafts > 0u && r.spec_draft_tokens > 0u);
+
+            CHECK_OK(eng->start());
+            SamplingParams sp;
+            sp.temperature = 0.0f;
+            sp.max_tokens  = 16u;
+            sp.ignore_eos  = true;
+            Collector col;
+            run_request(*eng, rep_prompt, sp, 901u, &col);
+            got_cb_on = col.toks;
+            eng->stop();
+        }
+    }
+    {
+        ScopedEnv e_ser("STATOR_NO_NC_CONT_BATCH", "1");
+        EngineConfig c = make_cfg(fx / "tiny_tp1.stator", /*cuda_graphs=*/true, SpecMode::Mtp, 3u);
+        c.strict_rows_exact = true;
+        std::unique_ptr<NemoChonkEngine> eng;
+        CHECK_OK(open_engine(c, &eng));
+        if (eng) {
+            CHECK_OK(eng->start());
+            SamplingParams sp;
+            sp.temperature = 0.0f;
+            sp.max_tokens  = 16u;
+            sp.ignore_eos  = true;
+            Collector col;
+            run_request(*eng, rep_prompt, sp, 902u, &col);
+            got_ser_on = col.toks;
+            eng->stop();
+        }
+    }
+    {
+        ScopedEnv e1("STATOR_NO_NC_MOE_MXF8F4", "1");
+        ScopedEnv e2("STATOR_NO_NC_DSA_DENSE2K", "1");
+        ScopedEnv e3("STATOR_NO_NC_SPARSE_W2", "1");
+        ScopedEnv e4("STATOR_NO_NC_EARLY_REJECT_LM", "1");
+        ScopedEnv e5("STATOR_NO_NC_CONTEXT_COPY", "1");
+        EngineConfig c = make_cfg(fx / "tiny_tp1.stator", /*cuda_graphs=*/true, SpecMode::Mtp, 3u);
+        c.strict_rows_exact = true;
+        std::unique_ptr<NemoChonkEngine> eng;
+        CHECK_OK(open_engine(c, &eng));
+        if (eng) {
+            NcDebugOptions o{};
+            o.new_tokens = 16u;
+            o.use_spec   = 1u;
+            NcDebugResult r;
+            CHECK_OK(eng->debug_generate(rep_prompt, o, &r));
+            got_dbg_rb = r.tokens;
+        }
+    }
+    std::printf("  [TP1 Wave6] dense2k_sw2_bit_diff=%zu off==dbg:%s off==cb:%s off==serial:%s off==rollback:%s\n",
+                d2k_bd, ref_off == got_dbg_on ? "YES" : "NO", ref_off == got_cb_on ? "YES" : "NO",
+                ref_off == got_ser_on ? "YES" : "NO", ref_off == got_dbg_rb ? "YES" : "NO");
+    CHECK(ref_off.size() == 16u);
+    CHECK(ref_off == got_dbg_on && ref_off == got_cb_on && ref_off == got_ser_on && ref_off == got_dbg_rb);
+
+    // 9b. TP=2 Loopback: ContextCopyDrafter + defer/flush wire parity (SpecMode::Off == Mtp+CC == Mtp+NoCC, CB & debug)
+    auto run_tp2_submit_one = [&](uint16_t port, SpecMode spec, std::vector<int32_t>* out_toks) {
+        EngineConfig c0      = make_cfg(fx / "tiny_tp2_r0.stator", /*cuda_graphs=*/true, spec, spec == SpecMode::Mtp ? 3u : 0u);
+        EngineConfig c1      = make_cfg(fx / "tiny_tp2_r1.stator", /*cuda_graphs=*/true, spec, spec == SpecMode::Mtp ? 3u : 0u);
+        c0.strict_rows_exact = true;
+        c1.strict_rows_exact = true;
+        c0.tp_size = 2u; c0.tp_rank = 0u; c0.tp_loopback = true; c0.tp_master_addr = "127.0.0.1"; c0.tp_master_port = port;
+        c1.tp_size = 2u; c1.tp_rank = 1u; c1.tp_loopback = true; c1.tp_master_addr = "127.0.0.1"; c1.tp_master_port = port;
+
+        std::unique_ptr<NemoChonkEngine> e0, e1;
+        Status s0 = Status::Ok(), s1 = Status::Ok();
+        std::thread t1([&] { s1 = open_engine(c1, &e1); });
+        s0 = open_engine(c0, &e0);
+        t1.join();
+        CHECK_OK(s0);
+        CHECK_OK(s1);
+        if (!e0 || !e1) return;
+        CHECK_OK(e0->start());
+        CHECK_OK(e1->start());
+        SamplingParams sp;
+        sp.temperature = 0.0f;
+        sp.max_tokens  = 16u;
+        sp.ignore_eos  = true;
+        Collector col;
+        run_request(*e0, rep_prompt, sp, 950u + port, &col);
+        *out_toks = col.toks;
+        e0->stop();
+        e1->stop();
+    };
+
+    std::vector<int32_t> tp2_off, tp2_cc_on, tp2_cc_off;
+    run_tp2_submit_one(29741u, SpecMode::Off, &tp2_off);
+    run_tp2_submit_one(29742u, SpecMode::Mtp, &tp2_cc_on);
+    {
+        ScopedEnv e_nocc("STATOR_NO_NC_CONTEXT_COPY", "1");
+        run_tp2_submit_one(29743u, SpecMode::Mtp, &tp2_cc_off);
+    }
+    std::printf("  [TP2 Wave6 CB] off==mtp_cc:%s off==mtp_nocc:%s\n",
+                tp2_off == tp2_cc_on ? "YES" : "NO", tp2_off == tp2_cc_off ? "YES" : "NO");
+    CHECK(tp2_off.size() == 16u && tp2_off == tp2_cc_on && tp2_off == tp2_cc_off);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1384,6 +1571,7 @@ int main(int argc, char** argv) {
     test_serving_contract(scratch, prompt_ids);
     test_continuous_batching(scratch, prompt_ids);
     test_prefix_cache_and_sampled_mtp(scratch, prompt_ids);
+    test_wave6_research_and_rollbacks(scratch, prompt_ids);
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
     std::printf("\n%s: test_nc_forward %d checks, %d failures (%.1f s)\n", g_fail ? "FAIL" : "PASS", g_checks, g_fail,
