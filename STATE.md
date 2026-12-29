@@ -1,8 +1,26 @@
 # `stator` — Working State
 
-**Updated:** 2026-12-29 (`NemoChonk-Nano-95B-A7B-Preview` Wave 6 live-verified on **`1× GB10 TP=1`** (`fleetq #21361`: `1K` decode **`82.5` burst / `115.6 tok/s` sustained** (`+8.0%` / **`+70.7%`** vs Wave 5 `76.4 / 67.7`), `4K` decode **`82.4` burst / `77.2 tok/s` sustained** (**`+22.8%` / `+15.6%`** vs Wave 5 `67.1 / 66.8`), `4K` prefill **`2,823.8 tok/s`** (`TTFT 1,450.6 ms`), `cc_bypass=11` MTP steps & `er_saved=22–59` `lm_head` rows per 64-tok request, `tcgen05=0`, `100% STACK:0 LOCAL:0`), building on Wave 3+4 **`2× GB10 TP=2`** (`4K prefill 4,757 / marg 5,508`, `MTP3 125.7 / GSM8K 127.5`, `C=4 169.9 tok/s`, `0.960` GSM8K-25))
+**Updated:** 2026-12-29 (**Wave 7 COMPLETE & `spark1` `sm_121a` GB10 Hardware-Verified (`armature @ 3c18616`, `a3ac05b`, `fleetq #21370..#21388`)**: native GB10 `cuMem*` `VmmSlabPool` (`host_fallback=0`, `2 MiB` granule) + `OomGuard` `hot_mmap_floor_bytes`, `DeepSeek-V4.1` BF16 TC router + 256-row L2-tiled `mHC` + `c=2..4` CUDA-graphed batched decode + SMEM-staged EXL3 MoE decode, `NemoChonk-95B` opt-in FP8 `m16n8k32` trunk MMA + 4-wide `Sparse-W2` + CUDA `PDL`, and `Qwen4` `DualDrafterController` + cost-aware tree planner; `0` warnings across `190` targets, `tcgen05=0`, **`100% STACK:0 LOCAL:0`**, all GPU/VMM/research CTests PASS)
 
 ## Current Focus
+
+**Wave 7 — `sm_121a` VMM/UMA Hardening, DeepSeek-V4.1 & NemoChonk Kernel Upgrades, and `armature @ 3c18616` Wiring (`399e876`, `eeb7258`, `a3ac05b`, `spark1` verified `fleetq #21370–#21388`, `earlyoom active`):**
+- **Hardware VMM & UMA Memory Safety (`a3ac05b`, `src/cuda/{vmm_slab.{hpp,cpp},oom_guard.{hpp,cpp}}`, `tests/cuda/test_vmm_slab.cpp`):**
+  - Probed real DGX Spark GB10 silicon (`#21370`): `CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED = 1`, `MIN/REC granularity = 2 MiB`.
+  - Implemented `stator::cuda::VmmSlabPool` driven by `armature::cache::ChunkedSlabPlanner` via dynamic `dlopen("libcuda.so.1")` `cuMem*` symbols (`cuda/test_vmm_slab` PASS on real GB10 hardware with `host_fallback=0`, `min_gran=2 MiB`).
+  - Wired `OomGuard` UMA `hot_mmap_floor_bytes` (`STATOR_HOT_MMAP_FLOOR_MB` + `ScopedHotMmapRegistration` + `plan_uma_memory_budget`) backed by `armature::cache::plan_memory_budget`.
+- **`DeepSeek-V4.1` Wave 7 (`eeb7258`, `src/models/deepseek_v41/`, `tests/property/prop_dsv41_w7.cu`):**
+  - BF16 Tensor Core MoE router (`M > 8 && !strict`, rollback `STATOR_NO_DSV41_W7_TC_ROUTER=1`); 256-row L2-tiled `mHC` with 4×4 `ds41_mhc_fn_proj_tile` (`REG:105 STACK:0`) + single-CTA RMS (`STATOR_NO_DSV41_W7_MHC_L2=1`); `c=2..4` batched decode CUDA Graph capture (`STATOR_NO_DSV41_W7_BATCH_DEC=1`); `uint4` SMEM-staged EXL3 routed-MoE decode (`STATOR_NO_DSV41_W7_EXL3_OPT=1`).
+  - Verified on `spark1` (`#21382/#21385`): `0` warnings, `tcgen05=0`, all 5 new kernels **`100% STACK:0 LOCAL:0`**, `4/4` DeepSeek-V4.1 GPU CTests PASS. *(Live 2-box `180 GiB` TP=2 `DSV41` speed A/B deferred to avoid taking down both standing `spark1-architect` and `spark2-coder` services.)*
+- **`NemoChonk-95B` Wave 7 (`399e876`, `src/models/nemochonk/`, `tests/property/prop_nc_fp8_trunk.cu`):**
+  - Native `sm_121a` FP8 `m16n8k32` trunk prefill MMA for FP8 & INT4-g32 weights (opt-in default OFF: `STATOR_NC_W7_FP8_TRUNK_MMA=1` `REG:110`, `STATOR_NC_W7_INT4_FP8_MMA=1` `REG:166`), 4-wide `ReLU²` `Sparse-W2` (`STATOR_NO_NC_W7_SPARSE_W2_4W=1`), and hardware CUDA `PDL` (`cudaLaunchAttributeProgrammaticStreamSerialization`, `STATOR_NO_NC_W7_PDL=1`).
+  - Verified on `spark1` (`#21373–#21382`): `0` warnings, `tcgen05=0`, **`100% STACK:0 LOCAL:0`**, `5/5` NemoChonk GPU CTests PASS.
+  - **Live `1× GB10` `NemoChonk-95B` A/B (`#21388`, `4K`, `gen=64`, `reps=2`, `82–83 GiB` avail, `0` swap):**
+    - `W7 DEFAULT` (`PDL=on, SPARSE_W2_4W=on`): `4K PF 2,796.9 / 2,787.5 tok/s`, `dec 90.7 burst / 54.0 sust` (flat / `-1.3%` within noise vs `W6 BASELINE` `2,799.1 / 2,794.8 tok/s`, `92.4 / 54.7`).
+    - `W7 + FP8_TRUNK_MMA=1` (opt-in): `4K PF 2,777.8 / 2,779.7 tok/s` (flat on `E32`, where most trunk projections are INT4).
+    - `W7 + INT4_FP8_MMA=1` (opt-in): `4K PF 1,827.2 / 1,821.7 tok/s` (`-35%` due to `REG:166` capping occupancy to 1 CTA/SM — kept opt-in default OFF).
+- **`Qwen4` & Shared Research (`a3ac05b`, `src/models/qwen4/`, `tests/property/prop_wave7_research.cpp`):**
+  - Wired `Qwen4DualDrafterController` (opt-in `STATOR_Q4_DUAL_DRAFTER=1`) + calibrated `qwen4_plan_cost_aware_tree()` (`11.2 + 2.15 * R` ms) via `armature @ 3c18616`; `test_cuda_runtime`, `cuda/test_vmm_slab`, `prop_wave7_research`, and `test_qwen4_forward` (`4/4`) PASS on `spark1` (`#21386`).
 
 **Wave 6 Inspiration Ports, `sm_121a` Research Kernels & `armature` `83f6a31` Wiring (`NemoChonk`, 2026-12-29, live-verified on `spark1`):**
 - **Wave 6 Kernel & Speculative Execution Stack (`ce7f2ad` + Wave 6 wire):**
