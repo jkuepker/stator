@@ -1,0 +1,117 @@
+#pragma once
+
+// src/models/nemochonk/nc_policy.hpp — Pure-C++20 host policies of the NemoChonk engine (zero CUDA headers), kept
+// out of nc_graph.cpp so property tests exercise the exact production code:
+//   * short-chat snapshot guard (`STATOR_NC_MIN_CACHE_TOKENS`)
+//   * `[THINK]` soft-landing guard for per-request `thinking_budget` + reasoning-token accounting
+//   * acceptance-EMA adaptive MTP depth
+//   * train-free drafter selection (context copy, or hybrid copy + token recycler)
+
+#include "armature/spec_sampling.hpp"
+#include "armature/tokenizer.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <memory>
+#include <span>
+
+namespace stator::nemochonk {
+
+inline constexpr uint32_t kNcDefaultMinCacheTokens = 512u;
+
+// Unset / empty / malformed => default; "0" disables the guard.
+inline uint32_t nc_parse_min_cache_tokens(const char* v) noexcept {
+    if (v == nullptr || v[0] < '0' || v[0] > '9') return kNcDefaultMinCacheTokens;
+    char* end = nullptr;
+    errno     = 0;
+    const unsigned long long n = std::strtoull(v, &end, 10);
+    if (errno != 0 || end == v || *end != '\0' || n > UINT32_MAX) return kNcDefaultMinCacheTokens;
+    return static_cast<uint32_t>(n);
+}
+
+// Whether a snapshot of `snap_tokens` is worth exporting from the device (mirrors the `RecurrentPrefixCache::put`
+// guard so that skipped entries cost no D2H copy). `pinned` = a new or existing pinned entry.
+constexpr bool nc_should_snapshot(size_t snap_tokens, bool pinned, uint32_t min_unpinned_tokens) noexcept {
+    return pinned || min_unpinned_tokens == 0u || snap_tokens >= min_unpinned_tokens;
+}
+
+// Value type: copy it to evaluate speculative verify rows without disturbing the committed state.
+struct NcThinkGuard {
+    int32_t  think_id     = -1;
+    int32_t  think_end_id = -1;
+    bool     has_budget   = false;
+    bool     in_think     = false;
+    uint32_t budget       = 0;
+    uint32_t max_tokens   = 0;
+    uint32_t reasoning    = 0;  // generated tokens inside [THINK] .. [/THINK]
+
+    static NcThinkGuard make(int32_t think_id, int32_t think_end_id, std::span<const int32_t> prompt,
+                             bool has_budget, uint32_t budget, uint32_t max_tokens) noexcept {
+        NcThinkGuard g;
+        g.think_id     = think_id;
+        g.think_end_id = think_end_id;
+        g.has_budget   = has_budget;
+        g.budget       = budget;
+        g.max_tokens   = max_tokens;
+        if (g.valid()) {
+            for (size_t i = prompt.size(); i > 0; --i) {
+                if (prompt[i - 1] == think_id) {
+                    g.in_think = true;
+                    break;
+                }
+                if (prompt[i - 1] == think_end_id) break;
+            }
+        }
+        return g;
+    }
+
+    bool valid() const noexcept { return think_id >= 0 && think_end_id >= 0; }
+
+    void observe(int32_t tok) noexcept {
+        if (!valid()) return;
+        if (tok == think_id) {
+            in_think = true;
+        } else if (tok == think_end_id) {
+            in_think = false;
+        } else if (in_think) {
+            ++reasoning;
+        }
+    }
+
+    // Biases one [V] logit row toward [/THINK]. Rows must be fed in generation order with `observe` in between.
+    void apply(std::span<float> row) const noexcept {
+        if (!has_budget || !in_think || !valid() || static_cast<size_t>(think_end_id) >= row.size()) return;
+        bool        force = false;
+        const float bias  = armature::compute_think_guard_bias(reasoning, budget, max_tokens, &force);
+        float&      end   = row[static_cast<size_t>(think_end_id)];
+        if (force) {
+            end = *std::max_element(row.begin(), row.end()) + bias;
+        } else {
+            end += bias;
+        }
+    }
+};
+
+// Batch-of-one `choose_batched_mtp_k`. Floored at 1: a depth of 0 would stop observations, so the EMA could never
+// recover.
+inline uint32_t nc_adaptive_mtp_k(const armature::cache::MtpAcceptanceEma& ema, uint32_t base_k,
+                                  uint32_t max_k) noexcept {
+    if (base_k == 0u || max_k == 0u) return 0u;
+    const float   emas[1]  = {ema.value()};
+    const uint8_t valid[1] = {1u};
+    return std::max<uint32_t>(1u, armature::cache::choose_batched_mtp_k(emas, valid, base_k, max_k));
+}
+
+inline std::unique_ptr<armature::SuffixAutomaton> nc_make_drafter(bool token_recycler,
+                                                                  const armature::cache::ContextCopyConfig& copy,
+                                                                  std::span<const int32_t> stop_ids) {
+    if (!token_recycler) return std::make_unique<armature::cache::ContextCopyDrafter>(copy, stop_ids);
+    armature::cache::HybridRecyclerConfig h{};
+    h.copy = copy;
+    return std::make_unique<armature::cache::HybridRecyclerDrafter>(h, stop_ids);
+}
+
+}  // namespace stator::nemochonk

@@ -374,6 +374,11 @@ public:
         std::lock_guard<std::mutex> lock(mu_);
         info_.owned_by = std::move(owner);
     }
+    // Emit nothing until the server cancels the request (client-disconnect test).
+    void set_hang_until_cancel(std::shared_ptr<std::atomic<bool>> saw_cancel) {
+        std::lock_guard<std::mutex> lock(mu_);
+        hang_saw_cancel_ = std::move(saw_cancel);
+    }
     stator::GenerationRequest last_request() const {
         std::lock_guard<std::mutex> lock(mu_);
         return last_req_;
@@ -383,9 +388,11 @@ public:
         std::vector<int32_t> out_toks;
         stator::FinishReason fr = stator::FinishReason::Stop;
         uint32_t cached = 0;
+        std::shared_ptr<std::atomic<bool>> hang;
         {
             std::lock_guard<std::mutex> lock(mu_);
             last_req_ = req;
+            hang = hang_saw_cancel_;
             out_toks = next_output_tokens_;
             fr = next_finish_reason_;
             cached = cached_tokens_next_;
@@ -398,6 +405,18 @@ public:
                 metrics_.spec_accepted_total += 9;
                 metrics_.spec_drafts_total += 3;
             }
+        }
+        if (hang) {
+            std::thread([hang, on_event = std::move(on_event), cancel = req.cancel_flag]() {
+                for (int i = 0; i < 1000 && !(cancel && cancel->load()); ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                hang->store(cancel && cancel->load());
+                stator::TokenStreamEvent ev;
+                ev.finish_reason = stator::FinishReason::Stop;
+                on_event(ev);
+            }).detach();
+            return stator::Status::Ok();
         }
         // Dispatch asynchronously on a short-lived thread to exercise real async SSE streaming.
         std::thread([req_prompt_n = static_cast<uint32_t>(req.prompt_tokens.size()),
@@ -467,6 +486,7 @@ private:
     std::atomic<bool> ready_{true};
     mutable std::mutex mu_;
     stator::GenerationRequest last_req_;
+    std::shared_ptr<std::atomic<bool>> hang_saw_cancel_;
     std::vector<int32_t> next_output_tokens_;
     stator::FinishReason next_finish_reason_ = stator::FinishReason::Stop;
     uint32_t cached_tokens_next_ = 0;
@@ -1080,12 +1100,90 @@ void test_empty_parser_factory() {
     server.stop();
 }
 
+// ============================================================================
+// Test 4: Wave 6 bridge propagation (JSON metrics, thinking_budget, reasoning_tokens, disconnect cancel)
+// ============================================================================
+void test_wave6_bridge() {
+    fmt::print("[TEST] Wave 6 bridge: JSON metrics, thinking_budget, reasoning_tokens, client disconnect...\n");
+    MockTokenizer tok;
+    MockChatTemplate tmpl(tok);
+    MockEngine engine;
+    stator::server::OpenAiApiHandler api(engine, tok, tmpl, stator::server::ParserFactory{}, {});
+    stator::server::HttpServerConfig hcfg;
+    hcfg.port = 0;
+    stator::server::HttpServer server(
+        hcfg,
+        [&api](const stator::server::HttpRequest& req, stator::server::SseWriter* writer,
+               stator::server::HttpResponse* resp, bool* handled) { api.handle(req, writer, resp, handled); });
+    CHECK(server.start().ok());
+    const uint16_t port = server.bound_port();
+    simdjson::dom::parser jp;
+    simdjson::dom::element el;
+
+    for (const bool spec : {false, true}) {
+        engine.set_spec_enabled(spec);
+        auto r = http_request(port, "GET", "/metrics?format=json");
+        CHECK_EQ(r.status, 200);
+        CHECK(r.headers_raw.find("application/json") != std::string::npos);
+        CHECK(jp.parse(r.body).get(el) == simdjson::SUCCESS);
+        CHECK(r.body.find("stator_kv_blocks_total") != std::string::npos);
+        CHECK_EQ(r.body.find("spec_decode_") != std::string::npos, spec);
+    }
+
+    engine.set_next_output_tokens({kMsgModel, kContentThink, 'a', 'b', kEndMessage, kMsgModel, kContentText, 'c', kEos},
+                                  stator::FinishReason::Stop);
+    {
+        auto r = http_request(port, "POST", "/v1/chat/completions",
+                              R"({"model":"m","messages":[{"role":"user","content":"q"}],"thinking_budget":17})");
+        CHECK_EQ(r.status, 200);
+        CHECK(engine.last_request().sampling.has_thinking_budget);
+        CHECK_EQ(engine.last_request().sampling.thinking_budget, 17u);
+        CHECK(jp.parse(r.body).get(el) == simdjson::SUCCESS);
+        uint64_t reasoning = 0;
+        CHECK(el["usage"]["completion_tokens_details"]["reasoning_tokens"].get(reasoning) == simdjson::SUCCESS);
+        CHECK(reasoning > 0u);
+    }
+    {
+        auto r = http_request(port, "POST", "/v1/chat/completions",
+                              R"({"model":"m","messages":[{"role":"user","content":"q"}],)"
+                              R"("thinking":{"type":"enabled","budget_tokens":9}})");
+        CHECK_EQ(r.status, 200);
+        CHECK_EQ(engine.last_request().sampling.thinking_budget, 9u);
+        auto r2 = http_request(port, "POST", "/v1/chat/completions",
+                               R"({"model":"m","messages":[{"role":"user","content":"q"}]})");
+        CHECK_EQ(r2.status, 200);
+        CHECK(!engine.last_request().sampling.has_thinking_budget);
+    }
+
+    for (const bool stream : {false, true}) {
+        auto saw_cancel = std::make_shared<std::atomic<bool>>(false);
+        engine.set_hang_until_cancel(saw_cancel);
+        const std::string body = fmt::format(
+            R"({{"model":"m","messages":[{{"role":"user","content":"q"}}],"stream":{}}})", stream);
+        const std::string req = fmt::format(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+            "Content-Length: {}\r\n\r\n{}",
+            body.size(), body);
+        const int fd = connect_local(port);
+        CHECK(fd >= 0);
+        CHECK(send_all(fd, req));
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        CHECK(!saw_cancel->load());
+        ::close(fd);
+        for (int i = 0; i < 400 && !saw_cancel->load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        CHECK(saw_cancel->load());
+    }
+    engine.set_hang_until_cancel(nullptr);
+    server.stop();
+}
+
 } // namespace
 
 int main() {
     test_prometheus_serializer();
     test_http_server_contract();
     test_empty_parser_factory();
+    test_wave6_bridge();
     if (g_failures == 0) {
         fmt::print("ALL SERVER CONTRACT TESTS PASSED!\n");
         return 0;
