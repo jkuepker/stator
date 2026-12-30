@@ -1200,13 +1200,57 @@ Status nc_mxfp4_moe_forward_grouped(CudaStream& stream, BufferView x_bf16, Buffe
 }
 
 // =====================================================================================================================
-// Wave 7: FP8 E4M3 m16n8k32 trunk projection (see nc_fp8_trunk_mma.hpp).
+// Wave 7 / Wave 9: FP8 E4M3 m16n8k32 trunk projection (128x64 2-stage pipeline, 2 CTAs/SM; see nc_fp8_trunk_mma.hpp).
 // =====================================================================================================================
 namespace {
 
-constexpr uint32_t kTmThreads = 256u;
-constexpr uint32_t kTmTile    = 128u; // M and N tile
-constexpr uint32_t kTmRowB    = 36u;  // SMEM row stride: 32 E4M3 bytes + 4 B pad (conflict-free 32-bit reads)
+constexpr uint32_t                  kTmThreads  = 256u;
+constexpr uint32_t                  kTmTileM    = 128u; // 4 M-warps x 32 rows (2 x m16)
+constexpr uint32_t                  kTmTileN    = 64u;  // 2 N-warps x 32 cols (4 x n8) -> 32 F32 acc/thread -> 2 CTAs/SM
+[[maybe_unused]] constexpr uint32_t kTmRowWords = 12u;  // 48 B/row: 32 E4M3 bytes (8 words) + 16 B pad (16 B aligned + 0 bank conflicts)
+
+// 4 unsigned INT4 values in the low nibbles of the 4 bytes of `u` (each in 0..15) minus `zp4` (`zp * 0x01010101u`,
+// zp in 0..15) -> 4 exact signed OCP E4M3FN bytes for (u_i - zp) in [-15..+15].
+// Exact magnitude LUT (OCP E4M3FN, bias 7):
+//   a =  0..3 : {0x00, 0x38, 0x40, 0x44} -> 0x44403800u
+//   a =  4..7 : {0x48, 0x4A, 0x4C, 0x4E} -> 0x4E4C4A48u
+//   a =  8..11: {0x50, 0x51, 0x52, 0x53} -> 0x53525150u
+//   a = 12..15: {0x54, 0x55, 0x56, 0x57} -> 0x57565554u
+__device__ __forceinline__ uint32_t nc_tm_u4x4_e4m3(uint32_t u, uint32_t zp4) {
+    const uint32_t d      = (u | 0x10101010u) - zp4;                 // per-byte 16 + u_i - zp in [1..31]: zero borrow
+    const uint32_t neg    = (~d) & 0x10101010u;                      // 0x10 where u_i < zp, else 0x00
+    const uint32_t sign   = neg << 3;                                // 0x80 where u_i < zp, else 0x00
+    const uint32_t c01    = neg >> 4;                                // 0x01 where u_i < zp, else 0x00
+    const uint32_t a      = ((d & 0x0F0F0F0Fu) ^ (neg - c01)) + c01; // |u_i - zp| in [0..15] per byte
+    const uint32_t p      = a | (a >> 4);
+    const uint32_t sel    = __byte_perm(p, 0u, 0x4420u) & 0x7777u;   // 4 nibbles (low 3 bits, sign-ext bit cleared)
+    const uint32_t lo8    = __byte_perm(0x44403800u, 0x4E4C4A48u, sel);
+    const uint32_t hi8    = __byte_perm(0x53525150u, 0x57565554u, sel);
+    const uint32_t b8     = a & 0x08080808u;
+    const uint32_t ge8_7f = (b8 << 4) - (b8 >> 3);                   // 0x7F where a_i >= 8, else 0x00
+    return ((hi8 & ge8_7f) | (lo8 & ~ge8_7f)) | sign;
+}
+
+// 8 INT4 nibbles (low nibble first) -> two words of 4 E4M3 codes of (q_j - zp), zp in [0..15].
+__device__ __forceinline__ void nc_tm_int4x8(uint32_t q, uint32_t zp, uint32_t& lo, uint32_t& hi) {
+    const uint32_t zp4  = (zp & 0xFu) * 0x01010101u;
+    const uint32_t e_ev = nc_tm_u4x4_e4m3(q & 0x0F0F0F0Fu, zp4);
+    const uint32_t e_od = nc_tm_u4x4_e4m3((q >> 4) & 0x0F0F0F0Fu, zp4);
+    lo                  = __byte_perm(e_ev, e_od, 0x5140u);
+    hi                  = __byte_perm(e_ev, e_od, 0x7362u);
+}
+
+__launch_bounds__(256)
+__global__ void nc_int4_e4m3_lut_probe_kernel(uint32_t* __restrict__ out_words) {
+    const uint32_t tid = threadIdx.x; // 0..255 -> zp = tid >> 4, nib = tid & 15
+    const uint32_t zp  = (tid >> 4) & 0xFu;
+    const uint32_t nib = tid & 0xFu;
+    const uint32_t q   = nib * 0x11111111u;
+    uint32_t       lo = 0u, hi = 0u;
+    nc_tm_int4x8(q, zp, lo, hi);
+    out_words[2u * tid]      = lo;
+    out_words[2u * tid + 1u] = hi;
+}
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
 // low byte = e4m3(f0), high byte = e4m3(f1)
@@ -1214,26 +1258,6 @@ __device__ __forceinline__ uint16_t nc_tm_e4m3x2(float f0, float f1) {
     uint16_t d;
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(d) : "f"(f0), "f"(f1));
     return d;
-}
-
-// Integer v in [-15, 15] -> E4M3 (exact: 1.mmm * 2^e with e in 0..3).
-__device__ __forceinline__ uint32_t nc_tm_int_e4m3(int32_t v) {
-    if (v == 0) return 0u;
-    const uint32_t a    = static_cast<uint32_t>(v < 0 ? -v : v);
-    const uint32_t e    = 31u - static_cast<uint32_t>(__clz(a));
-    const uint32_t sign = v < 0 ? 0x80u : 0u;
-    return sign | ((e + 7u) << 3) | (((a << 3) >> e) & 7u);
-}
-
-// 8 INT4 nibbles (low nibble first) -> two words of 4 E4M3 codes of (q - zp).
-__device__ __forceinline__ void nc_tm_int4x8(uint32_t q, int32_t zp, uint32_t& lo, uint32_t& hi) {
-    lo = 0u;
-    hi = 0u;
-#pragma unroll
-    for (uint32_t i = 0u; i < 4u; ++i) {
-        lo |= nc_tm_int_e4m3(static_cast<int32_t>((q >> (4u * i)) & 15u) - zp) << (8u * i);
-        hi |= nc_tm_int_e4m3(static_cast<int32_t>((q >> (16u + 4u * i)) & 15u) - zp) << (8u * i);
-    }
 }
 #endif
 
@@ -1287,19 +1311,24 @@ __global__ void nc_fp8_act_quant_kernel(const uint16_t* __restrict__ x, uint8_t*
 #endif
 }
 
-// Grid (ceil(M / 128), ceil(N / 128)); 8 warps = 4 row slices x 2 column slices, each 32 x 64 = m16 x 2, n8 x 8.
-// SMEM is double-buffered: one barrier per k-step.
-// INT4 keeps per-column scales and a zero-initialised MMA tile live on top of the 64 accumulators, which spills at the
-// 128-register cap of 2 blocks / SM; it therefore only asks for 1 (cap 255).
+// Grid (ceil(M / 128), ceil(N / 64)); 8 warps = 4 row slices (32 rows) x 2 column slices (32 cols = m16 x 2, n8 x 4).
+// True 2-stage SMEM pipeline with __launch_bounds__(256, 2) across BOTH FP8 and INT4-g32 weights (32 F32 acc/thread,
+// REG <= 116, STACK:0 LOCAL:0, 2 CTAs/SM = 18.5 KiB SMEM/CTA):
+//   - A (and FP8 B): 16 B cp.async.cg.shared.global with src_bytes = 0 zero-fill on tail rows/cols.
+//   - INT4 B: all 256 threads prefetch 1 uint32 (8 nibbles, coalesced 16 B per 4 lanes) + 1 uint32 meta in 2 VGPRs
+//     while the 8 warp-level m16n8k32 E4M3 MMAs execute, then unpack via branchless __byte_perm LUT into s_b[nxt].
 template <bool kInt4, bool kOutF32>
-__launch_bounds__(kTmThreads, kInt4 ? 1 : 2)
+__launch_bounds__(kTmThreads, 2)
 __global__ void nc_fp8_trunk_mma_kernel(const uint8_t* __restrict__ x8, const float* __restrict__ xs,
                                         const void* __restrict__ wq, const void* __restrict__ waux,
                                         void* __restrict__ out, uint32_t M, uint32_t N, uint32_t K, uint32_t ldc) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-    __shared__ __align__(16) uint32_t s_a[2][kTmTile][kTmRowB / 4u];
-    __shared__ __align__(16) uint32_t s_b[2][kTmTile][kTmRowB / 4u];
-    __shared__ float                  s_sc[2][kTmTile];
+    __shared__ __align__(16) uint32_t s_a[2][kTmTileM][kTmRowWords];
+    __shared__ __align__(16) uint32_t s_b[2][kTmTileN][kTmRowWords];
+    __shared__ float                  s_sc[2][kTmTileN];
+
+    const uint32_t kc = K / 32u;
+    if (kc == 0u) return;
 
     const uint32_t tid  = threadIdx.x;
     const uint32_t lane = nc_lane();
@@ -1308,73 +1337,93 @@ __global__ void nc_fp8_trunk_mma_kernel(const uint8_t* __restrict__ x8, const fl
     const uint32_t warp = tid >> 5;
     const uint32_t wm   = warp & 3u;
     const uint32_t wn   = warp >> 2;
-    const uint32_t m0   = blockIdx.x * kTmTile;
-    const uint32_t n0   = blockIdx.y * kTmTile;
-    const uint32_t kc   = K / 32u;
+    const uint32_t m0   = blockIdx.x * kTmTileM;
+    const uint32_t n0   = blockIdx.y * kTmTileN;
 
-    // Staging: A = one uint4 per thread (row tid / 2, half tid & 1). B = the same for FP8; for INT4 one packed uint4
-    // (32 nibbles) per column, loaded by threads 0..127.
-    const uint32_t lr    = tid >> 1;
-    const uint32_t half  = tid & 1u;
-    const bool     a_on  = m0 + lr < M;
-    const uint32_t b_row = kInt4 ? tid : lr;
-    const bool     b_on  = b_row < kTmTile && n0 + b_row < N;
+    // A producer (all 256 threads): row lr = tid >> 1 (0..127), half = tid & 1 (0..1), 16 B per thread.
+    const uint32_t     lr            = tid >> 1;
+    const uint32_t     half          = tid & 1u;
+    const bool         a_on          = (m0 + lr) < M;
+    const uint8_t*     a_gbase       = a_on ? (x8 + uint64_t(m0 + lr) * K + half * 16u) : x8;
+    const uint32_t     a_bytes       = a_on ? 16u : 0u;
+    const uint64_t     a_kstep       = a_on ? 32u : 0u;
+    const uint32_t     s_a_s0        = static_cast<uint32_t>(__cvta_generic_to_shared(&s_a[0][lr][half * 4u]));
+    constexpr uint32_t kSaStageBytes = kTmTileM * kTmRowWords * sizeof(uint32_t);
 
-    float acc[2][8][4];
+    // B producer:
+    //   - kInt4 : all 256 threads unpack 1 uint32 (8 nibbles): b_col = tid >> 2 (0..63), b_word = tid & 3 (0..3).
+    //   - !kInt4: threads 0..127 issue 16 B cp.async for col lr (0..63), half (0..1).
+    [[maybe_unused]] const uint32_t  b_col         = tid >> 2;
+    [[maybe_unused]] const uint32_t  b_word        = tid & 3u;
+    [[maybe_unused]] const bool      b4_on         = (n0 + b_col) < N;
+    [[maybe_unused]] const uint64_t  b4_g0         = b4_on ? (uint64_t(n0 + b_col) * kc) : 0ull;
+    [[maybe_unused]] const uint32_t* wq4_ptr       = kInt4 ? (static_cast<const uint32_t*>(wq) + b4_g0 * 4u + b_word)
+                                                           : nullptr;
+    [[maybe_unused]] const uint32_t* wa4_ptr       = kInt4 ? (static_cast<const uint32_t*>(waux) + b4_g0) : nullptr;
+    [[maybe_unused]] const bool      bfp8_on       = !kInt4 && (tid < 128u) && ((n0 + lr) < N);
+    [[maybe_unused]] const uint8_t*  b8_gbase      = !kInt4
+                                                         ? (bfp8_on ? (static_cast<const uint8_t*>(wq) +
+                                                                       uint64_t(n0 + lr) * K + half * 16u)
+                                                                    : static_cast<const uint8_t*>(wq))
+                                                         : nullptr;
+    [[maybe_unused]] const uint32_t  b8_bytes      = bfp8_on ? 16u : 0u;
+    [[maybe_unused]] const uint64_t  b8_kstep      = bfp8_on ? 32u : 0u;
+    [[maybe_unused]] const uint32_t  s_b_s0        = (!kInt4 && tid < 128u)
+                                                         ? static_cast<uint32_t>(
+                                                               __cvta_generic_to_shared(&s_b[0][lr][half * 4u]))
+                                                         : 0u;
+    [[maybe_unused]] constexpr uint32_t kSbStageBytes = kTmTileN * kTmRowWords * sizeof(uint32_t);
+
+    // Prologue: load stage 0 (ks = 0).
+    nc_cp16(s_a_s0, a_gbase, a_bytes);
+    if constexpr (kInt4) {
+        nc_cp_commit();
+        const uint32_t qw0   = b4_on ? __ldg(wq4_ptr) : 0u;
+        const uint32_t meta0 = b4_on ? __ldg(wa4_ptr) : 0u;
+        uint32_t       lo0, hi0;
+        nc_tm_int4x8(qw0, meta0 >> 16, lo0, hi0);
+        s_b[0][b_col][2u * b_word]      = lo0;
+        s_b[0][b_col][2u * b_word + 1u] = hi0;
+        if (b_word == 0u) s_sc[0][b_col] = __uint_as_float((meta0 & 0xFFFFu) << 16);
+    } else {
+        if (tid < 128u) nc_cp16(s_b_s0, b8_gbase, b8_bytes);
+        nc_cp_commit();
+    }
+
+    float acc[2][4][4];
 #pragma unroll
-    for (uint32_t i = 0u; i < 2u; ++i) {
+    for (uint32_t mi = 0u; mi < 2u; ++mi) {
 #pragma unroll
-        for (uint32_t j = 0u; j < 8u; ++j) {
+        for (uint32_t nt = 0u; nt < 4u; ++nt) {
 #pragma unroll
-            for (uint32_t e = 0u; e < 4u; ++e) acc[i][j][e] = 0.0f;
+            for (uint32_t e = 0u; e < 4u; ++e) acc[mi][nt][e] = 0.0f;
         }
     }
 
+    nc_cp_wait_all();
+    __syncthreads();
+
     for (uint32_t ks = 0u; ks < kc; ++ks) {
-        const uint32_t st = ks & 1u;
-        uint4          a  = make_uint4(0u, 0u, 0u, 0u);
-        if (a_on) a = *reinterpret_cast<const uint4*>(x8 + uint64_t(m0 + lr) * K + ks * 32u + half * 16u);
-        uint32_t* da = &s_a[st][lr][half * 4u];
-        da[0]        = a.x;
-        da[1]        = a.y;
-        da[2]        = a.z;
-        da[3]        = a.w;
-        if constexpr (kInt4) {
-            if (tid < kTmTile) {
-                uint4   q  = make_uint4(0u, 0u, 0u, 0u);
-                int32_t zp = 0;
-                float   sc = 0.0f;
-                if (b_on) {
-                    const uint64_t g    = uint64_t(n0 + b_row) * kc + ks;
-                    const uint32_t meta = static_cast<const uint32_t*>(waux)[g];
-                    q                   = static_cast<const uint4*>(wq)[g];
-                    zp                  = static_cast<int32_t>((meta >> 16) & 0xFu);
-                    sc                  = __uint_as_float((meta & 0xFFFFu) << 16);
+        const uint32_t st       = ks & 1u;
+        const uint32_t nxt      = st ^ 1u;
+        const bool     has_next = (ks + 1u) < kc;
+
+        [[maybe_unused]] uint32_t qw_next   = 0u;
+        [[maybe_unused]] uint32_t meta_next = 0u;
+        if (has_next) {
+            const uint64_t kn = ks + 1u;
+            nc_cp16(s_a_s0 + nxt * kSaStageBytes, a_gbase + kn * a_kstep, a_bytes);
+            if constexpr (kInt4) {
+                nc_cp_commit();
+                if (b4_on) {
+                    qw_next   = __ldg(wq4_ptr + kn * 4u);
+                    meta_next = __ldg(wa4_ptr + kn);
                 }
-                const uint32_t qw[4] = {q.x, q.y, q.z, q.w};
-                uint32_t*      db    = &s_b[st][b_row][0];
-#pragma unroll
-                for (uint32_t j = 0u; j < 4u; ++j) {
-                    uint32_t lo = 0u, hi = 0u;
-                    if (b_on) nc_tm_int4x8(qw[j], zp, lo, hi);
-                    db[2u * j]      = lo;
-                    db[2u * j + 1u] = hi;
-                }
-                s_sc[st][b_row] = sc;
+            } else {
+                if (tid < 128u) nc_cp16(s_b_s0 + nxt * kSbStageBytes, b8_gbase + kn * b8_kstep, b8_bytes);
+                nc_cp_commit();
             }
-        } else {
-            uint4 b = make_uint4(0u, 0u, 0u, 0u);
-            if (b_on) {
-                b = *reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(wq) + uint64_t(n0 + b_row) * K +
-                                                    ks * 32u + half * 16u);
-            }
-            uint32_t* db = &s_b[st][b_row][half * 4u];
-            db[0]        = b.x;
-            db[1]        = b.y;
-            db[2]        = b.z;
-            db[3]        = b.w;
         }
-        __syncthreads();
 
         // m16n8k32 fragments: a0..a3 = rows {gid, gid+8} x k {4 tig, 16 + 4 tig}; b0, b1 = column gid.
         uint32_t fa[2][4];
@@ -1387,11 +1436,11 @@ __global__ void nc_fp8_trunk_mma_kernel(const uint8_t* __restrict__ x8, const fl
             fa[mi][3]        = s_a[st][r + 8u][4u + tig];
         }
 #pragma unroll
-        for (uint32_t nt = 0u; nt < 8u; ++nt) {
-            const uint32_t c  = wn * 64u + nt * 8u;
-            const uint32_t b0 = s_b[st][c + gid][tig];
-            const uint32_t b1 = s_b[st][c + gid][4u + tig];
-            float          sc0 = 1.0f, sc1 = 1.0f;
+        for (uint32_t nt = 0u; nt < 4u; ++nt) {
+            const uint32_t         c   = wn * 32u + nt * 8u;
+            const uint32_t         b0  = s_b[st][c + gid][tig];
+            const uint32_t         b1  = s_b[st][c + gid][4u + tig];
+            [[maybe_unused]] float sc0 = 1.0f, sc1 = 1.0f;
             if constexpr (kInt4) {
                 sc0 = s_sc[st][c + 2u * tig];
                 sc1 = s_sc[st][c + 2u * tig + 1u];
@@ -1425,6 +1474,18 @@ __global__ void nc_fp8_trunk_mma_kernel(const uint8_t* __restrict__ x8, const fl
                 }
             }
         }
+
+        if (has_next) {
+            if constexpr (kInt4) {
+                uint32_t lo_n, hi_n;
+                nc_tm_int4x8(qw_next, meta_next >> 16, lo_n, hi_n);
+                s_b[nxt][b_col][2u * b_word]      = lo_n;
+                s_b[nxt][b_col][2u * b_word + 1u] = hi_n;
+                if (b_word == 0u) s_sc[nxt][b_col] = __uint_as_float((meta_next & 0xFFFFu) << 16);
+            }
+            nc_cp_wait_all();
+            __syncthreads();
+        }
     }
 
     // c0, c1 = row gid, cols {2 tig, 2 tig + 1}; c2, c3 = row gid + 8, same cols.
@@ -1437,8 +1498,8 @@ __global__ void nc_fp8_trunk_mma_kernel(const uint8_t* __restrict__ x8, const fl
             const float    sx   = xs[m];
             const uint64_t base = uint64_t(m) * ldc;
 #pragma unroll
-            for (uint32_t nt = 0u; nt < 8u; ++nt) {
-                const uint32_t n = n0 + wn * 64u + nt * 8u + 2u * tig;
+            for (uint32_t nt = 0u; nt < 4u; ++nt) {
+                const uint32_t n = n0 + wn * 32u + nt * 8u + 2u * tig;
                 if (n >= N) continue; // N is even: both columns of the pair are valid together
                 float v0 = acc[mi][nt][2u * h] * sx;
                 float v1 = acc[mi][nt][2u * h + 1u] * sx;
@@ -1505,8 +1566,19 @@ void nc_set_int4_fp8_mma_override_for_test(int mode) noexcept {
     g_nc_int4_fp8_mma_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
 }
 
+Status nc_int4_e4m3_lut_probe(CudaStream& stream, BufferView out_u32) {
+    constexpr const char* fn = "nc_int4_e4m3_lut_probe";
+    if (!nc_holds(out_u32, 256u * 2u * sizeof(uint32_t)) || !nc_aligned(out_u32, 4u)) {
+        return nc_bad(fn, "out_u32 must hold 512 U32 words (4 B aligned)");
+    }
+    const cudaStream_t st = static_cast<cudaStream_t>(stream.raw_stream());
+    nc_int4_e4m3_lut_probe_kernel<<<dim3(1u), dim3(256u), 0, st>>>(out_u32.dev_ptr<uint32_t>());
+    return nc_cuda(cudaGetLastError(), fn);
+}
+
 Status nc_fp8_trunk_mma(CudaStream& stream, BufferView x_bf16, BufferView w_q, BufferView w_aux, BufferView scratch,
-                        BufferView out, uint32_t M, uint32_t N, uint32_t K, uint32_t ldc, bool out_f32, bool int4) {
+                        BufferView out, uint32_t M, uint32_t N, uint32_t K, uint32_t ldc, bool out_f32, bool int4,
+                        bool reuse_quant) {
     constexpr const char* fn = "nc_fp8_trunk_mma";
     if (M == 0u) return Status::Ok();
     if (!nc_fp8_trunk_mma_shape_ok(M, N, K) || ldc < N) return nc_bad(fn, "unsupported shape");
@@ -1521,12 +1593,16 @@ Status nc_fp8_trunk_mma(CudaStream& stream, BufferView x_bf16, BufferView w_q, B
         return nc_bad(fn, "alignment (x/weights/scratch 16 B) required");
     }
     // Activation quantization is per row, so M may be split into any chunks that fit the scratch without changing bits.
-    uint32_t chunk = M;
-    if (scratch.size < nc_fp8_trunk_scratch_bytes(M, K)) {
+    // Reusing `(codes, xs)` from a preceding sibling projection is valid iff the entire `[M, K]` activation fit in one
+    // unchunked pass (`scratch.size >= nc_fp8_trunk_scratch_bytes(M, K)`).
+    const bool full_fit = scratch.size >= nc_fp8_trunk_scratch_bytes(M, K);
+    uint32_t   chunk    = M;
+    if (!full_fit) {
         const uint64_t fit = scratch.size > 16u ? (scratch.size - 16u) / (uint64_t(K) + 4u) : 0u;
-        chunk              = static_cast<uint32_t>(std::min<uint64_t>(fit, M)) / kTmTile * kTmTile;
+        chunk              = static_cast<uint32_t>(std::min<uint64_t>(fit, M)) / kTmTileM * kTmTileM;
         if (chunk == 0u) return nc_bad(fn, "scratch smaller than one 128-row chunk");
     }
+    const bool skip_quant = reuse_quant && full_fit;
 
     const cudaStream_t st    = static_cast<cudaStream_t>(stream.raw_stream());
     uint8_t*           codes = scratch.dev_ptr<uint8_t>();
@@ -1534,14 +1610,16 @@ Status nc_fp8_trunk_mma(CudaStream& stream, BufferView x_bf16, BufferView w_q, B
     const void*        wa    = w_aux.dev_ptr<const uint8_t>();
     for (uint32_t off = 0u; off < M; off += chunk) {
         const uint32_t  rows = std::min(chunk, M - off);
-        float*          xs  = reinterpret_cast<float*>(codes + ((uint64_t(rows) * K + 15u) & ~uint64_t(15u)));
-        const uint16_t* x   = x_bf16.dev_ptr<const uint16_t>() + uint64_t(off) * K;
-        void*           dst = out.dev_ptr<uint8_t>() + uint64_t(off) * ldc * elem;
-        nc_fp8_act_quant_kernel<<<rows, kTmThreads, 0, st>>>(x, codes, xs, K);
-        const Status q = nc_cuda(cudaGetLastError(), "nc_fp8_trunk_mma(quantize)");
-        if (!q.ok()) return q;
+        float*          xs   = reinterpret_cast<float*>(codes + ((uint64_t(rows) * K + 15u) & ~uint64_t(15u)));
+        const uint16_t* x    = x_bf16.dev_ptr<const uint16_t>() + uint64_t(off) * K;
+        void*           dst  = out.dev_ptr<uint8_t>() + uint64_t(off) * ldc * elem;
+        if (!skip_quant) {
+            nc_fp8_act_quant_kernel<<<rows, kTmThreads, 0, st>>>(x, codes, xs, K);
+            const Status q = nc_cuda(cudaGetLastError(), "nc_fp8_trunk_mma(quantize)");
+            if (!q.ok()) return q;
+        }
 
-        const dim3 grid((rows + kTmTile - 1u) / kTmTile, (N + kTmTile - 1u) / kTmTile);
+        const dim3 grid((rows + kTmTileM - 1u) / kTmTileM, (N + kTmTileN - 1u) / kTmTileN);
         if (int4) {
             if (out_f32) {
                 nc_fp8_trunk_mma_kernel<true, true><<<grid, kTmThreads, 0, st>>>(codes, xs, wq, wa, dst, rows, N, K,

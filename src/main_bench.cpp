@@ -146,7 +146,7 @@ SpecMode parse_spec_mode(const std::string& s) {
     if (s == "suffix" || s == "suffix-only") return SpecMode::SuffixOnly;
     if (s == "dspark") return SpecMode::DSpark;
     if (s == "cascade") return SpecMode::Cascade;
-    if (s == "mtp") return SpecMode::Mtp;
+    if (s == "mtp" || s == "suffix+mtp") return SpecMode::Mtp;
     if (s == "dflash" || s == "dflash2") return SpecMode::DFlash;
     if (s == "solospec") return SpecMode::SoloSpec;
     throw std::invalid_argument("Unknown --spec: " + s);

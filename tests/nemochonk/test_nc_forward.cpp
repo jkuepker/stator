@@ -21,6 +21,7 @@
 #include "models/nemochonk/nc_config.hpp"
 #include "models/nemochonk/nc_constants.hpp"
 #include "models/nemochonk/nc_graph.hpp"
+#include "models/nemochonk/nc_policy.hpp"
 #include "models/nemochonk/nc_weights.hpp"
 
 #include "format/bundle_mmap.hpp"
@@ -1544,6 +1545,134 @@ void test_wave6_research_and_rollbacks(const fs::path& fx, const std::vector<int
     CHECK(tp2_off.size() == 16u && tp2_off == tp2_cc_on && tp2_off == tp2_cc_off);
 }
 
+// =====================================================================================================================
+// 10. Wave 9 MorphSpecDrafter + L2 MorphSessionCorpus + SpecMode::SuffixOnly + Wave 9 Knobs (TP=1 & TP=2 0-bit Parity)
+// =====================================================================================================================
+void test_wave9_morph_spec_and_rollbacks(const fs::path& fx, const std::vector<int32_t>& base_prompt) {
+    std::printf("\n[10] Wave 9 MorphSpecDrafter + L2 Corpus + SuffixOnly + Knobs (0-bit T=0 Parity TP=1 & TP=2)\n");
+    ScopedEnv e_no_q("STATOR_NO_NC_TRUNK_QUANT", nullptr);
+    ScopedEnv e_no_f("STATOR_NO_NC_TRUNK_FP8", nullptr);
+    ScopedEnv e_mode("STATOR_NC_TRUNK_QUANT", "e32");
+
+    std::vector<int32_t> span24(base_prompt.begin(), base_prompt.begin() + std::min<size_t>(24u, base_prompt.size()));
+    while (span24.size() < 24u) span24.push_back(static_cast<int32_t>((span24.size() * 7u + 3u) % 128u));
+
+    // Reference 16-token greedy continuation from `span24` (SpecMode::Off)
+    std::vector<int32_t> ref_span_out;
+    {
+        EngineConfig c = make_cfg(fx / "tiny_tp1.stator", /*cuda_graphs=*/true, SpecMode::Off, 0u);
+        c.strict_rows_exact = true;
+        std::unique_ptr<NemoChonkEngine> eng;
+        CHECK_OK(open_engine(c, &eng));
+        if (!eng) return;
+        NcDebugOptions o{};
+        o.new_tokens = 16u;
+        o.use_spec   = 0u;
+        NcDebugResult r;
+        CHECK_OK(eng->debug_generate(span24, o, &r));
+        ref_span_out = r.tokens;
+    }
+    CHECK(ref_span_out.size() == 16u);
+
+    // 10a. SpecMode::SuffixOnly (`--spec suffix`): zero neural MTP calls; request 1 warms shared L2 MorphSessionCorpus
+    //      (>= 16 tokens), request 2 on the same `span24` hits L2 MorphSessionCorpus directly via MorphSpecDrafter
+    //      (`spec_steps > 0`, `spec_accepted > 0`, 0-bit exact vs SpecMode::Off!) on BOTH CB and serial!
+    for (int serial_mode = 0; serial_mode < 2; ++serial_mode) {
+        ScopedEnv    e_ser("STATOR_NO_NC_CONT_BATCH", serial_mode ? "1" : nullptr);
+        EngineConfig c      = make_cfg(fx / "tiny_tp1.stator", /*cuda_graphs=*/true, SpecMode::SuffixOnly, 3u);
+        c.strict_rows_exact = true;
+        std::unique_ptr<NemoChonkEngine> eng;
+        CHECK_OK(open_engine(c, &eng));
+        if (!eng) continue;
+        CHECK(eng->server_info().spec_mode == "suffix");
+        CHECK(eng->server_info().draft_tier == "morph_spec");
+        CHECK(eng->metrics_snapshot().spec_enabled);
+
+        CHECK_OK(eng->start());
+        SamplingParams sp;
+        sp.temperature = 0.0f;
+        sp.max_tokens  = 16u;
+        sp.ignore_eos  = true;
+        Collector c_warm, c_hit;
+        run_request(*eng, span24, sp, 1001u + uint64_t(serial_mode) * 10u, &c_warm);
+        run_request(*eng, span24, sp, 1002u + uint64_t(serial_mode) * 10u, &c_hit);
+        const auto m = eng->metrics_snapshot();
+        std::printf("  [TP1 SuffixOnly %s] warm_eq=%s hit_eq=%s hit_steps=%u hit_prop=%u hit_acc=%u\n",
+                    serial_mode ? "serial" : "cb", c_warm.toks == ref_span_out ? "YES" : "NO",
+                    c_hit.toks == ref_span_out ? "YES" : "NO", c_hit.metrics.spec_steps, c_hit.metrics.spec_proposed,
+                    c_hit.metrics.spec_accepted);
+        CHECK(c_warm.toks == ref_span_out && c_hit.toks == ref_span_out);
+        CHECK(c_hit.metrics.spec_steps > 0u && c_hit.metrics.spec_proposed >= 2u && c_hit.metrics.spec_accepted >= 2u);
+        CHECK(m.spec_drafts_total == uint64_t(c_warm.metrics.spec_steps) + c_hit.metrics.spec_steps);
+        eng->stop();
+    }
+
+    // 10b. TP=2 Loopback: SpecMode::SuffixOnly + MorphSpecDrafter (request 1 warms L2 corpus -> request 2 hits & 0-bit matches!)
+    {
+        EngineConfig c0      = make_cfg(fx / "tiny_tp2_r0.stator", /*cuda_graphs=*/true, SpecMode::SuffixOnly, 3u);
+        EngineConfig c1      = make_cfg(fx / "tiny_tp2_r1.stator", /*cuda_graphs=*/true, SpecMode::SuffixOnly, 3u);
+        c0.strict_rows_exact = true;
+        c1.strict_rows_exact = true;
+        c0.tp_size = 2u; c0.tp_rank = 0u; c0.tp_loopback = true; c0.tp_master_addr = "127.0.0.1"; c0.tp_master_port = 29755u;
+        c1.tp_size = 2u; c1.tp_rank = 1u; c1.tp_loopback = true; c1.tp_master_addr = "127.0.0.1"; c1.tp_master_port = 29755u;
+
+        std::unique_ptr<NemoChonkEngine> e0, e1;
+        Status s0 = Status::Ok(), s1 = Status::Ok();
+        std::thread t1([&] { s1 = open_engine(c1, &e1); });
+        s0 = open_engine(c0, &e0);
+        t1.join();
+        CHECK_OK(s0);
+        CHECK_OK(s1);
+        if (e0 && e1) {
+            CHECK_OK(e0->start());
+            CHECK_OK(e1->start());
+            SamplingParams sp;
+            sp.temperature = 0.0f;
+            sp.max_tokens  = 16u;
+            sp.ignore_eos  = true;
+            Collector r_warm, r_hit;
+            run_request(*e0, span24, sp, 1020u, &r_warm);
+            run_request(*e0, span24, sp, 1021u, &r_hit);
+            NcDebugOptions dbg_o{};
+            dbg_o.new_tokens = 16u;
+            dbg_o.use_spec   = 1u;
+            NcDebugResult r_dbg;
+            CHECK_OK(e0->debug_generate(span24, dbg_o, &r_dbg));
+            std::printf("  [TP2 SuffixOnly] warm_eq=%s hit_eq=%s dbg_eq=%s hit_acc=%u dbg_acc=%llu\n",
+                        r_warm.toks == ref_span_out ? "YES" : "NO", r_hit.toks == ref_span_out ? "YES" : "NO",
+                        r_dbg.tokens == ref_span_out ? "YES" : "NO", r_hit.metrics.spec_accepted,
+                        static_cast<unsigned long long>(r_dbg.spec_accepted));
+            CHECK(r_warm.toks == ref_span_out && r_hit.toks == ref_span_out && r_dbg.tokens == ref_span_out);
+            CHECK(r_hit.metrics.spec_accepted >= 2u && r_dbg.spec_accepted >= 2u);
+            e0->stop();
+            e1->stop();
+        }
+    }
+
+    // 10c. Wave 9 Rollback & Opt-In Knobs (`STATOR_NO_NC_W9_MORPH_SPEC=1`, `STATOR_NO_NC_W9_GROUP_GEMV=1`,
+    //      `STATOR_NC_W9_SPARSE_FFN=1`): all 0-bit identical to `ref_span_out`!
+    {
+        ScopedEnv e_nm("STATOR_NO_NC_W9_MORPH_SPEC", "1");
+        ScopedEnv e_ng("STATOR_NO_NC_W9_GROUP_GEMV", "1");
+        ScopedEnv e_sf("STATOR_NC_W9_SPARSE_FFN", "1");
+        EngineConfig c      = make_cfg(fx / "tiny_tp1.stator", /*cuda_graphs=*/true, SpecMode::Mtp, 3u);
+        c.strict_rows_exact = true;
+        std::unique_ptr<NemoChonkEngine> eng;
+        CHECK_OK(open_engine(c, &eng));
+        if (eng) {
+            CHECK(eng->server_info().draft_tier == "mtp_layers.0");
+            NcDebugOptions o{};
+            o.new_tokens = 16u;
+            o.use_spec   = 1u;
+            NcDebugResult r;
+            CHECK_OK(eng->debug_generate(span24, o, &r));
+            std::printf("  [TP1 W9 knobs: NO_MORPH=1 NO_GROUP=1 SPARSE_FFN=1] exact_match=%s\n",
+                        r.tokens == ref_span_out ? "YES" : "NO");
+            CHECK(r.tokens == ref_span_out);
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1613,6 +1742,7 @@ int main(int argc, char** argv) {
     test_continuous_batching(scratch, prompt_ids);
     test_prefix_cache_and_sampled_mtp(scratch, prompt_ids);
     test_wave6_research_and_rollbacks(scratch, prompt_ids);
+    test_wave9_morph_spec_and_rollbacks(scratch, prompt_ids);
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
     std::printf("\n%s: test_nc_forward %d checks, %d failures (%.1f s)\n", g_fail ? "FAIL" : "PASS", g_checks, g_fail,

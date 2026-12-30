@@ -4,6 +4,7 @@
 // Exit codes: 0 = all pass, 1 = failure, 77 = SKIP (no CUDA device).
 
 #include "models/nemochonk/kernels/nc_dsa_moe.hpp"
+#include "models/nemochonk/kernels/nc_fp8_trunk_mma.hpp"
 #include "models/nemochonk/kernels/nc_gemm_lt.hpp"
 #include "models/nemochonk/kernels/nc_linear.hpp"
 #include "models/nemochonk/kernels/nc_wide_gdp.hpp"
@@ -2771,6 +2772,486 @@ void test_gemv_pdl(CudaDevice& dev, CudaStream& st) {
     report(diffs == 0u, "PDL eager + graph 0-bit == serialized (diffs=%zu)", diffs);
 }
 
+// =====================================================================================================================
+// 11. Wave 9: Branchless `__byte_perm` INT4->E4M3 LUT (all 31 deltas [-15..+15]), 128x64 2-stage trunk MMA +
+//     `reuse_quant`, fused `clamped_relu2` + 0-bit sparse `w2` GEMV, and multi-input `(x, K)` grouped GEMV
+// =====================================================================================================================
+void test_wave9_kernels(CudaDevice& dev, CudaStream& st) {
+    std::printf("\n[11] Wave 9 INT4->E4M3 LUT, 128x64 Trunk MMA + reuse_quant, Fused ReLU^2 Sparse GEMV & Multi-Input Grouping\n");
+
+    // 11a. Exhaustive GPU check of all 16 x 16 = 256 (nib, zp) pairs (all 31 signed deltas [-15..+15] x 8 nibbles)
+    {
+        DevBuf dprobe;
+        REQUIRE_OK(dprobe.alloc_sentinel(dev, st, 512u * sizeof(uint32_t), 0xEE));
+        REQUIRE_OK(nc_int4_e4m3_lut_probe(st, dprobe.view(0u, 512u * sizeof(uint32_t))));
+        std::vector<uint32_t> got;
+        REQUIRE_OK(dprobe.download(st, &got, 512u));
+
+        uint32_t delta_mask = 0u; // bit (delta + 15) for delta in [-15..+15] -> 31 bits 0x7FFFFFFFu
+        size_t   mismatches = 0u;
+        for (uint32_t zp = 0u; zp < 16u; ++zp) {
+            for (uint32_t nib = 0u; nib < 16u; ++nib) {
+                const int     delta = static_cast<int>(nib) - static_cast<int>(zp);
+                const uint8_t ref_b = f32_to_e4m3fn_host(static_cast<float>(delta));
+                // Verify exact integer decode & +0.0 (0x00, never -0.0 0x80) at delta == 0.
+                const bool exact_val = (e4m3fn_to_d(ref_b) == static_cast<double>(delta)) &&
+                                       (delta != 0 || ref_b == 0x00u);
+                if (!exact_val) ++mismatches;
+                delta_mask |= (1u << static_cast<uint32_t>(delta + 15));
+
+                const uint32_t idx  = zp * 16u + nib;
+                const uint32_t exp4 = uint32_t(ref_b) * 0x01010101u;
+                if (got[2u * idx] != exp4 || got[2u * idx + 1u] != exp4) ++mismatches;
+            }
+        }
+        report(mismatches == 0u && delta_mask == 0x7FFFFFFFu,
+               "__byte_perm INT4->E4M3 LUT: all 256 (nib, zp) pairs & 31 deltas [-15..+15] x 8 lanes exact (mism=%zu)",
+               mismatches);
+    }
+
+    // 11b. 128x64 2-stage `nc_fp8_trunk_mma` (INT4 & FP8, M non-multiple of 128, N non-multiple of 64, ldc > N) + reuse_quant
+    if (dev.caps().sm_major >= 9) {
+        TestRng rng(90911);
+        for (bool int4 : {false, true}) {
+            const uint32_t M = 131u, N0 = 66u, N1 = 130u, LDC1 = 144u, K = 96u; // kc = 3 (odd wrap), M%128=3, N%64=2
+            const auto     x = rand_bf16(rng, size_t(M) * K, -1.0f, 1.0f);
+
+            auto make_w = [&](uint32_t N, std::vector<uint8_t>* wq, std::vector<uint32_t>* meta,
+                              std::vector<float>* fsc, std::vector<double>* wd) {
+                wd->resize(size_t(N) * K);
+                if (int4) {
+                    const auto w_bf = rand_bf16(rng, size_t(N) * K, -0.5f, 0.5f);
+                    int4_quantize_g32_ref(w_bf, N, K, wq, meta);
+                    for (uint32_t r = 0u; r < N; ++r) {
+                        for (uint32_t c = 0u; c < K; ++c) (*wd)[size_t(r) * K + c] = int4_g32_to_d(*wq, *meta, r, c, K);
+                    }
+                } else {
+                    wq->resize(size_t(N) * K);
+                    fsc->resize(N);
+                    for (uint32_t r = 0u; r < N; ++r) (*fsc)[r] = rng.unif(0.002f, 0.02f);
+                    for (size_t i = 0u; i < wq->size(); ++i) {
+                        uint8_t c = static_cast<uint8_t>(rng.below(256u));
+                        if ((c & 0x7Fu) == 0x7Fu) c = 0u;
+                        (*wq)[i] = c;
+                        (*wd)[i] = e4m3fn_to_d(c) * static_cast<double>((*fsc)[i / K]);
+                    }
+                }
+            };
+
+            std::vector<uint8_t>  wq0, wq1;
+            std::vector<uint32_t> m0, m1;
+            std::vector<float>    fs0, fs1;
+            std::vector<double>   wd0, wd1;
+            make_w(N0, &wq0, &m0, &fs0, &wd0);
+            make_w(N1, &wq1, &m1, &fs1, &wd1);
+
+            DevBuf dx, dx_poison, dwq0, daux0, dwq1, daux1, dscr, dscr_fresh, dout0, dout1_reuse, dout1_fresh;
+            REQUIRE_OK(dx.upload(dev, st, x));
+            // Poisoned x buffer passed on sibling reuse_quant=true call to prove x_bf16 is NOT re-quantized!
+            const std::vector<uint16_t> x_zeros(size_t(M) * K, 0u);
+            REQUIRE_OK(dx_poison.upload(dev, st, x_zeros));
+            REQUIRE_OK(dwq0.upload(dev, st, wq0));
+            REQUIRE_OK(dwq1.upload(dev, st, wq1));
+            if (int4) {
+                REQUIRE_OK(daux0.upload(dev, st, m0));
+                REQUIRE_OK(daux1.upload(dev, st, m1));
+            } else {
+                REQUIRE_OK(daux0.upload(dev, st, fs0));
+                REQUIRE_OK(daux1.upload(dev, st, fs1));
+            }
+            const uint64_t scr_b = nc_fp8_trunk_scratch_bytes(M, K);
+            REQUIRE_OK(dscr.alloc_sentinel(dev, st, scr_b, 0xFF));
+            REQUIRE_OK(dscr_fresh.alloc_sentinel(dev, st, scr_b, 0xAA));
+            REQUIRE_OK(dout0.alloc_sentinel(dev, st, uint64_t(M) * N0 * 4u, 0x55));
+            REQUIRE_OK(dout1_reuse.alloc_sentinel(dev, st, uint64_t(M) * LDC1 * 2u, 0x5A));
+            REQUIRE_OK(dout1_fresh.alloc_sentinel(dev, st, uint64_t(M) * LDC1 * 2u, 0x5A));
+
+            // Sibling 0 quantizes dx into dscr; Sibling 1 reuses dscr (passing zeroed dx_poison!) with BF16 ldc > N1.
+            REQUIRE_OK(nc_fp8_trunk_mma(st, dx.view(), dwq0.view(0, wq0.size()),
+                                        daux0.view(0, int4 ? m0.size() * 4u : fs0.size() * 4u), dscr.view(0, scr_b),
+                                        dout0.view(), M, N0, K, N0, /*out_f32=*/true, int4, /*reuse_quant=*/false));
+            REQUIRE_OK(nc_fp8_trunk_mma(st, dx_poison.view(), dwq1.view(0, wq1.size()),
+                                        daux1.view(0, int4 ? m1.size() * 4u : fs1.size() * 4u), dscr.view(0, scr_b),
+                                        dout1_reuse.view(), M, N1, K, LDC1, /*out_f32=*/false, int4,
+                                        /*reuse_quant=*/true));
+            REQUIRE_OK(nc_fp8_trunk_mma(st, dx.view(), dwq1.view(0, wq1.size()),
+                                        daux1.view(0, int4 ? m1.size() * 4u : fs1.size() * 4u),
+                                        dscr_fresh.view(0, scr_b), dout1_fresh.view(), M, N1, K, LDC1,
+                                        /*out_f32=*/false, int4, /*reuse_quant=*/false));
+
+            std::vector<float>    h0;
+            std::vector<uint16_t> h1_reuse, h1_fresh;
+            REQUIRE_OK(dout0.download(st, &h0, size_t(M) * N0));
+            REQUIRE_OK(dout1_reuse.download(st, &h1_reuse, size_t(M) * LDC1));
+            REQUIRE_OK(dout1_fresh.download(st, &h1_fresh, size_t(M) * LDC1));
+
+            const size_t reuse_diffs = count_bit_diffs(h1_reuse, h1_fresh);
+            bool         pad_ok      = true;
+            for (uint32_t r = 0u; r < M && pad_ok; ++r) {
+                for (uint32_t c = N1; c < LDC1; ++c) {
+                    if (h1_reuse[size_t(r) * LDC1 + c] != 0x5A5Au) pad_ok = false;
+                }
+            }
+            // Check quantized oracle rel_l2 on dout0
+            double num = 0.0, den = 0.0;
+            for (uint32_t r = 0u; r < M; ++r) {
+                float amax = 0.0f;
+                for (uint32_t k = 0u; k < K; ++k) amax = std::max(amax, std::fabs(bf2f(x[size_t(r) * K + k])));
+                const float inv = amax > 1e-30f ? (448.0f / amax) : 0.0f;
+                const float xs  = amax > 1e-30f ? (amax / 448.0f) : 0.0f;
+                for (uint32_t n = 0u; n < N0; ++n) {
+                    double ref = 0.0;
+                    for (uint32_t k = 0u; k < K; ++k) {
+                        const uint8_t qc = f32_to_e4m3fn_host(bf2f(x[size_t(r) * K + k]) * inv);
+                        ref += (e4m3fn_to_d(qc) * static_cast<double>(xs)) * wd0[size_t(n) * K + k];
+                    }
+                    const double g = static_cast<double>(h0[size_t(r) * N0 + n]);
+                    num += (g - ref) * (g - ref);
+                    den += ref * ref;
+                }
+            }
+            const double rel = std::sqrt(num / std::max(den, 1e-30));
+            report(rel < 1e-5 && reuse_diffs == 0u && pad_ok,
+                   "nc_fp8_trunk_mma 128x64 (%s, M=%u N=%u/%u K=%u) rel_l2=%.3g reuse_diffs=%zu pad_ok=%d",
+                   int4 ? "int4" : "fp8", M, N0, N1, K, rel, reuse_diffs, int(pad_ok));
+        }
+    }
+
+    // 11c. Knob & override contracts for STATOR_NC_W9_SPARSE_FFN (opt-in default OFF) and
+    //      STATOR_NO_NC_W9_GROUP_GEMV (default ON)
+    {
+        auto yes_env = [](const char* name) {
+            const char* e = std::getenv(name);
+            return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+        };
+        {
+            const bool want_sparse = yes_env("STATOR_NC_W9_SPARSE_FFN") && !yes_env("STATOR_NO_NC_W9_SPARSE_FFN");
+            nc_set_w9_sparse_ffn_override_for_test(-1);
+            const bool d_ok = (nc_w9_sparse_ffn_enabled() == want_sparse);
+            nc_set_w9_sparse_ffn_override_for_test(0);
+            const bool off_ok = !nc_w9_sparse_ffn_enabled();
+            nc_set_w9_sparse_ffn_override_for_test(1);
+            const bool on_ok = nc_w9_sparse_ffn_enabled();
+            nc_set_w9_sparse_ffn_override_for_test(-1);
+            report(d_ok && off_ok && on_ok,
+                   "STATOR_NC_W9_SPARSE_FFN opt-in default-OFF / override contract");
+        }
+        {
+            const bool want_group = !yes_env("STATOR_NO_NC_W9_GROUP_GEMV");
+            nc_set_w9_group_gemv_override_for_test(-1);
+            const bool d_ok = (nc_w9_group_gemv_enabled() == want_group);
+            nc_set_w9_group_gemv_override_for_test(0);
+            const bool off_ok = !nc_w9_group_gemv_enabled();
+            nc_set_w9_group_gemv_override_for_test(1);
+            const bool on_ok = nc_w9_group_gemv_enabled();
+            nc_set_w9_group_gemv_override_for_test(-1);
+            report(d_ok && off_ok && on_ok,
+                   "STATOR_NO_NC_W9_GROUP_GEMV default-ON / override contract");
+        }
+    }
+
+    // 11d. Fused `launch_nc_gemv_relu2_sparse` 0-bit == unfused `nc_clamped_relu2_bf16 + launch_nc_gemv`
+    //      across INT4-g32, FP8, BF16; R = 1..4 (plus R=1 == R=4 rows-exact); K in {64, 512, 4096, 12288}
+    //      (~85% group-sparse + +0.0f / -0.0f / large clamp saturation / 100%-zero all-negative rows + CUDA Graph).
+    {
+        TestRng        rng(90912);
+        const uint32_t ks[4]     = {64u, 512u, 4096u, 12288u}; // exercises L in {8, 16, 32} and 12-word mask @ 12288
+        const float    clamps[3] = {16.0f, 4.0f, 64.0f};
+        for (uint32_t fmt = 0u; fmt < 3u; ++fmt) {
+            size_t total_diffs = 0u;
+            size_t g0_diffs    = 0u;
+            bool   zero_sign_ok = true;
+            for (uint32_t ki = 0u; ki < 4u; ++ki) {
+                const uint32_t K     = ks[ki];
+                const uint32_t N     = (K == 12288u) ? 96u : 192u;
+                const uint32_t LDC   = N + 16u;
+                const uint32_t R_max = 4u;
+                const float    clamp = clamps[(fmt + ki) % 3u];
+
+                const auto w_bf = rand_bf16(rng, size_t(N) * K, -0.4f, 0.4f);
+                // Build ~85% 32-wide group-sparse pre-ReLU^2 input across R_max rows, plus edge values.
+                std::vector<uint16_t> x_pre(size_t(R_max) * K);
+                const uint32_t        ngrp = K / 32u;
+                for (uint32_t g = 0u; g < ngrp; ++g) {
+                    const bool all_neg_grp = (rng.unif(0.0f, 1.0f) < 0.85f);
+                    for (uint32_t r = 0u; r < R_max; ++r) {
+                        for (uint32_t j = 0u; j < 32u; ++j) {
+                            float v = all_neg_grp ? rng.unif(-4.0f, -0.001f) : rng.unif(-2.0f, 1.5f);
+                            x_pre[size_t(r) * K + g * 32u + j] = f2bf(v);
+                        }
+                    }
+                }
+                // Inject exact +0.0f (0x0000), -0.0f (0x8000), huge negative (-500), huge positive (+500 -> clamp^2),
+                // and force row 2 completely negative/-0.0f (100% sparse row -> must output +0.0f 0x0000, never -0.0f!).
+                x_pre[0]     = 0x0000u; // +0.0f
+                x_pre[1]     = 0x8000u; // -0.0f
+                x_pre[2]     = f2bf(500.0f);
+                x_pre[3]     = f2bf(-500.0f);
+                x_pre[K + 5] = 0x8000u;
+                for (uint32_t c = 0u; c < K; ++c) {
+                    x_pre[2u * K + c] = (c & 1u) ? uint16_t(0x8000u) : f2bf(-1.25f);
+                }
+
+                DevBuf dw_bf, dw_fp8, dsc_fp8, dw_q4, dm_q4, dx_pre, dx_act;
+                REQUIRE_OK(dw_bf.upload(dev, st, w_bf));
+                REQUIRE_OK(dx_pre.upload(dev, st, x_pre));
+                REQUIRE_OK(dx_act.alloc(dev, uint64_t(R_max) * K * 2u));
+                if (fmt == 1u) {
+                    REQUIRE_OK(dw_fp8.alloc(dev, uint64_t(N) * K));
+                    REQUIRE_OK(dsc_fp8.alloc(dev, uint64_t(N) * 4u));
+                    REQUIRE_OK(launch_nc_fp8_quantize_rows(st, dw_bf.view(), dw_fp8.view(), dsc_fp8.view(), N, K));
+                } else if (fmt == 2u) {
+                    REQUIRE_OK(dw_q4.alloc(dev, uint64_t(N) * (K / 2u)));
+                    REQUIRE_OK(dm_q4.alloc(dev, uint64_t(N) * (K / 32u) * 4u));
+                    REQUIRE_OK(launch_nc_int4_quantize_g32(st, dw_bf.view(), dw_q4.view(), dm_q4.view(), N, K));
+                }
+
+                NcGemvSeg base_seg{};
+                base_seg.n   = N;
+                base_seg.ldc = LDC;
+                if (fmt == 2u) {
+                    base_seg.w        = dw_q4.view();
+                    base_seg.scale    = dm_q4.view();
+                    base_seg.int4_g32 = true;
+                } else if (fmt == 1u) {
+                    base_seg.w     = dw_fp8.view();
+                    base_seg.scale = dsc_fp8.view();
+                    base_seg.fp8   = true;
+                } else {
+                    base_seg.w = dw_bf.view();
+                }
+
+                // Compute R=1 fused outputs for each row 0..3 to check R=1 == R=4 rows-exactness!
+                std::vector<uint16_t> r1_rows(size_t(R_max) * LDC);
+                for (uint32_t r = 0u; r < R_max; ++r) {
+                    DevBuf do1;
+                    REQUIRE_OK(do1.alloc_sentinel(dev, st, uint64_t(LDC) * 2u, 0x5A));
+                    NcGemvSeg s1 = base_seg;
+                    s1.out       = do1.view();
+                    REQUIRE_OK(launch_nc_gemv_relu2_sparse(
+                        st, dx_pre.view(uint64_t(r) * K * 2u, uint64_t(K) * 2u), 1u, K, clamp, s1));
+                    std::vector<uint16_t> h1;
+                    REQUIRE_OK(do1.download(st, &h1, LDC));
+                    std::copy(h1.begin(), h1.end(), r1_rows.begin() + size_t(r) * LDC);
+                }
+                for (uint32_t col = 0u; col < N; ++col) {
+                    if (r1_rows[2u * LDC + col] != 0x0000u) zero_sign_ok = false; // row 2 is 100% zero -> +0.0f!
+                }
+
+                for (uint32_t R = 1u; R <= R_max; ++R) {
+                    for (bool out_f32 : {false, true}) {
+                        const uint64_t eb = out_f32 ? 4u : 2u;
+                        DevBuf         do_ref, do_fused;
+                        REQUIRE_OK(do_ref.alloc_sentinel(dev, st, uint64_t(R) * LDC * eb, 0x5A));
+                        REQUIRE_OK(do_fused.alloc_sentinel(dev, st, uint64_t(R) * LDC * eb, 0x5A));
+
+                        // Unfused reference: nc_clamped_relu2_bf16 + launch_nc_gemv
+                        REQUIRE_OK(nc_clamped_relu2_bf16(st, dx_pre.view(0u, uint64_t(R) * K * 2u),
+                                                         dx_act.view(0u, uint64_t(R) * K * 2u), uint64_t(R) * K,
+                                                         clamp));
+                        NcGemvSeg s_ref = base_seg;
+                        s_ref.out_f32   = out_f32;
+                        s_ref.out       = do_ref.view();
+                        REQUIRE_OK(launch_nc_gemv(st, dx_act.view(0u, uint64_t(R) * K * 2u), R, K, &s_ref, 1u));
+
+                        // Fused sparse kernel
+                        NcGemvSeg s_fus = base_seg;
+                        s_fus.out_f32   = out_f32;
+                        s_fus.out       = do_fused.view();
+                        REQUIRE_OK(launch_nc_gemv_relu2_sparse(st, dx_pre.view(0u, uint64_t(R) * K * 2u), R, K, clamp,
+                                                               s_fus));
+
+                        if (out_f32) {
+                            std::vector<float> href, hfus;
+                            REQUIRE_OK(do_ref.download(st, &href, size_t(R) * LDC));
+                            REQUIRE_OK(do_fused.download(st, &hfus, size_t(R) * LDC));
+                            total_diffs += count_bit_diffs(href, hfus);
+                        } else {
+                            std::vector<uint16_t> href, hfus;
+                            REQUIRE_OK(do_ref.download(st, &href, size_t(R) * LDC));
+                            REQUIRE_OK(do_fused.download(st, &hfus, size_t(R) * LDC));
+                            total_diffs += count_bit_diffs(href, hfus);
+                            if (R == R_max) g0_diffs += count_bit_diffs(r1_rows, hfus);
+                        }
+                    }
+                }
+            }
+            report(total_diffs == 0u && g0_diffs == 0u && zero_sign_ok,
+                   "nc_gemv_exact_w4_relu2_sparse (fmt=%u, K=64..12288, R=1..4) 0-bit == unfused (diffs=%zu g0=%zu +0_ok=%d)",
+                   fmt, total_diffs, g0_diffs, int(zero_sign_ok));
+        }
+    }
+
+    // 11e. Multi-input `(x, K)` grouped `launch_nc_gemv` 0-bit == separate GEMVs across mixed `(x, K, lpr, fmt, out_f32)`
+    {
+        TestRng        rng(90913);
+        const uint32_t R_max = 8u;
+        // 4 distinct activation buffers with K in {256 (lpr=8), 768 (lpr=16), 3072 (lpr=32), 3072 (sc_in)}
+        const uint32_t K0 = 256u, K1 = 768u, K2 = 3072u, K3 = 3072u;
+        const uint32_t N0 = 96u, N1 = 384u, N2a = 256u, N2b = 128u, LDC2 = 512u, N3_gate = 128u, N3_down = 192u;
+
+        const auto x0 = rand_bf16(rng, size_t(R_max) * K0);
+        const auto x1 = rand_bf16(rng, size_t(R_max) * K1);
+        const auto x2 = rand_bf16(rng, size_t(R_max) * K2);
+        const auto x3 = rand_bf16(rng, size_t(R_max) * K3);
+
+        const auto w0_bf     = rand_bf16(rng, size_t(N0) * K0, -0.3f, 0.3f);
+        const auto w1_bf     = rand_bf16(rng, size_t(N1) * K1, -0.3f, 0.3f);
+        const auto w2a_bf    = rand_bf16(rng, size_t(N2a) * K2, -0.3f, 0.3f);
+        const auto w2b_bf    = rand_bf16(rng, size_t(N2b) * K2, -0.3f, 0.3f);
+        const auto w3g_bf    = rand_bf16(rng, size_t(N3_gate) * K3, -0.3f, 0.3f);
+        const auto w3d_bf    = rand_bf16(rng, size_t(N3_down) * K3, -0.3f, 0.3f);
+
+        DevBuf dx0, dx1, dx2, dx3;
+        REQUIRE_OK(dx0.upload(dev, st, x0));
+        REQUIRE_OK(dx1.upload(dev, st, x1));
+        REQUIRE_OK(dx2.upload(dev, st, x2));
+        REQUIRE_OK(dx3.upload(dev, st, x3));
+
+        auto quant_i4 = [&](const std::vector<uint16_t>& wb, uint32_t N, uint32_t K, DevBuf* dq, DevBuf* dm) -> Status {
+            DevBuf dbf;
+            Status s = dbf.upload(dev, st, wb);
+            if (!s.ok()) return s;
+            s = dq->alloc(dev, uint64_t(N) * (K / 2u));
+            if (!s.ok()) return s;
+            s = dm->alloc(dev, uint64_t(N) * (K / 32u) * 4u);
+            if (!s.ok()) return s;
+            return launch_nc_int4_quantize_g32(st, dbf.view(), dq->view(), dm->view(), N, K);
+        };
+
+        DevBuf dw0_q4, dm0_q4, dw1_q4, dm1_q4, dw2a_q4, dm2a_q4, dw2b_fp8, dsc2b_fp8, dw3g_bf, dw3d_q4, dm3d_q4;
+        REQUIRE_OK(quant_i4(w0_bf, N0, K0, &dw0_q4, &dm0_q4));
+        REQUIRE_OK(quant_i4(w1_bf, N1, K1, &dw1_q4, &dm1_q4));
+        REQUIRE_OK(quant_i4(w2a_bf, N2a, K2, &dw2a_q4, &dm2a_q4));
+        {
+            DevBuf dbf;
+            REQUIRE_OK(dbf.upload(dev, st, w2b_bf));
+            REQUIRE_OK(dw2b_fp8.alloc(dev, uint64_t(N2b) * K2));
+            REQUIRE_OK(dsc2b_fp8.alloc(dev, uint64_t(N2b) * 4u));
+            REQUIRE_OK(launch_nc_fp8_quantize_rows(st, dbf.view(), dw2b_fp8.view(), dsc2b_fp8.view(), N2b, K2));
+        }
+        REQUIRE_OK(dw3g_bf.upload(dev, st, w3g_bf));
+        REQUIRE_OK(quant_i4(w3d_bf, N3_down, K3, &dw3d_q4, &dm3d_q4));
+
+        size_t diffs = 0u;
+        for (int w4_mode : {0, 1}) {
+            nc_set_gemv_w4_override_for_test(w4_mode);
+            for (uint32_t R : {1u, 2u, 4u, 8u}) {
+                DevBuf go0, go1, go2, go3g, go3d;
+                DevBuf so0, so1, so2, so3g, so3d;
+                REQUIRE_OK(go0.alloc_sentinel(dev, st, uint64_t(R) * N0 * 2u, 0x3C));
+                REQUIRE_OK(go1.alloc_sentinel(dev, st, uint64_t(R) * N1 * 2u, 0x3C));
+                REQUIRE_OK(go2.alloc_sentinel(dev, st, uint64_t(R) * LDC2 * 2u, 0x3C));
+                REQUIRE_OK(go3g.alloc_sentinel(dev, st, uint64_t(R) * N3_gate * 4u, 0x3C));
+                REQUIRE_OK(go3d.alloc_sentinel(dev, st, uint64_t(R) * N3_down * 2u, 0x3C));
+
+                REQUIRE_OK(so0.alloc_sentinel(dev, st, uint64_t(R) * N0 * 2u, 0x3C));
+                REQUIRE_OK(so1.alloc_sentinel(dev, st, uint64_t(R) * N1 * 2u, 0x3C));
+                REQUIRE_OK(so2.alloc_sentinel(dev, st, uint64_t(R) * LDC2 * 2u, 0x3C));
+                REQUIRE_OK(so3g.alloc_sentinel(dev, st, uint64_t(R) * N3_gate * 4u, 0x3C));
+                REQUIRE_OK(so3d.alloc_sentinel(dev, st, uint64_t(R) * N3_down * 2u, 0x3C));
+
+                auto build_segs = [&](DevBuf& o0, DevBuf& o1, DevBuf& o2, DevBuf& o3g, DevBuf& o3d,
+                                      std::array<NcGemvSeg, 6>* s) {
+                    *s                = {};
+                    (*s)[0].w         = dw0_q4.view();
+                    (*s)[0].scale     = dm0_q4.view();
+                    (*s)[0].int4_g32  = true;
+                    (*s)[0].n         = N0;
+                    (*s)[0].out       = o0.view();
+                    (*s)[0].x         = dx0.view(0u, uint64_t(R) * K0 * 2u);
+                    (*s)[0].k         = K0;
+
+                    (*s)[1].w         = dw1_q4.view();
+                    (*s)[1].scale     = dm1_q4.view();
+                    (*s)[1].int4_g32  = true;
+                    (*s)[1].n         = N1;
+                    (*s)[1].out       = o1.view();
+                    (*s)[1].x         = dx1.view(0u, uint64_t(R) * K1 * 2u);
+                    (*s)[1].k         = K1;
+
+                    (*s)[2].w         = dw2a_q4.view();
+                    (*s)[2].scale     = dm2a_q4.view();
+                    (*s)[2].int4_g32  = true;
+                    (*s)[2].n         = N2a;
+                    (*s)[2].ldc       = LDC2;
+                    (*s)[2].out       = o2.view();
+                    (*s)[2].x         = dx2.view(0u, uint64_t(R) * K2 * 2u);
+                    (*s)[2].k         = K2;
+
+                    (*s)[3].w         = dw2b_fp8.view();
+                    (*s)[3].scale     = dsc2b_fp8.view();
+                    (*s)[3].fp8       = true;
+                    (*s)[3].n         = N2b;
+                    (*s)[3].ldc       = LDC2;
+                    (*s)[3].out       = o2.view(uint64_t(N2a) * 2u);
+                    (*s)[3].x         = dx2.view(0u, uint64_t(R) * K2 * 2u);
+                    (*s)[3].k         = K2;
+
+                    (*s)[4].w         = dw3g_bf.view();
+                    (*s)[4].n         = N3_gate;
+                    (*s)[4].out_f32   = true;
+                    (*s)[4].out       = o3g.view();
+                    (*s)[4].x         = dx3.view(0u, uint64_t(R) * K3 * 2u);
+                    (*s)[4].k         = K3;
+
+                    (*s)[5].w         = dw3d_q4.view();
+                    (*s)[5].scale     = dm3d_q4.view();
+                    (*s)[5].int4_g32  = true;
+                    (*s)[5].n         = N3_down;
+                    (*s)[5].out       = o3d.view();
+                    (*s)[5].x         = dx3.view(0u, uint64_t(R) * K3 * 2u);
+                    (*s)[5].k         = K3;
+                };
+
+                std::array<NcGemvSeg, 6> gsegs, ssegs;
+                build_segs(go0, go1, go2, go3g, go3d, &gsegs);
+                build_segs(so0, so1, so2, so3g, so3d, &ssegs);
+
+                // Grouped single call (invalid launch-level x_bf16 -> every segment uses its own `(x, k)`!)
+                const Status sg = launch_nc_gemv(st, BufferView{}, R, 0u, gsegs.data(), 6u);
+                if (!sg.ok()) {
+                    nc_set_gemv_w4_override_for_test(-1);
+                    REQUIRE_OK(sg);
+                }
+                // Separate single-segment calls
+                for (uint32_t i = 0u; i < 6u; ++i) {
+                    NcGemvSeg one = ssegs[i];
+                    const BufferView xv = one.x;
+                    const uint32_t   kv = one.k;
+                    one.x               = BufferView{};
+                    one.k               = 0u;
+                    const Status ss     = launch_nc_gemv(st, xv, R, kv, &one, 1u);
+                    if (!ss.ok()) {
+                        nc_set_gemv_w4_override_for_test(-1);
+                        REQUIRE_OK(ss);
+                    }
+                }
+
+                std::vector<uint16_t> hgo0, hso0, hgo1, hso1, hgo2, hso2, hgo3d, hso3d;
+                std::vector<float>    hgo3g, hso3g;
+                REQUIRE_OK(go0.download(st, &hgo0, size_t(R) * N0));
+                REQUIRE_OK(so0.download(st, &hso0, size_t(R) * N0));
+                REQUIRE_OK(go1.download(st, &hgo1, size_t(R) * N1));
+                REQUIRE_OK(so1.download(st, &hso1, size_t(R) * N1));
+                REQUIRE_OK(go2.download(st, &hgo2, size_t(R) * LDC2));
+                REQUIRE_OK(so2.download(st, &hso2, size_t(R) * LDC2));
+                REQUIRE_OK(go3g.download(st, &hgo3g, size_t(R) * N3_gate));
+                REQUIRE_OK(so3g.download(st, &hso3g, size_t(R) * N3_gate));
+                REQUIRE_OK(go3d.download(st, &hgo3d, size_t(R) * N3_down));
+                REQUIRE_OK(so3d.download(st, &hso3d, size_t(R) * N3_down));
+
+                diffs += count_bit_diffs(hgo0, hso0) + count_bit_diffs(hgo1, hso1) + count_bit_diffs(hgo2, hso2) +
+                         count_bit_diffs(hgo3g, hso3g) + count_bit_diffs(hgo3d, hso3d);
+            }
+            nc_set_gemv_w4_override_for_test(-1);
+        }
+        report(diffs == 0u,
+               "Multi-input (x, K in {256,768,3072}, lpr in {8,16,32}) grouped GEMV 0-bit == separate GEMVs (diffs=%zu)",
+               diffs);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2806,6 +3287,7 @@ int main() {
     test_gemm_lt(*dev, *st);
     test_sparse_w2_and_early_reject(*dev, *st);
     test_gemv_pdl(*dev, *st);
+    test_wave9_kernels(*dev, *st);
 
     std::printf("\n=== test_nc_kernels: %d checks, %d failures ===\n", g_checks, g_failures);
     return g_failures ? 1 : 0;

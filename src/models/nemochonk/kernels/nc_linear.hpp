@@ -126,6 +126,26 @@ Status launch_nc_gemv(CudaStream& stream, BufferView x_bf16, uint32_t M, uint32_
 bool nc_gemv_pdl_enabled() noexcept;
 void nc_set_gemv_pdl_override_for_test(int mode) noexcept;
 
+// Wave 9 decode GEMV knobs (0-bit exact; test overrides: -1 = env/default, 0 = off, 1 = on):
+//   STATOR_NC_W9_SPARSE_FFN=1    -> opt-in fused Clamped-ReLU^2 + activation-sparse `shared_w2` / `ffn_w2` GEMV
+//                                   (default OFF; STATOR_NO_NC_W9_SPARSE_FFN=1 forces OFF).
+//   STATOR_NO_NC_W9_GROUP_GEMV=1 -> disables multi-input `(x, K)` segment grouping across sibling projections
+//                                   (default ON).
+bool nc_w9_sparse_ffn_enabled() noexcept;
+void nc_set_w9_sparse_ffn_override_for_test(int mode) noexcept;
+bool nc_w9_group_gemv_enabled() noexcept;
+void nc_set_w9_group_gemv_override_for_test(int mode) noexcept;
+
+// Fused Clamped-ReLU^2 + 0-bit rows-exact activation-sparse decode/verify GEMV (1 <= M <= 16, K % 32 == 0):
+//   out[m, n] = sum_k W[n, k] * bf16_rne(pow(max(0, clamp_scale * tanhf(f32(x_pre_act[m, k]) / clamp_scale)), 2))
+// Evaluates exact IEEE-strict Clamped-ReLU^2 + BF16 RNE once per CTA while staging `x` into SMEM (`kLds = true`) and
+// builds a 32-element group non-zero bitmask (`s_nz_mask`, supporting arbitrary K % 32 == 0 incl. K = 4096 / 12288).
+// Skipping all-`+0.0f` 32-element groups per lane preserves exact ascending per-lane accumulation order and is 0-bit
+// identical across R = 1..16 on all finite weights (BF16 without Inf/NaN, FP8 without 0x7F/0xFF NaN codes, INT4-g32
+// with finite BF16 group scales `(meta & 0x7FFF) < 0x7F80`) to running `nc_clamped_relu2_bf16` + `launch_nc_gemv`.
+Status launch_nc_gemv_relu2_sparse(CudaStream& stream, BufferView x_pre_act_bf16, uint32_t M, uint32_t K,
+                                   float clamp_scale, const NcGemvSeg& seg, BufferView active_rows_u32 = {});
+
 // ============================================================================
 // 2b. CUDA-Graph-Safe Speculative Prefix Early-Rejection lm_head Seed Kernel
 // ============================================================================

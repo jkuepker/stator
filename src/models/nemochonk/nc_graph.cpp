@@ -19,6 +19,7 @@
 #include "kernels/nc_wide_gdp.hpp"
 
 #include "format/hash.hpp"
+#include "armature/morph_spec.hpp"
 #include "armature/recurrent_cache.hpp"
 #include "armature/spec_sampling.hpp"
 #include "armature/tokenizer.hpp"
@@ -216,12 +217,14 @@ NcLinearRef lin_ref_mtp(const NcMtpWeights& m, uint32_t i) noexcept {
 }
 
 void fill_seg(NcGemvSeg* seg, const NcLinearRef& ref, const BufferView& out, uint32_t N, uint32_t ldc = 0,
-              bool out_f32 = false) noexcept {
+              bool out_f32 = false, BufferView x_seg = {}, uint32_t k_seg = 0) noexcept {
     *seg         = NcGemvSeg{};
     seg->out     = out;
     seg->n       = N;
     seg->ldc     = ldc;
     seg->out_f32 = out_f32;
+    seg->x       = x_seg;
+    seg->k       = k_seg;
     if (ref.int4.valid()) {
         seg->w        = ref.int4.q;
         seg->scale    = ref.int4.meta;
@@ -234,6 +237,23 @@ void fill_seg(NcGemvSeg* seg, const NcLinearRef& ref, const BufferView& out, uin
         seg->w = ref.bf16;
     }
 }
+
+// Tracks what activation `(x, M, K)` currently resides quantized in `fp8_act_buf` so back-to-back sibling prefill
+// projections sharing `xn` skip redundant `nc_fp8_act_quant_kernel` passes.
+struct NcFp8ActCache {
+    uint64_t x_addr = 0u;
+    uint32_t M      = 0u;
+    uint32_t K      = 0u;
+
+    bool matches(const BufferView& x, uint32_t m, uint32_t k) const noexcept {
+        return x_addr != 0u && x_addr == x.dev_addr && M == m && K == k;
+    }
+    void record(const BufferView& x, uint32_t m, uint32_t k) noexcept {
+        x_addr = x.dev_addr;
+        M      = m;
+        K      = k;
+    }
+};
 
 constexpr uint32_t kTpMagic = 0x4E435450u;  // "NCTP"
 
@@ -257,6 +277,12 @@ struct TpSampledVerifyWire {
     int32_t  emitted[4] = {0, 0, 0, 0};
 };
 static_assert(std::is_trivially_copyable_v<TpSampledVerifyWire>, "TpSampledVerifyWire POD");
+
+struct TpMorphDraftWire {
+    uint32_t count     = 0;
+    int32_t  drafts[4] = {0, 0, 0, 0};
+};
+static_assert(std::is_trivially_copyable_v<TpMorphDraftWire>, "TpMorphDraftWire POD");
 
 struct TpCbAdmitWire {
     uint32_t slot      = 0;
@@ -441,6 +467,9 @@ struct NemoChonkEngine::Impl {
     std::unique_ptr<Tokenizer>         chat_tok;
     std::unique_ptr<ChatTemplateRenderer> chat_tmpl;
     armature::cache::RecurrentPrefixCache prefix_cache;
+    std::shared_ptr<const armature::cache::MorphVocabTable> morph_vocab;
+    std::shared_ptr<armature::cache::MorphSessionCorpus>    morph_corpus;
+    std::vector<armature::cache::MorphSpecDrafter>          slot_morph_drafters;
 
     // Runtime latched flags (zero getenv on hot path)
     bool             tp            = false;
@@ -457,6 +486,10 @@ struct NemoChonkEngine::Impl {
     bool             fp8_trunk_mma_on   = false; // Wave 7 opt-in (approximate: FP8 activations)
     bool             int4_fp8_mma_on    = false; // Wave 7 opt-in (approximate: FP8 activations)
     bool             gemv_pdl_on        = true;
+    bool             w9_reuse_quant_on  = true;  // Wave 9 sibling prefill `(codes, xs)` reuse
+    bool             w9_sparse_ffn_on   = false; // Wave 9 opt-in 0-bit fused Clamped-ReLU^2 + sparse `w2` GEMV
+    bool             w9_group_gemv_on   = true;  // Wave 9 0-bit multi-input `(x, K)` GEMV grouping
+    bool             w9_morph_spec_on   = true;  // Wave 9 MorphSpecDrafter MTP bypass & suffix spec (default ON)
     bool             dsa_dense2k_on     = true;
     bool             early_reject_lm_on = true;
     bool             context_copy_on    = true;
@@ -472,6 +505,7 @@ struct NemoChonkEngine::Impl {
     bool             mtp_head_screen_on = true;
     bool             cont_batch_on      = true;
     bool             mtp_on             = false;
+    bool             suffix_only_on     = false;
     bool             sampled_mtp_on     = true;
     bool             prefix_cache_on    = false;
     bool             profile_on         = false;
@@ -622,6 +656,7 @@ struct NemoChonkEngine::Impl {
     uint64_t       prof_mtp_steps               = 0;
     uint64_t       prof_early_reject_saved_rows = 0;
     uint64_t       prof_cc_bypass_steps         = 0;
+    uint64_t       prof_morph_bypass_steps      = 0;
 
     void reset_prof() noexcept {
         prof_prefill_ms              = 0.0;
@@ -632,6 +667,7 @@ struct NemoChonkEngine::Impl {
         prof_mtp_steps               = 0;
         prof_early_reject_saved_rows = 0;
         prof_cc_bypass_steps         = 0;
+        prof_morph_bypass_steps      = 0;
     }
 
     void emit_prof(const char* tag, uint32_t gen_toks) const noexcept {
@@ -641,18 +677,74 @@ struct NemoChonkEngine::Impl {
         const double dc_tps = (dc_ms > 0.0 && gen_toks > 0u) ? (double(gen_toks) * 1000.0 / dc_ms) : 0.0;
         std::fprintf(stderr,
                      "[nc-prof r%u %s] quant=%s prefill=%.2fms (%llu tok, %.1f tok/s) "
-                     "decode=%.2fms (%llu steps) mtp=%.2fms (%llu steps, cc_bypass=%llu, er_saved=%llu) "
+                     "decode=%.2fms (%llu steps) mtp=%.2fms (%llu steps, cc_bypass=%llu, morph_bypass=%llu, er_saved=%llu) "
                      "gen=%u (%.1f tok/s) graphs=%llu/%llu\n",
                      tp_rank, tag, trunk_quant_short_name(trunk_quant), prof_prefill_ms,
                      static_cast<unsigned long long>(prof_prefill_toks), pf_tps, prof_decode_ms,
                      static_cast<unsigned long long>(prof_decode_steps), prof_mtp_ms,
                      static_cast<unsigned long long>(prof_mtp_steps),
                      static_cast<unsigned long long>(prof_cc_bypass_steps),
+                     static_cast<unsigned long long>(prof_morph_bypass_steps),
                      static_cast<unsigned long long>(prof_early_reject_saved_rows),
                      gen_toks, dc_tps,
                      static_cast<unsigned long long>(graph_captures),
                      static_cast<unsigned long long>(graph_launches));
         std::fflush(stderr);
+    }
+
+    bool morph_active_for_slot(uint32_t slot) const noexcept {
+        return w9_morph_spec_on && nc_w9_morph_spec_enabled() && slot < slot_morph_drafters.size();
+    }
+
+    void morph_admit_slot(uint32_t slot, std::span<const int32_t> prompt, const SamplingParams* sp) {
+        if (!morph_active_for_slot(slot)) return;
+        auto& m = slot_morph_drafters[slot];
+        m.reset();
+        m.set_stop_ids(nc_collect_stop_ids(sp, kTokEos));
+        m.ingest_prompt(prompt);
+    }
+
+    void morph_observe_and_ingest_one(uint32_t slot, int32_t tok, bool is_greedy) {
+        if (!morph_active_for_slot(slot)) return;
+        auto& m = slot_morph_drafters[slot];
+        if (is_greedy && tok >= 0) {
+            m.observe_verify_greedy({}, std::span<const int32_t>(&tok, 1u), 0u, 1ULL);
+        }
+        m.ingest_committed(std::span<const int32_t>(&tok, 1u));
+    }
+
+    // Proposes a chain from MorphSpecDrafter; requires `k >= 2` valid tokens to justify multi-row verify / MTP bypass.
+    uint32_t morph_propose(uint32_t slot, int32_t* out_buf, uint32_t k_cap) {
+        if (!morph_active_for_slot(slot) || k_cap < 2u) return 0u;
+        const uint32_t cap          = std::min<uint32_t>(k_cap, kNcMtpMaxDepth);
+        double         expected_acc = 0.0;
+        const uint32_t k = static_cast<uint32_t>(
+            slot_morph_drafters[slot].propose_chain(std::span<int32_t>(out_buf, cap), &expected_acc));
+        return (k >= 2u) ? k : 0u;
+    }
+
+    Status morph_propose_tp_sync(uint32_t slot, int32_t* out_buf, uint32_t k_cap, uint32_t* out_n) {
+        *out_n = 0u;
+        if (!w9_morph_spec_on || !nc_w9_morph_spec_enabled() || k_cap < 2u) return Status::Ok();
+        if (!tp) {
+            *out_n = morph_propose(slot, out_buf, k_cap);
+            return Status::Ok();
+        }
+        TpMorphDraftWire mw{};
+        if (tp_leader()) {
+            mw.count = morph_propose(slot, mw.drafts, k_cap);
+        }
+        NCE_TRY(comm->broadcast_bytes(&mw, sizeof(mw)));
+        const uint32_t cap = std::min<uint32_t>(k_cap, kNcMtpMaxDepth);
+        const uint32_t n   = (mw.count >= 2u && mw.count <= cap) ? mw.count : 0u;
+        for (uint32_t i = 0u; i < n; ++i) out_buf[i] = mw.drafts[i];
+        *out_n = n;
+        return Status::Ok();
+    }
+
+    void morph_publish_completed(std::span<const int32_t> all_tokens) {
+        if (!w9_morph_spec_on || !nc_w9_morph_spec_enabled() || !morph_corpus || all_tokens.size() < 16u) return;
+        morph_corpus->publish_sequence(all_tokens);
     }
 
     // Worker & request queue
@@ -709,10 +801,10 @@ struct NemoChonkEngine::Impl {
 
     // Unified linear projection (BF16 / FP8 per-row / INT4-g32):
     //   - M <= 16 (or force_exact / strict_rows_exact / quantized lm_head): rows-exact launch_nc_gemv (chunked <= 16)
-    //   - M > 16 (prefill, non-lm_head): direct BF16 or dequant into reusable dequant_buf -> cuBLASLt BF16 GEMM.
+    //   - M > 16 (prefill, non-lm_head): direct FP8/INT4 MMA (when opted in) or BF16 / dequant -> cuBLASLt BF16 GEMM.
     Status linear_proj(const BufferView& x, const NcLinearRef& wt, const BufferView& out, uint32_t M, uint32_t N,
                        uint32_t K, uint32_t ldc = 0, bool out_f32 = false, bool force_exact = false,
-                       bool is_lm_head = false) {
+                       bool is_lm_head = false, NcFp8ActCache* act_cache = nullptr) {
         if (M == 0u || N == 0u || K == 0u) return Status::Ok();
         const uint32_t eff_ldc = (ldc == 0u) ? N : ldc;
         const bool     use_gemv = force_exact || (M <= kNcGemvMaxRows) || cfg.strict_rows_exact ||
@@ -733,13 +825,20 @@ struct NemoChonkEngine::Impl {
             return Status::Ok();
         }
 
-        // Wave 7: quantized weight directly on FP8 Tensor Cores (no BF16 expansion into dequant_buf).
+        // Wave 7 / Wave 9: quantized weight directly on FP8 Tensor Cores (no BF16 expansion into dequant_buf),
+        // reusing `(codes, xs)` across back-to-back sibling projections sharing `x`.
         if (!wt.bf16.valid() && !is_lm_head && nc_fp8_trunk_mma_shape_ok(M, N, K) && fp8_act_buf.valid() &&
             dev->caps().sm_major >= 9) {
             const bool int4 = wt.int4.valid();
             if (int4 ? int4_fp8_mma_on : (fp8_trunk_mma_on && wt.fp8.valid())) {
-                return nc_fp8_trunk_mma(*stream, x, int4 ? wt.int4.q : wt.fp8.q, int4 ? wt.int4.meta : wt.fp8.scale,
-                                        fp8_act_buf.view(), out, M, N, K, eff_ldc, out_f32, int4);
+                const bool full_fit = fp8_act_buf.size >= nc_fp8_trunk_scratch_bytes(M, K);
+                const bool reuse =
+                    w9_reuse_quant_on && full_fit && act_cache != nullptr && act_cache->matches(x, M, K);
+                Status st_mma =
+                    nc_fp8_trunk_mma(*stream, x, int4 ? wt.int4.q : wt.fp8.q, int4 ? wt.int4.meta : wt.fp8.scale,
+                                     fp8_act_buf.view(), out, M, N, K, eff_ldc, out_f32, int4, reuse);
+                if (st_mma.ok() && full_fit && act_cache != nullptr) act_cache->record(x, M, K);
+                return st_mma;
             }
         }
 
@@ -772,6 +871,37 @@ struct NemoChonkEngine::Impl {
         return nc_bf16_gemm_lt(*dev, *stream, ga);
     }
 
+    // Wave 9: Multi-input `(x0, K0)` + `(x1, K1)` projection pair. Fuses into ONE `launch_nc_gemv` when `M <= 16` and
+    // `w9_group_gemv_on` (0-bit identical to two separate `linear_proj` calls; rollback: `STATOR_NO_NC_W9_GROUP_GEMV=1`).
+    Status linear_proj_pair(const BufferView& x0, const NcLinearRef& wt0, const BufferView& out0, uint32_t N0,
+                            uint32_t K0, const BufferView& x1, const NcLinearRef& wt1, const BufferView& out1,
+                            uint32_t N1, uint32_t K1, uint32_t M, bool force_exact) {
+        if (M == 0u) return Status::Ok();
+        if (M <= kNcGemvMaxRows && w9_group_gemv_on && nc_w9_group_gemv_enabled() && N0 > 0u && K0 > 0u && N1 > 0u &&
+            K1 > 0u) {
+            NcGemvSeg segs[2]{};
+            fill_seg(&segs[0], wt0, out0, N0, 0, false, x0.slice(0u, uint64_t(M) * K0 * 2u), K0);
+            fill_seg(&segs[1], wt1, out1, N1, 0, false, x1.slice(0u, uint64_t(M) * K1 * 2u), K1);
+            return launch_nc_gemv(*stream, BufferView{}, M, 0u, segs, 2u);
+        }
+        NCE_TRY(linear_proj(x0, wt0, out0, M, N0, K0, 0, false, force_exact));
+        return linear_proj(x1, wt1, out1, M, N1, K1, 0, false, force_exact);
+    }
+
+    // Wave 9: Fused Clamped-ReLU^2 + 0-bit activation-sparse `shared_w2` / `ffn_w2` GEMV for `M <= 16` (rollback:
+    // `STATOR_NO_NC_W9_SPARSE_FFN=1` falls back to unfused `nc_clamped_relu2_bf16` + `linear_proj`).
+    Status relu2_linear_proj(const BufferView& ffn_h, const NcLinearRef& wt, const BufferView& out, uint32_t M,
+                             uint32_t N, uint32_t K, float clamp_scale, bool force_exact) {
+        if (M == 0u || N == 0u || K == 0u) return Status::Ok();
+        if (M <= kNcGemvMaxRows && (K % kNcInt4GroupSize == 0u) && w9_sparse_ffn_on && nc_w9_sparse_ffn_enabled()) {
+            NcGemvSeg seg{};
+            fill_seg(&seg, wt, out, N, N, /*out_f32=*/false);
+            return launch_nc_gemv_relu2_sparse(*stream, ffn_h.slice(0u, uint64_t(M) * K * 2u), M, K, clamp_scale, seg);
+        }
+        NCE_TRY(nc_clamped_relu2_bf16(*stream, ffn_h, ffn_h, uint64_t(M) * K, clamp_scale));
+        return linear_proj(ffn_h, wt, out, M, N, K, 0, false, force_exact);
+    }
+
     // Run one DSA mixer (trunk or MTP layer) on input `xn [R, D]`, writing partial `wo` output to `mixer_out [R, D]`.
     // First-2048 Dense Causal DSA Bypass (`dsa_dense2k_on`, `STATOR_NO_NC_DSA_DENSE2K=1` rollback):
     //   - When `!sparse` (`max_ctx <= index_topk` = 2048), every row attends densely to `0..pos_t` while still writing
@@ -782,7 +912,10 @@ struct NemoChonkEngine::Impl {
     //     `nc_dsa_indexer_topk`.
     Status run_dsa_mixer(const NcBlockWeights& B, uint32_t dsa_ord, const BufferView& xn, const BufferView& mixer_out,
                          const BufferView& tok_slot, const BufferView& tok_pos, uint32_t R, bool sparse,
-                         uint32_t idx_stride, bool force_exact, uint32_t dense_prefix_rows = 0u) {
+                         uint32_t idx_stride, bool force_exact, uint32_t dense_prefix_rows = 0u,
+                         bool want_fuse_moe_pre = false, const BufferView& sc_in = {},
+                         bool* out_moe_pre_done = nullptr) {
+        if (out_moe_pre_done != nullptr) *out_moe_pre_done = false;
         const uint32_t D      = mc.dim;
         const uint32_t nq_loc = mc.dsa_heads_local();
         const uint32_t hd     = mc.dsa_head_dim;
@@ -806,15 +939,22 @@ struct NemoChonkEngine::Impl {
         const NcLinearRef r_iw  = lin_ref_bf16(B.idx_weights_proj);
 
         if ((force_exact || R <= kNcGemvMaxRows || cfg.strict_rows_exact) && R <= kNcGemvMaxRows) {
-            NcGemvSeg segs[5]{};
+            NcGemvSeg segs[7]{};
             fill_seg(&segs[0], r_wq, dsa_q_buf.view(), q_dim);
             fill_seg(&segs[1], r_wk, dsa_k_buf.view(), hd);
             fill_seg(&segs[2], r_wv, dsa_v_buf.view(), hd);
             fill_seg(&segs[3], r_ik, idx_k_buf.view(), ihd);
             uint32_t nseg = 4u;
             if (!skip_idx_q && p0 == 0u) {
-                fill_seg(&segs[4], r_iw, idx_w_buf.view(), ih);
-                nseg = 5u;
+                fill_seg(&segs[nseg++], r_iw, idx_w_buf.view(), ih);
+            }
+            if (want_fuse_moe_pre && w9_group_gemv_on && nc_w9_group_gemv_enabled() && sc_in.valid()) {
+                const BufferView sc_sl = sc_in.slice(0u, uint64_t(R) * D * 2u);
+                fill_seg(&segs[nseg++], lin_ref_bf16(B.moe_gate), router_logits_buf.view(), mc.num_experts, 0,
+                         /*out_f32=*/true, sc_sl, D);
+                fill_seg(&segs[nseg++], lin_ref(B, B.moe_down_proj, kNcLinMoeDown), moe_z_buf.view(),
+                         mc.expert_latent_dim, 0, /*out_f32=*/false, sc_sl, D);
+                if (out_moe_pre_done != nullptr) *out_moe_pre_done = true;
             }
             NCE_TRY(launch_nc_gemv(*stream, xn, R, D, segs, nseg));
             if (!skip_idx_q && p0 > 0u) {
@@ -822,10 +962,11 @@ struct NemoChonkEngine::Impl {
                                     force_exact));
             }
         } else {
-            NCE_TRY(linear_proj(xn, r_wq, dsa_q_buf.view(), R, q_dim, D, 0, false, force_exact));
-            NCE_TRY(linear_proj(xn, r_wk, dsa_k_buf.view(), R, hd, D, 0, false, force_exact));
-            NCE_TRY(linear_proj(xn, r_wv, dsa_v_buf.view(), R, hd, D, 0, false, force_exact));
-            NCE_TRY(linear_proj(xn, r_ik, idx_k_buf.view(), R, ihd, D, 0, false, force_exact));
+            NcFp8ActCache xn_act{};
+            NCE_TRY(linear_proj(xn, r_wq, dsa_q_buf.view(), R, q_dim, D, 0, false, force_exact, false, &xn_act));
+            NCE_TRY(linear_proj(xn, r_wk, dsa_k_buf.view(), R, hd, D, 0, false, force_exact, false, &xn_act));
+            NCE_TRY(linear_proj(xn, r_wv, dsa_v_buf.view(), R, hd, D, 0, false, force_exact, false, &xn_act));
+            NCE_TRY(linear_proj(xn, r_ik, idx_k_buf.view(), R, ihd, D, 0, false, force_exact, false, &xn_act));
             if (!skip_idx_q) {
                 NCE_TRY(linear_proj(xn_sp, r_iw, idx_w_buf.view(0u, uint64_t(R_sp) * ih * 2u), R_sp, ih, D, 0, false,
                                     force_exact));
@@ -892,24 +1033,26 @@ struct NemoChonkEngine::Impl {
 
     // Run MXFP4 Shortcut MoE routing + experts on `sc_in [R, D]`, writing partial latent output to `moe_y [R, latent]`.
     Status run_moe_experts(const NcBlockWeights& B, const BufferView& sc_in, const BufferView& moe_y, uint32_t R,
-                           bool force_exact) {
+                           bool force_exact, bool moe_pre_already_projected = false) {
         const uint32_t D      = mc.dim;
         const uint32_t E      = mc.num_experts;
         const uint32_t topk   = mc.moe_topk;
         const uint32_t lat    = mc.expert_latent_dim;
         const uint32_t I_loc  = mc.expert_hidden_local();
 
-        const NcLinearRef r_gate = lin_ref_bf16(B.moe_gate);
-        const NcLinearRef r_down = lin_ref(B, B.moe_down_proj, kNcLinMoeDown);
+        if (!moe_pre_already_projected) {
+            const NcLinearRef r_gate = lin_ref_bf16(B.moe_gate);
+            const NcLinearRef r_down = lin_ref(B, B.moe_down_proj, kNcLinMoeDown);
 
-        if ((force_exact || R <= kNcGemvMaxRows || cfg.strict_rows_exact) && R <= kNcGemvMaxRows) {
-            NcGemvSeg segs[2]{};
-            fill_seg(&segs[0], r_gate, router_logits_buf.view(), E, 0, /*out_f32=*/true);
-            fill_seg(&segs[1], r_down, moe_z_buf.view(), lat, 0, /*out_f32=*/false);
-            NCE_TRY(launch_nc_gemv(*stream, sc_in, R, D, segs, 2u));
-        } else {
-            NCE_TRY(linear_proj(sc_in, r_gate, router_logits_buf.view(), R, E, D, 0, true, force_exact));
-            NCE_TRY(linear_proj(sc_in, r_down, moe_z_buf.view(), R, lat, D, 0, false, force_exact));
+            if ((force_exact || R <= kNcGemvMaxRows || cfg.strict_rows_exact) && R <= kNcGemvMaxRows) {
+                NcGemvSeg segs[2]{};
+                fill_seg(&segs[0], r_gate, router_logits_buf.view(), E, 0, /*out_f32=*/true);
+                fill_seg(&segs[1], r_down, moe_z_buf.view(), lat, 0, /*out_f32=*/false);
+                NCE_TRY(launch_nc_gemv(*stream, sc_in, R, D, segs, 2u));
+            } else {
+                NCE_TRY(linear_proj(sc_in, r_gate, router_logits_buf.view(), R, E, D, 0, true, force_exact));
+                NCE_TRY(linear_proj(sc_in, r_down, moe_z_buf.view(), R, lat, D, 0, false, force_exact));
+            }
         }
 
         NCE_TRY(nc_moe_router_topk(*stream, router_logits_buf.view(), B.moe_router_bias, topk_ids_buf.view(),
@@ -1006,7 +1149,8 @@ struct NemoChonkEngine::Impl {
                                                           mc.rms_norm_eps));
             }
 
-            // Mixer
+            // Mixer (+ optional fused pre-mixer MoE `moe_gate + moe_down_proj` on `sc_in_buf` when R <= 16)
+            bool moe_pre_done = false;
             if (B.spec.is_gdp()) {
                 const NcLinearRef r_wq   = lin_ref(B, B.gdp_wq, kNcLinGdpWq);
                 const NcLinearRef r_wk   = lin_ref(B, B.gdp_wk, kNcLinGdpWk);
@@ -1016,19 +1160,29 @@ struct NemoChonkEngine::Impl {
                 const NcLinearRef r_beta = lin_ref_bf16(B.gdp_w_beta);
 
                 if ((force_exact || R <= kNcGemvMaxRows || cfg.strict_rows_exact) && R <= kNcGemvMaxRows) {
-                    NcGemvSeg segs[6]{};
+                    NcGemvSeg segs[8]{};
                     fill_seg(&segs[0], r_wq,   gdp_qkv_buf.view(),                       qd,                       conv_c);
                     fill_seg(&segs[1], r_wk,   gdp_qkv_buf.view(uint64_t(qd) * 2u),      kd,                       conv_c);
                     fill_seg(&segs[2], r_wv,   gdp_qkv_buf.view(uint64_t(qd + kd) * 2u), vd,                       conv_c);
                     fill_seg(&segs[3], r_gate, gdp_gate_buf.view(),                      o_dim);
                     fill_seg(&segs[4], r_dec,  gdp_decay_buf.view(),                     nh_loc);
                     fill_seg(&segs[5], r_beta, gdp_beta_buf.view(),                      nh_loc * mc.gdp_householder);
-                    NCE_TRY(launch_nc_gemv(*stream, xn_buf.view(), R, D, segs, 6u));
+                    uint32_t nseg = 6u;
+                    if (B.spec.is_moe() && w9_group_gemv_on && nc_w9_group_gemv_enabled()) {
+                        const BufferView sc_sl = sc_in_buf.view(0u, uint64_t(R) * D * 2u);
+                        fill_seg(&segs[nseg++], lin_ref_bf16(B.moe_gate), router_logits_buf.view(), mc.num_experts, 0,
+                                 /*out_f32=*/true, sc_sl, D);
+                        fill_seg(&segs[nseg++], lin_ref(B, B.moe_down_proj, kNcLinMoeDown), moe_z_buf.view(), lat, 0,
+                                 /*out_f32=*/false, sc_sl, D);
+                        moe_pre_done = true;
+                    }
+                    NCE_TRY(launch_nc_gemv(*stream, xn_buf.view(), R, D, segs, nseg));
                 } else {
-                    NCE_TRY(linear_proj(xn_buf.view(), r_wq,   gdp_qkv_buf.view(),                       R, qd,                       D, conv_c, false, force_exact));
-                    NCE_TRY(linear_proj(xn_buf.view(), r_wk,   gdp_qkv_buf.view(uint64_t(qd) * 2u),      R, kd,                       D, conv_c, false, force_exact));
-                    NCE_TRY(linear_proj(xn_buf.view(), r_wv,   gdp_qkv_buf.view(uint64_t(qd + kd) * 2u), R, vd,                       D, conv_c, false, force_exact));
-                    NCE_TRY(linear_proj(xn_buf.view(), r_gate, gdp_gate_buf.view(),                      R, o_dim,                    D, 0,      false, force_exact));
+                    NcFp8ActCache xn_act{};
+                    NCE_TRY(linear_proj(xn_buf.view(), r_wq,   gdp_qkv_buf.view(),                       R, qd,                       D, conv_c, false, force_exact, false, &xn_act));
+                    NCE_TRY(linear_proj(xn_buf.view(), r_wk,   gdp_qkv_buf.view(uint64_t(qd) * 2u),      R, kd,                       D, conv_c, false, force_exact, false, &xn_act));
+                    NCE_TRY(linear_proj(xn_buf.view(), r_wv,   gdp_qkv_buf.view(uint64_t(qd + kd) * 2u), R, vd,                       D, conv_c, false, force_exact, false, &xn_act));
+                    NCE_TRY(linear_proj(xn_buf.view(), r_gate, gdp_gate_buf.view(),                      R, o_dim,                    D, 0,      false, force_exact, false, &xn_act));
                     NCE_TRY(linear_proj(xn_buf.view(), r_dec,  gdp_decay_buf.view(),                     R, nh_loc,                   D, 0,      false, force_exact));
                     NCE_TRY(linear_proj(xn_buf.view(), r_beta, gdp_beta_buf.view(),                      R, nh_loc * mc.gdp_householder, D, 0,  false, force_exact));
                 }
@@ -1064,12 +1218,13 @@ struct NemoChonkEngine::Impl {
                                     0, false, force_exact));
             } else {
                 NCE_TRY(run_dsa_mixer(B, B.spec.mixer_ordinal, xn_buf.view(), mixer_out_view, tok_slot, tok_pos, R,
-                                      sparse, idx_stride, force_exact, dense_prefix_rows));
+                                      sparse, idx_stride, force_exact, dense_prefix_rows, B.spec.is_moe(),
+                                      B.spec.is_moe() ? sc_in_buf.view() : BufferView{}, &moe_pre_done));
             }
 
             // FFN / Wide residual writes
             if (B.spec.is_moe()) {
-                NCE_TRY(run_moe_experts(B, sc_in_buf.view(), moe_y_view, R, force_exact));
+                NCE_TRY(run_moe_experts(B, sc_in_buf.view(), moe_y_view, R, force_exact, moe_pre_done));
                 if (tp) {
                     if (fuse_ar) {
                         const uint64_t n = uint64_t(R) * (lat + D);
@@ -1093,15 +1248,12 @@ struct NemoChonkEngine::Impl {
 
                 NCE_TRY(launch_rmsnorm_bf16(*stream, moe_y_view, B.moe_expert_norm, moe_yn_buf.view(), R, lat,
                                             mc.rms_norm_eps));
-                NCE_TRY(linear_proj(moe_yn_buf.view(), lin_ref(B, B.moe_up_proj, kNcLinMoeUp), routed_out_buf.view(), R,
-                                    D, lat, 0, false, force_exact));
-
-                NCE_TRY(linear_proj(xf_buf.view(), lin_ref(B, B.shared_w1, kNcLinSharedW1), ffn_h_buf.view(), R, Is_loc,
-                                    D, 0, false, force_exact));
-                NCE_TRY(nc_clamped_relu2_bf16(*stream, ffn_h_buf.view(), ffn_h_buf.view(), uint64_t(R) * Is_loc,
-                                              mc.tanh_clamp_scale));
-                NCE_TRY(linear_proj(ffn_h_buf.view(), lin_ref(B, B.shared_w2, kNcLinSharedW2), shared_out_buf.view(), R,
-                                    D, Is_loc, 0, false, force_exact));
+                NCE_TRY(linear_proj_pair(moe_yn_buf.view(), lin_ref(B, B.moe_up_proj, kNcLinMoeUp),
+                                         routed_out_buf.view(), D, lat, xf_buf.view(),
+                                         lin_ref(B, B.shared_w1, kNcLinSharedW1), ffn_h_buf.view(), Is_loc, D, R,
+                                         force_exact));
+                NCE_TRY(relu2_linear_proj(ffn_h_buf.view(), lin_ref(B, B.shared_w2, kNcLinSharedW2),
+                                          shared_out_buf.view(), R, D, Is_loc, mc.tanh_clamp_scale, force_exact));
                 if (tp) NCE_TRY(comm->all_reduce_bf16(shared_out_buf.view(0, uint64_t(R) * D * 2u), uint64_t(R) * D, *stream));
 
                 NCE_TRY(launch_wide_residual_write(*stream, streams_buf.view(), routed_out_buf.view(),
@@ -1123,10 +1275,8 @@ struct NemoChonkEngine::Impl {
 
                 NCE_TRY(linear_proj(xf_buf.view(), lin_ref(B, B.ffn_w1, kNcLinFfnW1), ffn_h_buf.view(), R, H_loc, D, 0,
                                     false, force_exact));
-                NCE_TRY(nc_clamped_relu2_bf16(*stream, ffn_h_buf.view(), ffn_h_buf.view(), uint64_t(R) * H_loc,
-                                              mc.tanh_clamp_scale));
-                NCE_TRY(linear_proj(ffn_h_buf.view(), lin_ref(B, B.ffn_w2, kNcLinFfnW2), shared_out_buf.view(), R, D,
-                                    H_loc, 0, false, force_exact));
+                NCE_TRY(relu2_linear_proj(ffn_h_buf.view(), lin_ref(B, B.ffn_w2, kNcLinFfnW2), shared_out_buf.view(),
+                                          R, D, H_loc, mc.tanh_clamp_scale, force_exact));
                 if (tp) NCE_TRY(comm->all_reduce_bf16(shared_out_buf.view(0, uint64_t(R) * D * 2u), uint64_t(R) * D, *stream));
                 NCE_TRY(launch_wide_residual_write(*stream, streams_buf.view(), shared_out_buf.view(), BufferView{},
                                                    B.ffn_wr.write_logits, B.ffn_wr.retention_logits, mc.max_forget, R,
@@ -1463,8 +1613,8 @@ struct NemoChonkEngine::Impl {
         NCE_TRY(launch_rmsnorm_bf16(*stream, h_in, M.norm_h, mtp_hn_buf.view(), R, D, mc.rms_norm_eps));
 
         if (!tp) {
-            NCE_TRY(linear_proj(mtp_en_buf.view(), lin_ref_mtp(M, 0u), mtp_x0_buf.view(), R, D, D, 0, false, exact));
-            NCE_TRY(linear_proj(mtp_hn_buf.view(), lin_ref_mtp(M, 1u), mtp_x0b_buf.view(), R, D, D, 0, false, exact));
+            NCE_TRY(linear_proj_pair(mtp_en_buf.view(), lin_ref_mtp(M, 0u), mtp_x0_buf.view(), D, D, mtp_hn_buf.view(),
+                                     lin_ref_mtp(M, 1u), mtp_x0b_buf.view(), D, D, R, exact));
             NCE_TRY(launch_nc_add_bf16(*stream, mtp_x0_buf.view(), mtp_x0b_buf.view(), BufferView{}, mtp_x0_buf.view(),
                                        uint64_t(R) * D));
         } else {
@@ -1482,9 +1632,10 @@ struct NemoChonkEngine::Impl {
                                     mc.rms_norm_eps));
         NCE_TRY(launch_rmsnorm_bf16(*stream, mtp_x0_buf.view(), M.blk.moe_pre_norm, sc_in_buf.view(), R, D,
                                     mc.rms_norm_eps));
+        bool mtp_moe_pre_done = false;
         NCE_TRY(run_dsa_mixer(M.blk, mtp_dsa_ord, xn_buf.view(), mixer_out_view, tok_slot, tok_pos, R, sparse,
-                              idx_stride, exact));
-        NCE_TRY(run_moe_experts(M.blk, sc_in_buf.view(), moe_y_view, R, exact));
+                              idx_stride, exact, 0u, /*want_fuse_moe_pre=*/true, sc_in_buf.view(), &mtp_moe_pre_done));
+        NCE_TRY(run_moe_experts(M.blk, sc_in_buf.view(), moe_y_view, R, exact, mtp_moe_pre_done));
 
         if (tp) {
             if (fuse_ar) {
@@ -1499,19 +1650,16 @@ struct NemoChonkEngine::Impl {
         // h1 = x0 + mixer_out
         NCE_TRY(launch_nc_add_bf16(*stream, mtp_x0_buf.view(), mixer_out_view, BufferView{}, mtp_h1_buf.view(),
                                    uint64_t(R) * D));
-        // routed
+        // routed + shared norms, then fused `moe_up_proj + shared_w1` + fused `clamped_relu2 + shared_w2`
         NCE_TRY(launch_rmsnorm_bf16(*stream, moe_y_view, M.blk.moe_expert_norm, moe_yn_buf.view(), R, lat,
                                     mc.rms_norm_eps));
-        NCE_TRY(linear_proj(moe_yn_buf.view(), lin_ref(M.blk, M.blk.moe_up_proj, kNcLinMoeUp), routed_out_buf.view(), R,
-                            D, lat, 0, false, exact));
-        // shared
         NCE_TRY(launch_rmsnorm_bf16(*stream, mtp_h1_buf.view(), M.blk.ffn_norm, xf_buf.view(), R, D, mc.rms_norm_eps));
-        NCE_TRY(linear_proj(xf_buf.view(), lin_ref(M.blk, M.blk.shared_w1, kNcLinSharedW1), ffn_h_buf.view(), R, Is_loc,
-                            D, 0, false, exact));
-        NCE_TRY(nc_clamped_relu2_bf16(*stream, ffn_h_buf.view(), ffn_h_buf.view(), uint64_t(R) * Is_loc,
-                                      mc.tanh_clamp_scale));
-        NCE_TRY(linear_proj(ffn_h_buf.view(), lin_ref(M.blk, M.blk.shared_w2, kNcLinSharedW2), shared_out_buf.view(), R,
-                            D, Is_loc, 0, false, exact));
+        NCE_TRY(linear_proj_pair(moe_yn_buf.view(), lin_ref(M.blk, M.blk.moe_up_proj, kNcLinMoeUp),
+                                 routed_out_buf.view(), D, lat, xf_buf.view(),
+                                 lin_ref(M.blk, M.blk.shared_w1, kNcLinSharedW1), ffn_h_buf.view(), Is_loc, D, R,
+                                 exact));
+        NCE_TRY(relu2_linear_proj(ffn_h_buf.view(), lin_ref(M.blk, M.blk.shared_w2, kNcLinSharedW2),
+                                  shared_out_buf.view(), R, D, Is_loc, mc.tanh_clamp_scale, exact));
         if (tp) NCE_TRY(comm->all_reduce_bf16(shared_out_buf.view(0u, uint64_t(R) * D * 2u), uint64_t(R) * D, *stream));
         // h2 = h1 + routed + shared; h_next = rmsnorm(h2, M.norm)
         NCE_TRY(launch_nc_add_bf16(*stream, mtp_h1_buf.view(), routed_out_buf.view(), shared_out_buf.view(),
@@ -2090,10 +2238,19 @@ struct NemoChonkEngine::Impl {
         const uint32_t max_new         = std::min<uint32_t>(req.sampling.max_tokens, cfg.max_model_len - P);
         const bool     is_greedy       = (req.sampling.temperature <= 0.0f) && req.sampling.logit_bias.empty() &&
                                          !think_guarded(req.sampling);
+        const bool     use_greedy_spec = (mtp_on || suffix_only_on) && is_greedy && (mtp_depth > 0u);
         const bool     use_greedy_mtp  = mtp_on && is_greedy && (mtp_depth > 0u);
         const bool     use_sampled_mtp = mtp_on && !is_greedy && sampled_mtp_on && (mtp_depth > 0u);
         const bool     use_mtp         = use_greedy_mtp || use_sampled_mtp;
+        const bool     use_morph       = morph_active_for_slot(slot);
         uint64_t       rng_state = req.sampling.has_seed ? req.sampling.seed : (0x9E3779B97F4A7C15ULL ^ req.request_id);
+
+        morph_admit_slot(slot, std::span<const int32_t>(req.prompt_tokens.data(), P), &req.sampling);
+        std::vector<int32_t> all_tokens;
+        if (use_morph && (!tp || tp_leader())) {
+            all_tokens.reserve(P + std::min<uint32_t>(max_new, 4096u));
+            all_tokens.insert(all_tokens.end(), req.prompt_tokens.begin(), req.prompt_tokens.end());
+        }
 
         // 1. Chunked prefill (+ RecurrentPrefixCache lookup / capture)
         int32_t  first_tok       = 0;
@@ -2117,11 +2274,13 @@ struct NemoChonkEngine::Impl {
         armature::cache::MtpAcceptanceEma mtp_ema{};
         auto emit_tok = [&](int32_t tok, bool* stopped) {
             ++generated;
+            if (use_morph && (!tp || tp_leader())) all_tokens.push_back(tok);
             think_guard.observe(tok);
             rmet.reasoning_tokens = think_guard.reasoning;
             const bool hit_stop = is_stop_token(tok, req.sampling);
             const bool hit_len  = (!hit_stop && generated >= max_new);
             *stopped = hit_stop || hit_len;
+            if (*stopped && (!tp || tp_leader())) morph_publish_completed(all_tokens);
             if (cb) {
                 TokenStreamEvent ev{};
                 ev.token_ids.push_back(tok);
@@ -2138,6 +2297,7 @@ struct NemoChonkEngine::Impl {
         };
 
         if (max_new == 0u) {
+            if (!tp || tp_leader()) morph_publish_completed(all_tokens);
             if (cb) {
                 TokenStreamEvent ev{};
                 ev.finish_reason = FinishReason::Length;
@@ -2149,43 +2309,67 @@ struct NemoChonkEngine::Impl {
 
         bool stopped = false;
         emit_tok(first_tok, &stopped);
-        if (stopped) return Status::Ok();
+        morph_observe_and_ingest_one(slot, first_tok, is_greedy);
+        if (stopped) {
+            return Status::Ok();
+        }
 
-        // Prepare initial MTP drafts after the last prefill chunk (+ ContextCopyDrafter bypass when enabled)
+        // Prepare initial drafts after the last prefill chunk (MorphSpecDrafter when enabled, else ContextCopyDrafter)
         std::vector<int32_t>                     drafts;
         std::vector<armature::cache::SparseDist> draft_q_dists;
         armature::cache::SampledWindow           sampled_win(make_nc_sampled_window_cfg(mtp_depth));
-        const bool                               use_cc = use_greedy_mtp && context_copy_on;
-        std::unique_ptr<armature::SuffixAutomaton> cc_drafter =
-            make_nc_mtp_bypass_drafter(token_recycler_on, mtp_depth, &req.sampling);
-        MtpDeferState                            mtp_defer{};
-        uint32_t                                 cc_last_proposed = 0u;
+        const bool                               use_cc = use_greedy_mtp && !use_morph && context_copy_on;
+        std::unique_ptr<armature::SuffixAutomaton> cc_drafter;
         if (use_cc) {
+            cc_drafter = make_nc_mtp_bypass_drafter(token_recycler_on, mtp_depth, &req.sampling);
             cc_drafter->ingest(req.prompt_tokens.data(), P);
             cc_drafter->ingest(&first_tok, 1u);
         }
-        if (use_mtp) {
-            std::vector<int32_t> mtp_toks(last_chunk_len);
-            for (uint32_t i = 0; i + 1u < last_chunk_len; ++i) mtp_toks[i] = req.prompt_tokens[last_pos0 + i + 1u];
-            mtp_toks[last_chunk_len - 1u] = first_tok;
+        MtpDeferState mtp_defer{};
+        uint32_t      cc_last_proposed    = 0u;
+        uint32_t      morph_last_proposed = 0u;
+        if (use_greedy_spec || use_sampled_mtp) {
             const uint32_t k_want = std::min<uint32_t>(mtp_depth, max_new - generated);
-            if (use_greedy_mtp) {
+            if (use_greedy_spec) {
+                std::vector<int32_t> mtp_toks;
+                if (use_greedy_mtp) {
+                    mtp_toks.resize(last_chunk_len);
+                    for (uint32_t i = 0; i + 1u < last_chunk_len; ++i) mtp_toks[i] = req.prompt_tokens[last_pos0 + i + 1u];
+                    mtp_toks[last_chunk_len - 1u] = first_tok;
+                }
                 const uint32_t k_cap =
                     (P + k_want < cfg.max_model_len)
                         ? k_want
                         : ((P + 1u < cfg.max_model_len) ? (cfg.max_model_len - P - 1u) : 0u);
-                int32_t        cc_buf[kNcMtpMaxDepth]{};
-                const uint32_t cc_n = (use_cc && k_cap > 0u) ? cc_drafter->propose(cc_buf, k_cap) : 0u;
-                if (cc_n > 0u) {
-                    NCE_TRY(stage_or_flush_mtp_defer(&mtp_defer, slot, last_pos0, mtp_toks.data(), last_chunk_len,
-                                                     /*flush_now=*/false, 0u, nullptr));
-                    drafts.assign(cc_buf, cc_buf + cc_n);
-                    cc_last_proposed = cc_n;
+                int32_t  draft_buf[kNcMtpMaxDepth]{};
+                uint32_t bypass_n   = 0u;
+                bool     used_morph = false;
+                if (use_morph) {
+                    NCE_TRY(morph_propose_tp_sync(slot, draft_buf, k_cap, &bypass_n));
+                    used_morph = (bypass_n > 0u);
+                } else if (use_cc && k_cap > 0u) {
+                    bypass_n = cc_drafter->propose(draft_buf, k_cap);
+                }
+                if (bypass_n > 0u) {
+                    if (use_greedy_mtp) {
+                        NCE_TRY(stage_or_flush_mtp_defer(&mtp_defer, slot, last_pos0, mtp_toks.data(), last_chunk_len,
+                                                         /*flush_now=*/false, 0u, nullptr));
+                    }
+                    drafts.assign(draft_buf, draft_buf + bypass_n);
+                    if (used_morph) {
+                        morph_last_proposed = bypass_n;
+                        if (profile_on) ++prof_morph_bypass_steps;
+                    } else {
+                        cc_last_proposed = bypass_n;
+                    }
                     if (profile_on) ++prof_cc_bypass_steps;
-                } else {
+                } else if (use_greedy_mtp) {
                     NCE_TRY(run_mtp_step(slot, last_pos0, mtp_toks.data(), last_chunk_len, k_want, &drafts));
                 }
             } else {
+                std::vector<int32_t> mtp_toks(last_chunk_len);
+                for (uint32_t i = 0; i + 1u < last_chunk_len; ++i) mtp_toks[i] = req.prompt_tokens[last_pos0 + i + 1u];
+                mtp_toks[last_chunk_len - 1u] = first_tok;
                 NCE_TRY(run_mtp_sampled_step(slot, last_pos0, mtp_toks.data(), last_chunk_len, k_want, &req.sampling,
                                              &sampled_win, &rng_state, &drafts, &draft_q_dists));
             }
@@ -2196,9 +2380,9 @@ struct NemoChonkEngine::Impl {
         int32_t              cur_tok = first_tok;
         uint32_t             cur_pos = P;
 
-        // 2. Decode / MTP verify loop
+        // 2. Decode / speculative verify loop
         while (!stopped && cur_pos < cfg.max_model_len) {
-            if (use_greedy_mtp && !drafts.empty()) {
+            if (use_greedy_spec && !drafts.empty()) {
                 const uint32_t K = std::min<uint32_t>(static_cast<uint32_t>(drafts.size()),
                                                       std::min<uint32_t>(mtp_depth, cfg.max_model_len - cur_pos - 1u));
                 if (K > 0u) {
@@ -2214,7 +2398,16 @@ struct NemoChonkEngine::Impl {
                     pool->accept_spec(slot, cur_pos + accepted_rows, accepted_rows);
                     mtp_ema.observe(K, matched);
 
-                    if (use_cc && cc_last_proposed > 0u) {
+                    if (use_morph) {
+                        auto&          m          = slot_morph_drafters[slot];
+                        const uint64_t valid_mask = nc_valid_verify_row_mask(greedy_out, R);
+                        m.observe_verify_greedy(std::span<const int32_t>(drafts.data(), K),
+                                                std::span<const int32_t>(greedy_out.data(), R), matched, valid_mask);
+                        if (morph_last_proposed > 0u) {
+                            m.record_outcome(std::min<uint32_t>(morph_last_proposed, K), matched);
+                            morph_last_proposed = 0u;
+                        }
+                    } else if (use_cc && cc_last_proposed > 0u) {
                         cc_drafter->record_outcome(std::min<uint32_t>(cc_last_proposed, K), matched);
                         cc_last_proposed = 0u;
                     }
@@ -2231,8 +2424,13 @@ struct NemoChonkEngine::Impl {
                         emitted.push_back(greedy_out[j]);
                         emit_tok(greedy_out[j], &stopped);
                     }
+                    if (use_morph && !emitted.empty()) {
+                        slot_morph_drafters[slot].ingest_committed(
+                            std::span<const int32_t>(emitted.data(), emitted.size()));
+                    } else if (use_cc && !emitted.empty()) {
+                        cc_drafter->ingest(emitted.data(), emitted.size());
+                    }
                     if (stopped) break;
-                    if (use_cc) cc_drafter->ingest(emitted.data(), emitted.size());
 
                     const uint32_t mtp_pos0 = cur_pos;
                     cur_pos += accepted_rows;
@@ -2242,17 +2440,33 @@ struct NemoChonkEngine::Impl {
                         (cur_pos + k_want < cfg.max_model_len)
                             ? k_want
                             : ((cur_pos + 1u < cfg.max_model_len) ? (cfg.max_model_len - cur_pos - 1u) : 0u);
-                    int32_t        cc_buf[kNcMtpMaxDepth]{};
-                    const uint32_t cc_n = (use_cc && k_cap > 0u) ? cc_drafter->propose(cc_buf, k_cap) : 0u;
-                    if (cc_n > 0u) {
-                        NCE_TRY(stage_or_flush_mtp_defer(&mtp_defer, slot, mtp_pos0, emitted.data(), accepted_rows,
-                                                         /*flush_now=*/false, 0u, nullptr));
-                        drafts.assign(cc_buf, cc_buf + cc_n);
-                        cc_last_proposed = cc_n;
+                    int32_t  draft_buf[kNcMtpMaxDepth]{};
+                    uint32_t bypass_n   = 0u;
+                    bool     used_morph = false;
+                    if (use_morph) {
+                        NCE_TRY(morph_propose_tp_sync(slot, draft_buf, k_cap, &bypass_n));
+                        used_morph = (bypass_n > 0u);
+                    } else if (use_cc && k_cap > 0u) {
+                        bypass_n = cc_drafter->propose(draft_buf, k_cap);
+                    }
+                    if (bypass_n > 0u) {
+                        if (use_greedy_mtp) {
+                            NCE_TRY(stage_or_flush_mtp_defer(&mtp_defer, slot, mtp_pos0, emitted.data(), accepted_rows,
+                                                             /*flush_now=*/false, 0u, nullptr));
+                        }
+                        drafts.assign(draft_buf, draft_buf + bypass_n);
+                        if (used_morph) {
+                            morph_last_proposed = bypass_n;
+                            if (profile_on) ++prof_morph_bypass_steps;
+                        } else {
+                            cc_last_proposed = bypass_n;
+                        }
                         if (profile_on) ++prof_cc_bypass_steps;
-                    } else {
+                    } else if (use_greedy_mtp) {
                         NCE_TRY(stage_or_flush_mtp_defer(&mtp_defer, slot, mtp_pos0, emitted.data(), accepted_rows,
                                                          /*flush_now=*/true, k_want, &drafts));
+                    } else {
+                        drafts.clear();
                     }
                     continue;
                 }
@@ -2312,8 +2526,14 @@ struct NemoChonkEngine::Impl {
                                               K, vw.matched);
                     }
 
+                    uint32_t emitted_count = 0u;
                     for (uint32_t j = 0; j < accepted_rows && !stopped; ++j) {
                         emit_tok(vw.emitted[j], &stopped);
+                        ++emitted_count;
+                    }
+                    if (use_morph && emitted_count > 0u) {
+                        slot_morph_drafters[slot].ingest_committed(
+                            std::span<const int32_t>(vw.emitted, emitted_count));
                     }
                     const double verify_ms =
                         req.sampling.has_seed
@@ -2332,7 +2552,7 @@ struct NemoChonkEngine::Impl {
                 }
             }
 
-            // Plain 1-token decode (also handles SampledWindow 0-draft rounds when use_sampled_mtp is active)
+            // Plain 1-token decode (also handles SampledWindow 0-draft rounds & SuffixOnly non-matching steps)
             const auto t_dec0 = Clock::now();
             NCE_TRY(execute_trunk_step(slot, cur_pos, &cur_tok, 1u, /*verify=*/false, /*all_logits=*/false,
                                        /*greedy_only=*/is_greedy, /*force_exact=*/true,
@@ -2357,14 +2577,32 @@ struct NemoChonkEngine::Impl {
                 sampled_win.observe(0u, dec_ms);
             }
             emit_tok(next_tok, &stopped);
+            morph_observe_and_ingest_one(slot, next_tok, is_greedy);
             if (stopped) break;
-            if (use_sampled_mtp && cur_pos + 1u < cfg.max_model_len) {
-                const uint32_t k_want = std::min<uint32_t>(mtp_depth, max_new - generated);
-                NCE_TRY(run_mtp_sampled_step(slot, cur_pos, &next_tok, 1u, k_want, &req.sampling, &sampled_win,
-                                             &rng_state, &drafts, &draft_q_dists));
-            }
             cur_pos += 1u;
             cur_tok = next_tok;
+            if (use_sampled_mtp && cur_pos < cfg.max_model_len) {
+                const uint32_t k_want = std::min<uint32_t>(mtp_depth, max_new - generated);
+                NCE_TRY(run_mtp_sampled_step(slot, cur_pos - 1u, &next_tok, 1u, k_want, &req.sampling, &sampled_win,
+                                             &rng_state, &drafts, &draft_q_dists));
+            } else if (use_greedy_spec && use_morph && cur_pos < cfg.max_model_len) {
+                const uint32_t k_want = mtp_draft_k(mtp_ema, std::min<uint32_t>(mtp_depth, max_new - generated));
+                const uint32_t k_cap =
+                    (cur_pos + k_want < cfg.max_model_len)
+                        ? k_want
+                        : ((cur_pos + 1u < cfg.max_model_len) ? (cfg.max_model_len - cur_pos - 1u) : 0u);
+                int32_t  draft_buf[kNcMtpMaxDepth]{};
+                uint32_t morph_n = 0u;
+                NCE_TRY(morph_propose_tp_sync(slot, draft_buf, k_cap, &morph_n));
+                if (morph_n > 0u) {
+                    drafts.assign(draft_buf, draft_buf + morph_n);
+                    morph_last_proposed = morph_n;
+                    if (profile_on) {
+                        ++prof_cc_bypass_steps;
+                        ++prof_morph_bypass_steps;
+                    }
+                }
+            }
         }
         emit_prof("req", generated);
         return Status::Ok();
@@ -2476,10 +2714,21 @@ struct NemoChonkEngine::Impl {
                                    ? 1u
                                    : std::min<uint32_t>(opts.prefill_chunk ? opts.prefill_chunk : cfg.prefill_chunk,
                                                         opts.record_prompt_logits ? logits_cap : max_tokens);
-        const bool use_spec = (opts.use_spec != 0u) && mtp_on && (mtp_depth > 0u);
+        const bool use_spec      = (opts.use_spec != 0u) && (mtp_on || suffix_only_on) && (mtp_depth > 0u);
+        const bool use_mtp_debug = use_spec && mtp_on;
+        const bool use_morph     = morph_active_for_slot(slot);
         if (out) {
             *out = NcDebugResult{};
             if (opts.record_prompt_logits) out->prompt_logits.reserve(uint64_t(P) * V);
+        }
+
+        SamplingParams dbg_sp{};
+        dbg_sp.ignore_eos = true;
+        morph_admit_slot(slot, std::span<const int32_t>(prompt.data(), P), &dbg_sp);
+        std::vector<int32_t> all_tokens;
+        if (use_morph && (!tp || tp_leader())) {
+            all_tokens.reserve(P + std::max<uint32_t>(1u, opts.new_tokens));
+            all_tokens.insert(all_tokens.end(), prompt.begin(), prompt.end());
         }
 
         std::vector<int32_t> greedy_out;
@@ -2518,7 +2767,7 @@ struct NemoChonkEngine::Impl {
                 first_tok = greedy_out[0];
             }
 
-            if (use_spec && !last) {
+            if (use_mtp_debug && !last) {
                 std::vector<int32_t> mtp_toks(take);
                 for (uint32_t i = 0; i + 1u < take; ++i) mtp_toks[i] = prompt[pos + i + 1u];
                 mtp_toks[take - 1u] = prompt[pos + take];
@@ -2528,41 +2777,62 @@ struct NemoChonkEngine::Impl {
         }
 
         if (out) out->tokens.push_back(first_tok);
+        if (use_morph && (!tp || tp_leader())) all_tokens.push_back(first_tok);
+        morph_observe_and_ingest_one(slot, first_tok, /*is_greedy=*/true);
         const uint32_t new_toks = std::max<uint32_t>(1u, opts.new_tokens);
-        if (new_toks == 1u) return Status::Ok();
+        if (new_toks == 1u) {
+            if (!tp || tp_leader()) morph_publish_completed(all_tokens);
+            return Status::Ok();
+        }
 
-        std::vector<int32_t>                drafts;
-        const bool                          use_cc = use_spec && context_copy_on;
-        SamplingParams                      dbg_sp{};
-        dbg_sp.ignore_eos                           = true;
-        std::unique_ptr<armature::SuffixAutomaton> cc_drafter =
-            make_nc_mtp_bypass_drafter(token_recycler_on, mtp_depth, &dbg_sp);
-        MtpDeferState                       mtp_defer{};
-        uint32_t                            cc_last_proposed = 0u;
+        std::vector<int32_t>                       drafts;
+        const bool                                 use_cc = use_mtp_debug && !use_morph && context_copy_on;
+        std::unique_ptr<armature::SuffixAutomaton> cc_drafter;
         if (use_cc) {
+            cc_drafter = make_nc_mtp_bypass_drafter(token_recycler_on, mtp_depth, &dbg_sp);
             cc_drafter->ingest(prompt.data(), P);
             cc_drafter->ingest(&first_tok, 1u);
         }
+        MtpDeferState mtp_defer{};
+        uint32_t      cc_last_proposed    = 0u;
+        uint32_t      morph_last_proposed = 0u;
         if (use_spec) {
             const uint32_t last_chunk_len = (P % chunk == 0u) ? chunk : (P % chunk);
             const uint32_t last_pos0      = P - last_chunk_len;
-            std::vector<int32_t> mtp_toks(last_chunk_len);
-            for (uint32_t i = 0; i + 1u < last_chunk_len; ++i) mtp_toks[i] = prompt[last_pos0 + i + 1u];
-            mtp_toks[last_chunk_len - 1u] = first_tok;
+            std::vector<int32_t> mtp_toks;
+            if (use_mtp_debug) {
+                mtp_toks.resize(last_chunk_len);
+                for (uint32_t i = 0; i + 1u < last_chunk_len; ++i) mtp_toks[i] = prompt[last_pos0 + i + 1u];
+                mtp_toks[last_chunk_len - 1u] = first_tok;
+            }
             const uint32_t k_want = std::min<uint32_t>(mtp_depth, new_toks - 1u);
             const uint32_t k_cap =
                 (P + k_want < cfg.max_model_len)
                     ? k_want
                     : ((P + 1u < cfg.max_model_len) ? (cfg.max_model_len - P - 1u) : 0u);
-            int32_t        cc_buf[kNcMtpMaxDepth]{};
-            const uint32_t cc_n = (use_cc && k_cap > 0u) ? cc_drafter->propose(cc_buf, k_cap) : 0u;
-            if (cc_n > 0u) {
-                NCE_TRY(stage_or_flush_mtp_defer(&mtp_defer, slot, last_pos0, mtp_toks.data(), last_chunk_len,
-                                                 /*flush_now=*/false, 0u, nullptr));
-                drafts.assign(cc_buf, cc_buf + cc_n);
-                cc_last_proposed = cc_n;
+            int32_t  draft_buf[kNcMtpMaxDepth]{};
+            uint32_t bypass_n   = 0u;
+            bool     used_morph = false;
+            if (use_morph) {
+                NCE_TRY(morph_propose_tp_sync(slot, draft_buf, k_cap, &bypass_n));
+                used_morph = (bypass_n > 0u);
+            } else if (use_cc && k_cap > 0u) {
+                bypass_n = cc_drafter->propose(draft_buf, k_cap);
+            }
+            if (bypass_n > 0u) {
+                if (use_mtp_debug) {
+                    NCE_TRY(stage_or_flush_mtp_defer(&mtp_defer, slot, last_pos0, mtp_toks.data(), last_chunk_len,
+                                                     /*flush_now=*/false, 0u, nullptr));
+                }
+                drafts.assign(draft_buf, draft_buf + bypass_n);
+                if (used_morph) {
+                    morph_last_proposed = bypass_n;
+                    if (profile_on) ++prof_morph_bypass_steps;
+                } else {
+                    cc_last_proposed = bypass_n;
+                }
                 if (profile_on) ++prof_cc_bypass_steps;
-            } else {
+            } else if (use_mtp_debug) {
                 NCE_TRY(run_mtp_step(slot, last_pos0, mtp_toks.data(), last_chunk_len, k_want, &drafts));
             }
         }
@@ -2578,13 +2848,23 @@ struct NemoChonkEngine::Impl {
                     int32_t vtoks[1 + kNcMtpMaxDepth];
                     vtoks[0] = cur_tok;
                     for (uint32_t j = 0; j < K; ++j) vtoks[1u + j] = drafts[j];
-                    NCE_TRY(execute_trunk_step(slot, cur_pos, vtoks, 1u + K, /*verify=*/true, /*all_logits=*/true,
+                    const uint32_t R = 1u + K;
+                    NCE_TRY(execute_trunk_step(slot, cur_pos, vtoks, R, /*verify=*/true, /*all_logits=*/true,
                                                /*greedy_only=*/true, /*force_exact=*/true, &greedy_out));
                     uint32_t matched = 0;
                     while (matched < K && greedy_out[matched] == drafts[matched]) ++matched;
                     const uint32_t acc = 1u + matched;
                     pool->accept_spec(slot, cur_pos + acc, acc);
-                    if (use_cc && cc_last_proposed > 0u) {
+                    if (use_morph) {
+                        auto&          m          = slot_morph_drafters[slot];
+                        const uint64_t valid_mask = nc_valid_verify_row_mask(greedy_out, R);
+                        m.observe_verify_greedy(std::span<const int32_t>(drafts.data(), K),
+                                                std::span<const int32_t>(greedy_out.data(), R), matched, valid_mask);
+                        if (morph_last_proposed > 0u) {
+                            m.record_outcome(std::min<uint32_t>(morph_last_proposed, K), matched);
+                            morph_last_proposed = 0u;
+                        }
+                    } else if (use_cc && cc_last_proposed > 0u) {
                         cc_drafter->record_outcome(std::min<uint32_t>(cc_last_proposed, K), matched);
                         cc_last_proposed = 0u;
                     }
@@ -2597,10 +2877,16 @@ struct NemoChonkEngine::Impl {
                     for (uint32_t j = 0; j < acc && generated < new_toks; ++j) {
                         emitted.push_back(greedy_out[j]);
                         if (out) out->tokens.push_back(greedy_out[j]);
+                        if (use_morph && (!tp || tp_leader())) all_tokens.push_back(greedy_out[j]);
                         ++generated;
                     }
+                    if (use_morph && !emitted.empty()) {
+                        slot_morph_drafters[slot].ingest_committed(
+                            std::span<const int32_t>(emitted.data(), emitted.size()));
+                    } else if (use_cc && !emitted.empty()) {
+                        cc_drafter->ingest(emitted.data(), emitted.size());
+                    }
                     if (generated >= new_toks) break;
-                    if (use_cc) cc_drafter->ingest(emitted.data(), emitted.size());
                     const uint32_t mtp_pos0 = cur_pos;
                     cur_pos += acc;
                     cur_tok = emitted.back();
@@ -2609,17 +2895,33 @@ struct NemoChonkEngine::Impl {
                         (cur_pos + k_want < cfg.max_model_len)
                             ? k_want
                             : ((cur_pos + 1u < cfg.max_model_len) ? (cfg.max_model_len - cur_pos - 1u) : 0u);
-                    int32_t        cc_buf[kNcMtpMaxDepth]{};
-                    const uint32_t cc_n = (use_cc && k_cap > 0u) ? cc_drafter->propose(cc_buf, k_cap) : 0u;
-                    if (cc_n > 0u) {
-                        NCE_TRY(stage_or_flush_mtp_defer(&mtp_defer, slot, mtp_pos0, emitted.data(), acc,
-                                                         /*flush_now=*/false, 0u, nullptr));
-                        drafts.assign(cc_buf, cc_buf + cc_n);
-                        cc_last_proposed = cc_n;
+                    int32_t  draft_buf[kNcMtpMaxDepth]{};
+                    uint32_t bypass_n   = 0u;
+                    bool     used_morph = false;
+                    if (use_morph) {
+                        NCE_TRY(morph_propose_tp_sync(slot, draft_buf, k_cap, &bypass_n));
+                        used_morph = (bypass_n > 0u);
+                    } else if (use_cc && k_cap > 0u) {
+                        bypass_n = cc_drafter->propose(draft_buf, k_cap);
+                    }
+                    if (bypass_n > 0u) {
+                        if (use_mtp_debug) {
+                            NCE_TRY(stage_or_flush_mtp_defer(&mtp_defer, slot, mtp_pos0, emitted.data(), acc,
+                                                             /*flush_now=*/false, 0u, nullptr));
+                        }
+                        drafts.assign(draft_buf, draft_buf + bypass_n);
+                        if (used_morph) {
+                            morph_last_proposed = bypass_n;
+                            if (profile_on) ++prof_morph_bypass_steps;
+                        } else {
+                            cc_last_proposed = bypass_n;
+                        }
                         if (profile_on) ++prof_cc_bypass_steps;
-                    } else {
+                    } else if (use_mtp_debug) {
                         NCE_TRY(stage_or_flush_mtp_defer(&mtp_defer, slot, mtp_pos0, emitted.data(), acc,
                                                          /*flush_now=*/true, k_want, &drafts));
+                    } else {
+                        drafts.clear();
                     }
                     continue;
                 }
@@ -2629,9 +2931,30 @@ struct NemoChonkEngine::Impl {
             pool->commit_tokens(slot, cur_pos + 1u);
             cur_tok = greedy_out[0];
             if (out) out->tokens.push_back(cur_tok);
+            if (use_morph && (!tp || tp_leader())) all_tokens.push_back(cur_tok);
+            morph_observe_and_ingest_one(slot, cur_tok, /*is_greedy=*/true);
             ++generated;
             ++cur_pos;
+            if (use_spec && use_morph && generated < new_toks && cur_pos < cfg.max_model_len) {
+                const uint32_t k_want = std::min<uint32_t>(mtp_depth, new_toks - generated);
+                const uint32_t k_cap =
+                    (cur_pos + k_want < cfg.max_model_len)
+                        ? k_want
+                        : ((cur_pos + 1u < cfg.max_model_len) ? (cfg.max_model_len - cur_pos - 1u) : 0u);
+                int32_t  draft_buf[kNcMtpMaxDepth]{};
+                uint32_t morph_n = 0u;
+                NCE_TRY(morph_propose_tp_sync(slot, draft_buf, k_cap, &morph_n));
+                if (morph_n > 0u) {
+                    drafts.assign(draft_buf, draft_buf + morph_n);
+                    morph_last_proposed = morph_n;
+                    if (profile_on) {
+                        ++prof_cc_bypass_steps;
+                        ++prof_morph_bypass_steps;
+                    }
+                }
+            }
         }
+        if (!tp || tp_leader()) morph_publish_completed(all_tokens);
         return Status::Ok();
     }
 
@@ -3027,7 +3350,13 @@ struct NemoChonkEngine::Impl {
                     if (n > 0u) std::memcpy(ids.data(), payload.data() + sizeof(opts), n * 4u);
                     (void)debug_generate_body(ids, opts, nullptr);
                 } else if (kind == TpCmdKind::SetAbFlags) {
-                    mtp_on = (h.aux0 != 0u) && w->has_mtp();
+                    if (cfg.spec.mode == SpecMode::SuffixOnly) {
+                        suffix_only_on = (h.aux0 != 0u);
+                        mtp_on         = false;
+                    } else {
+                        mtp_on         = (h.aux0 != 0u) && w->has_mtp();
+                        suffix_only_on = false;
+                    }
                 }
             }
             return;
@@ -3047,9 +3376,11 @@ struct NemoChonkEngine::Impl {
                 bool                                     is_greedy       = false;
                 bool                                     use_mtp         = false;
                 bool                                     use_sampled_mtp = false;
-                bool                                                mtp_kv_valid     = false;
-                uint32_t                                            cc_last_proposed = 0;
+                bool                                                mtp_kv_valid        = false;
+                uint32_t                                            cc_last_proposed    = 0;
+                uint32_t                                            morph_last_proposed = 0;
                 std::unique_ptr<armature::SuffixAutomaton>          cc_drafter;
+                std::vector<int32_t>                                all_tokens;
                 NcThinkGuard                                        think_guard{};
                 armature::cache::MtpAcceptanceEma                   mtp_ema{};
                 std::vector<int32_t>                                drafts;
@@ -3077,6 +3408,7 @@ struct NemoChonkEngine::Impl {
 
             auto emit_seq_tok = [&](ActiveSeq& s, int32_t tok, bool* stopped) {
                 ++s.generated;
+                if (morph_active_for_slot(s.slot)) s.all_tokens.push_back(tok);
                 s.think_guard.observe(tok);
                 s.rmet.reasoning_tokens = s.think_guard.reasoning;
                 const bool hit_stop = is_stop_token(tok, s.req.sampling);
@@ -3087,6 +3419,7 @@ struct NemoChonkEngine::Impl {
                     gen_tokens_total_ += 1u;
                     if (*stopped && requests_running_ > 0u) --requests_running_;
                 }
+                if (*stopped) morph_publish_completed(s.all_tokens);
                 if (s.cb) {
                     TokenStreamEvent ev{};
                     ev.token_ids.push_back(tok);
@@ -3127,8 +3460,9 @@ struct NemoChonkEngine::Impl {
                         for (auto& s : active) {
                             s.drafts.clear();
                             s.draft_q_dists.clear();
-                            s.mtp_kv_valid     = false;
-                            s.cc_last_proposed = 0u;
+                            s.mtp_kv_valid        = false;
+                            s.cc_last_proposed    = 0u;
+                            s.morph_last_proposed = 0u;
                         }
                     }
                     // When >= 2 incoming requests arrive together, prefill them in ONE ragged batch!
@@ -3261,6 +3595,14 @@ struct NemoChonkEngine::Impl {
                                     seq.rmet.prompt_tokens = entries[i].P;
                                     seq.rmet.prompt_ms =
                                         std::chrono::duration<double, std::milli>(t_first - entries[i].t_start).count();
+                                    morph_admit_slot(seq.slot,
+                                                     std::span<const int32_t>(seq.req.prompt_tokens.data(), entries[i].P),
+                                                     &seq.req.sampling);
+                                    if (morph_active_for_slot(seq.slot)) {
+                                        seq.all_tokens.reserve(entries[i].P + std::min<uint32_t>(seq.max_new, 4096u));
+                                        seq.all_tokens.insert(seq.all_tokens.end(), seq.req.prompt_tokens.begin(),
+                                                              seq.req.prompt_tokens.end());
+                                    }
                                     if (seq.max_new == 0u) {
                                         if (seq.cb) {
                                             TokenStreamEvent ev{};
@@ -3268,12 +3610,15 @@ struct NemoChonkEngine::Impl {
                                             ev.metrics       = seq.rmet;
                                             seq.cb(ev);
                                         }
+                                        morph_publish_completed(seq.all_tokens);
                                         release_slot(seq.slot);
                                         continue;
                                     }
                                     bool stopped = false;
                                     emit_seq_tok(seq, b_first[i], &stopped);
+                                    morph_observe_and_ingest_one(seq.slot, b_first[i], seq.is_greedy);
                                     if (stopped || seq.pos >= cfg.max_model_len) {
+                                        morph_publish_completed(seq.all_tokens);
                                         release_slot(seq.slot);
                                         continue;
                                     }
@@ -3313,14 +3658,20 @@ struct NemoChonkEngine::Impl {
                         const bool     is_greedy         = (item.req.sampling.temperature <= 0.0f) &&
                                                            item.req.sampling.logit_bias.empty() &&
                                                            !think_guarded(item.req.sampling);
+                        const bool     admit_greedy_spec = (!multi_after) && (mtp_on || suffix_only_on) && is_greedy &&
+                                                           (mtp_depth > 0u) && (max_new > 1u);
                         const bool     admit_greedy_mtp  = (!multi_after) && mtp_on && is_greedy && (mtp_depth > 0u) &&
                                                            (max_new > 1u);
                         const bool     admit_sampled_mtp = (!multi_after) && mtp_on && !is_greedy && sampled_mtp_on &&
                                                            (mtp_depth > 0u) && (max_new > 1u);
                         const bool     admit_mtp         = admit_greedy_mtp || admit_sampled_mtp;
+                        const bool     use_morph         = morph_active_for_slot(slot);
                         uint64_t rng_state = item.req.sampling.has_seed
                                                  ? item.req.sampling.seed
                                                  : (0x9E3779B97F4A7C15ULL ^ item.req.request_id);
+
+                        morph_admit_slot(slot, std::span<const int32_t>(item.req.prompt_tokens.data(), P),
+                                         &item.req.sampling);
 
                         if (tp_leader()) {
                             TpCbAdmitWire aw{};
@@ -3339,15 +3690,57 @@ struct NemoChonkEngine::Impl {
                             (void)comm->broadcast_bytes(payload.data(), payload.size());
                         }
 
-                        int32_t                                  first_tok = 0;
+                        int32_t                                  first_tok           = 0;
+                        uint32_t                                 morph_last_proposed = 0u;
                         std::vector<int32_t>                     drafts;
                         std::vector<armature::cache::SparseDist> draft_q_dists;
                         armature::cache::SampledWindow           sampled_win(make_nc_sampled_window_cfg(mtp_depth));
-                        const Status st_pf =
-                            cb_prefill_slot(slot, item.req.prompt_tokens.data(), P, max_new, is_greedy, admit_mtp,
-                                            &item.req.sampling, &sampled_win, &rng_state, &first_tok, &drafts,
-                                            &draft_q_dists);
+                        Status                                   st_pf               = Status::Ok();
+                        bool                                     ingested_first_tok  = false;
+
+                        if (!tp && admit_greedy_mtp && use_morph) {
+                            cb_mtp_defer.reset();
+                            uint32_t last_pos0      = 0u;
+                            uint32_t last_chunk_len = P;
+                            st_pf = prefill_trunk_slot(slot, item.req.prompt_tokens.data(), P, /*is_greedy=*/true,
+                                                       /*use_mtp=*/true, &item.req.sampling, &rng_state, &first_tok,
+                                                       &last_pos0, &last_chunk_len);
+                            if (st_pf.ok()) {
+                                morph_observe_and_ingest_one(slot, first_tok, /*is_greedy=*/true);
+                                ingested_first_tok = true;
+                                std::vector<int32_t> mtp_toks(last_chunk_len);
+                                for (uint32_t i = 0; i + 1u < last_chunk_len; ++i) {
+                                    mtp_toks[i] = item.req.prompt_tokens[last_pos0 + i + 1u];
+                                }
+                                mtp_toks[last_chunk_len - 1u] = first_tok;
+                                const uint32_t k_want = std::min<uint32_t>(mtp_depth, max_new - 1u);
+                                const uint32_t k_cap =
+                                    (P + k_want < cfg.max_model_len)
+                                        ? k_want
+                                        : ((P + 1u < cfg.max_model_len) ? (cfg.max_model_len - P - 1u) : 0u);
+                                int32_t        morph_buf[kNcMtpMaxDepth]{};
+                                const uint32_t morph_n = morph_propose(slot, morph_buf, k_cap);
+                                if (morph_n > 0u) {
+                                    st_pf = stage_or_flush_mtp_defer(&cb_mtp_defer, slot, last_pos0, mtp_toks.data(),
+                                                                     last_chunk_len, /*flush_now=*/false, 0u, nullptr);
+                                    drafts.assign(morph_buf, morph_buf + morph_n);
+                                    morph_last_proposed = morph_n;
+                                    if (profile_on) {
+                                        ++prof_cc_bypass_steps;
+                                        ++prof_morph_bypass_steps;
+                                    }
+                                } else {
+                                    st_pf = run_mtp_step(slot, last_pos0, mtp_toks.data(), last_chunk_len, k_want,
+                                                         &drafts);
+                                }
+                            }
+                        } else {
+                            st_pf = cb_prefill_slot(slot, item.req.prompt_tokens.data(), P, max_new, is_greedy,
+                                                    admit_mtp, &item.req.sampling, &sampled_win, &rng_state,
+                                                    &first_tok, &drafts, &draft_q_dists);
+                        }
                         if (!st_pf.ok()) {
+                            cb_mtp_defer.reset();
                             release_slot(slot);
                             if (item.cb) {
                                 TokenStreamEvent ev{};
@@ -3364,28 +3757,56 @@ struct NemoChonkEngine::Impl {
                             prompt_tokens_total_ += P;
                         }
 
+                        if (!ingested_first_tok && max_new > 0u) {
+                            morph_observe_and_ingest_one(slot, first_tok, is_greedy);
+                            ingested_first_tok = true;
+                        }
+                        if (admit_greedy_spec && use_morph && morph_last_proposed == 0u && (tp || suffix_only_on)) {
+                            cb_mtp_defer.reset();
+                            const uint32_t k_want = std::min<uint32_t>(mtp_depth, max_new - 1u);
+                            const uint32_t k_cap =
+                                (P + k_want < cfg.max_model_len)
+                                    ? k_want
+                                    : ((P + 1u < cfg.max_model_len) ? (cfg.max_model_len - P - 1u) : 0u);
+                            int32_t        morph_buf[kNcMtpMaxDepth]{};
+                            const uint32_t morph_n = morph_propose(slot, morph_buf, k_cap);
+                            if (morph_n > 0u) {
+                                drafts.assign(morph_buf, morph_buf + morph_n);
+                                morph_last_proposed = morph_n;
+                                if (profile_on) {
+                                    ++prof_cc_bypass_steps;
+                                    ++prof_morph_bypass_steps;
+                                }
+                            }
+                        }
+
                         ActiveSeq seq{};
-                        seq.req             = std::move(item.req);
-                        seq.cb              = std::move(item.cb);
-                        seq.slot            = slot;
-                        seq.pos             = P;
-                        seq.max_new         = max_new;
-                        seq.generated       = 0;
-                        seq.cur_tok         = first_tok;
-                        seq.rng_state       = rng_state;
-                        seq.is_greedy       = is_greedy;
-                        seq.use_mtp         = admit_mtp;
-                        seq.use_sampled_mtp = admit_sampled_mtp;
-                        seq.mtp_kv_valid    = admit_mtp;
-                        seq.drafts          = std::move(drafts);
-                        seq.draft_q_dists   = std::move(draft_q_dists);
-                        seq.sampled_win     = std::move(sampled_win);
-                        seq.t_first         = t_first;
-                        seq.think_guard     = make_think_guard(seq.req.prompt_tokens.data(), P, seq.req.sampling, max_new);
+                        seq.req                 = std::move(item.req);
+                        seq.cb                  = std::move(item.cb);
+                        seq.slot                = slot;
+                        seq.pos                 = P;
+                        seq.max_new             = max_new;
+                        seq.generated           = 0;
+                        seq.cur_tok             = first_tok;
+                        seq.rng_state           = rng_state;
+                        seq.is_greedy           = is_greedy;
+                        seq.use_mtp             = admit_mtp;
+                        seq.use_sampled_mtp     = admit_sampled_mtp;
+                        seq.mtp_kv_valid        = admit_mtp;
+                        seq.morph_last_proposed = morph_last_proposed;
+                        seq.drafts              = std::move(drafts);
+                        seq.draft_q_dists       = std::move(draft_q_dists);
+                        seq.sampled_win         = std::move(sampled_win);
+                        seq.t_first             = t_first;
+                        seq.think_guard = make_think_guard(seq.req.prompt_tokens.data(), P, seq.req.sampling, max_new);
                         seq.rmet.prompt_tokens = P;
                         seq.rmet.prompt_ms =
                             std::chrono::duration<double, std::milli>(t_first - t_start).count();
-                        if (admit_greedy_mtp && context_copy_on) {
+                        if (use_morph) {
+                            seq.all_tokens.reserve(P + std::min<uint32_t>(max_new, 4096u));
+                            seq.all_tokens.insert(seq.all_tokens.end(), seq.req.prompt_tokens.begin(),
+                                                  seq.req.prompt_tokens.end());
+                        } else if (admit_greedy_mtp && context_copy_on) {
                             cb_mtp_defer.reset();
                             seq.cc_drafter =
                                 make_nc_mtp_bypass_drafter(token_recycler_on, mtp_depth, &seq.req.sampling);
@@ -3400,6 +3821,7 @@ struct NemoChonkEngine::Impl {
                                 ev.metrics       = seq.rmet;
                                 seq.cb(ev);
                             }
+                            morph_publish_completed(seq.all_tokens);
                             release_slot(slot);
                             continue;
                         }
@@ -3407,7 +3829,9 @@ struct NemoChonkEngine::Impl {
                         bool stopped = false;
                         emit_seq_tok(seq, first_tok, &stopped);
                         if (stopped || seq.pos >= cfg.max_model_len) {
+                            cb_mtp_defer.reset();
                             release_slot(slot);
+                            if (!stopped) morph_publish_completed(seq.all_tokens);
                             continue;
                         }
                         active.push_back(std::move(seq));
@@ -3420,10 +3844,12 @@ struct NemoChonkEngine::Impl {
                     continue;
                 }
 
-                // 2. Single-sequence fast path: full fused MTP3 (greedy T=0 OR SampledWindow T>0) when active.size() == 1.
-                if (active.size() == 1u && active[0].use_mtp && active[0].mtp_kv_valid && active[0].is_greedy &&
-                    !active[0].drafts.empty()) {
-                    ActiveSeq& s = active[0];
+                // 2. Single-sequence fast path: greedy T=0 verify (MTP3 + MorphSpecDrafter, or SuffixOnly MorphSpec)
+                //    OR SampledWindow T>0 verify when active.size() == 1.
+                if (active.size() == 1u && active[0].is_greedy && !active[0].drafts.empty() &&
+                    ((active[0].use_mtp && active[0].mtp_kv_valid) || suffix_only_on)) {
+                    ActiveSeq& s         = active[0];
+                    const bool use_morph = morph_active_for_slot(s.slot);
                     const uint32_t K = std::min<uint32_t>(
                         static_cast<uint32_t>(s.drafts.size()),
                         std::min<uint32_t>(mtp_depth, cfg.max_model_len - s.pos - 1u));
@@ -3445,8 +3871,9 @@ struct NemoChonkEngine::Impl {
                         int32_t vtoks[1 + kNcMtpMaxDepth];
                         vtoks[0] = s.cur_tok;
                         for (uint32_t j = 0; j < K; ++j) vtoks[1u + j] = s.drafts[j];
+                        const uint32_t       R = 1u + K;
                         std::vector<int32_t> greedy_out;
-                        const Status st_v = execute_trunk_step(s.slot, s.pos, vtoks, 1u + K, /*verify=*/true,
+                        const Status st_v = execute_trunk_step(s.slot, s.pos, vtoks, R, /*verify=*/true,
                                                                /*all_logits=*/true, /*greedy_only=*/true,
                                                                /*force_exact=*/true, &greedy_out);
                         if (!st_v.ok()) {
@@ -3456,6 +3883,7 @@ struct NemoChonkEngine::Impl {
                                 ev.error_message = st_v.message;
                                 s.cb(ev);
                             }
+                            cb_mtp_defer.reset();
                             release_slot(s.slot);
                             active.clear();
                             {
@@ -3469,7 +3897,17 @@ struct NemoChonkEngine::Impl {
                         const uint32_t accepted_rows = 1u + matched;
                         pool->accept_spec(s.slot, s.pos + accepted_rows, accepted_rows);
                         s.mtp_ema.observe(K, matched);
-                        if (s.cc_drafter && s.cc_last_proposed > 0u) {
+                        if (use_morph) {
+                            auto&          m          = slot_morph_drafters[s.slot];
+                            const uint64_t valid_mask = nc_valid_verify_row_mask(greedy_out, R);
+                            m.observe_verify_greedy(std::span<const int32_t>(s.drafts.data(), K),
+                                                    std::span<const int32_t>(greedy_out.data(), R), matched,
+                                                    valid_mask);
+                            if (s.morph_last_proposed > 0u) {
+                                m.record_outcome(std::min<uint32_t>(s.morph_last_proposed, K), matched);
+                                s.morph_last_proposed = 0u;
+                            }
+                        } else if (s.cc_drafter && s.cc_last_proposed > 0u) {
                             s.cc_drafter->record_outcome(std::min<uint32_t>(s.cc_last_proposed, K), matched);
                             s.cc_last_proposed = 0u;
                         }
@@ -3484,7 +3922,10 @@ struct NemoChonkEngine::Impl {
                             emit_seq_tok(s, greedy_out[j], &stopped);
                             ++emitted_count;
                         }
-                        if (s.cc_drafter && emitted_count > 0u) {
+                        if (use_morph && emitted_count > 0u) {
+                            slot_morph_drafters[s.slot].ingest_committed(
+                                std::span<const int32_t>(greedy_out.data(), emitted_count));
+                        } else if (s.cc_drafter && emitted_count > 0u) {
                             s.cc_drafter->ingest(greedy_out.data(), emitted_count);
                         }
                         const uint32_t mtp_pos0 = s.pos;
@@ -3498,19 +3939,26 @@ struct NemoChonkEngine::Impl {
                             (s.pos + next_k < cfg.max_model_len)
                                 ? next_k
                                 : ((s.pos + 1u < cfg.max_model_len) ? (cfg.max_model_len - s.pos - 1u) : 0u);
-                        int32_t        cc_buf[kNcMtpMaxDepth]{};
-                        const uint32_t cc_n =
-                            (s.cc_drafter && context_copy_on && next_k > 0u && next_k_cap > 0u)
-                                ? s.cc_drafter->propose(cc_buf, next_k_cap)
-                                : 0u;
+                        int32_t  draft_buf[kNcMtpMaxDepth]{};
+                        uint32_t bypass_n   = 0u;
+                        bool     used_morph = false;
+                        if (next_k > 0u && next_k_cap > 0u) {
+                            if (use_morph) {
+                                bypass_n   = morph_propose(s.slot, draft_buf, next_k_cap);
+                                used_morph = (bypass_n > 0u);
+                            } else if (s.cc_drafter && context_copy_on) {
+                                bypass_n = s.cc_drafter->propose(draft_buf, next_k_cap);
+                            }
+                        }
+                        const bool has_neural_mtp = s.use_mtp && mtp_on;
                         const uint32_t soft_cap = mtp_defer_soft_cap();
                         const bool     can_defer_only =
-                            (cc_n > 0u) && mtp_defer_h_buf.valid() && (soft_cap > 0u) &&
+                            has_neural_mtp && (bypass_n > 0u) && mtp_defer_h_buf.valid() && (soft_cap > 0u) &&
                             (cb_mtp_defer.count == 0u ||
                              (cb_mtp_defer.slot == s.slot && cb_mtp_defer.pos0 + cb_mtp_defer.count == mtp_pos0)) &&
                             (cb_mtp_defer.count + accepted_rows <= soft_cap);
-                        uint32_t nk_wire = next_k;
-                        if (next_k > 0u && cc_n > 0u) {
+                        uint32_t nk_wire = has_neural_mtp ? next_k : 0u;
+                        if (has_neural_mtp && next_k > 0u && bypass_n > 0u) {
                             nk_wire = can_defer_only ? kCbMtpDeferBit : kCbMtpCatchupBit;
                         }
                         if (tp_leader()) {
@@ -3518,16 +3966,25 @@ struct NemoChonkEngine::Impl {
                         }
                         if (next_k > 0u) {
                             Status st_m = Status::Ok();
-                            if (cc_n > 0u) {
-                                st_m = stage_or_flush_mtp_defer(&cb_mtp_defer, s.slot, mtp_pos0, greedy_out.data(),
-                                                                accepted_rows, /*flush_now=*/!can_defer_only, 0u,
-                                                                nullptr);
-                                s.drafts.assign(cc_buf, cc_buf + cc_n);
-                                s.cc_last_proposed = cc_n;
+                            if (bypass_n > 0u) {
+                                if (has_neural_mtp) {
+                                    st_m = stage_or_flush_mtp_defer(&cb_mtp_defer, s.slot, mtp_pos0, greedy_out.data(),
+                                                                    accepted_rows, /*flush_now=*/!can_defer_only, 0u,
+                                                                    nullptr);
+                                }
+                                s.drafts.assign(draft_buf, draft_buf + bypass_n);
+                                if (used_morph) {
+                                    s.morph_last_proposed = bypass_n;
+                                    if (profile_on) ++prof_morph_bypass_steps;
+                                } else {
+                                    s.cc_last_proposed = bypass_n;
+                                }
                                 if (profile_on) ++prof_cc_bypass_steps;
-                            } else {
+                            } else if (has_neural_mtp) {
                                 st_m = stage_or_flush_mtp_defer(&cb_mtp_defer, s.slot, mtp_pos0, greedy_out.data(),
                                                                 accepted_rows, /*flush_now=*/true, next_k, &s.drafts);
+                            } else {
+                                s.drafts.clear();
                             }
                             if (!st_m.ok()) {
                                 cb_mtp_defer.reset();
@@ -3650,9 +4107,15 @@ struct NemoChonkEngine::Impl {
                             : std::chrono::duration<double, std::milli>(Clock::now() - t_round0).count();
                     s.sampled_win.observe(vw.matched, verify_ms);
 
-                    bool stopped = false;
+                    bool     stopped       = false;
+                    uint32_t emitted_count = 0u;
                     for (uint32_t j = 0; j < accepted_rows && !stopped; ++j) {
                         emit_seq_tok(s, vw.emitted[j], &stopped);
+                        ++emitted_count;
+                    }
+                    if (morph_active_for_slot(s.slot) && emitted_count > 0u) {
+                        slot_morph_drafters[s.slot].ingest_committed(
+                            std::span<const int32_t>(vw.emitted, emitted_count));
                     }
                     const uint32_t mtp_pos0 = s.pos;
                     s.pos += accepted_rows;
@@ -3747,16 +4210,39 @@ struct NemoChonkEngine::Impl {
                     pool->commit_tokens(s.slot, s.pos + 1u);
                     bool stopped = false;
                     emit_seq_tok(s, next_toks[i], &stopped);
+                    morph_observe_and_ingest_one(s.slot, next_toks[i], s.is_greedy);
                     s.pos += 1u;
                     s.cur_tok = next_toks[i];
                     if (stopped || s.pos >= cfg.max_model_len) {
                         release_slot(s.slot);
+                        if (!stopped) morph_publish_completed(s.all_tokens);
                     } else {
                         if (write_idx != i) active[write_idx] = std::move(active[i]);
                         ++write_idx;
                     }
                 }
                 active.resize(write_idx);
+                if (active.size() == 1u && suffix_only_on && active[0].is_greedy && active[0].drafts.empty() &&
+                    morph_active_for_slot(active[0].slot) && active[0].pos < cfg.max_model_len &&
+                    active[0].generated < active[0].max_new) {
+                    ActiveSeq&     s0 = active[0];
+                    const uint32_t k_want =
+                        mtp_draft_k(s0.mtp_ema, std::min<uint32_t>(mtp_depth, s0.max_new - s0.generated));
+                    const uint32_t k_cap =
+                        (s0.pos + k_want < cfg.max_model_len)
+                            ? k_want
+                            : ((s0.pos + 1u < cfg.max_model_len) ? (cfg.max_model_len - s0.pos - 1u) : 0u);
+                    int32_t        morph_buf[kNcMtpMaxDepth]{};
+                    const uint32_t morph_n = morph_propose(s0.slot, morph_buf, k_cap);
+                    if (morph_n > 0u) {
+                        s0.drafts.assign(morph_buf, morph_buf + morph_n);
+                        s0.morph_last_proposed = morph_n;
+                        if (profile_on) {
+                            ++prof_cc_bypass_steps;
+                            ++prof_morph_bypass_steps;
+                        }
+                    }
+                }
                 if (active.empty()) {
                     std::lock_guard<std::mutex> lk(mu);
                     requests_running_ = 0u;
@@ -3910,6 +4396,10 @@ Status NemoChonkEngine::create(const EngineConfig& cfg_in, const BundleInfo& inf
     I.fp8_trunk_mma_on   = nc_fp8_trunk_mma_enabled();
     I.int4_fp8_mma_on    = nc_int4_fp8_mma_enabled();
     I.gemv_pdl_on        = nc_gemv_pdl_enabled();
+    I.w9_reuse_quant_on  = !env_flag("STATOR_NO_NC_W9_REUSE_QUANT");
+    I.w9_sparse_ffn_on   = nc_w9_sparse_ffn_enabled();
+    I.w9_group_gemv_on   = nc_w9_group_gemv_enabled();
+    I.w9_morph_spec_on   = nc_w9_morph_spec_enabled();
     I.early_reject_lm_on = !env_flag("STATOR_NO_NC_EARLY_REJECT_LM");
     I.context_copy_on    = !env_flag("STATOR_NO_NC_CONTEXT_COPY");
     I.token_recycler_on  = env_flag("STATOR_NC_TOKEN_RECYCLER");
@@ -3926,15 +4416,22 @@ Status NemoChonkEngine::create(const EngineConfig& cfg_in, const BundleInfo& inf
         if (!I.w->has_mtp()) {
             return Status::Err(ErrorCode::Unsupported, "nemochonk: --spec mtp requested but bundle has no MTP weights");
         }
-        I.mtp_on    = true;
-        I.mtp_depth = std::clamp<uint32_t>(I.cfg.spec.max_draft_k ? I.cfg.spec.max_draft_k : kNcMtpMaxDepth, 1u,
-                                           kNcMtpMaxDepth);
+        I.mtp_on         = true;
+        I.suffix_only_on = false;
+        I.mtp_depth      = std::clamp<uint32_t>(I.cfg.spec.max_draft_k ? I.cfg.spec.max_draft_k : kNcMtpMaxDepth, 1u,
+                                                kNcMtpMaxDepth);
+    } else if (I.cfg.spec.mode == SpecMode::SuffixOnly) {
+        I.mtp_on         = false;
+        I.suffix_only_on = true;
+        I.mtp_depth      = std::clamp<uint32_t>(I.cfg.spec.max_draft_k ? I.cfg.spec.max_draft_k : kNcMtpMaxDepth, 1u,
+                                                kNcMtpMaxDepth);
     } else {
-        I.mtp_on    = false;
-        I.mtp_depth = 0u;
+        I.mtp_on         = false;
+        I.suffix_only_on = false;
+        I.mtp_depth      = 0u;
     }
 
-    // Cross-check TP peers on startup (includes trunk_quant and all Wave 2/3/5/6 runtime flags)
+    // Cross-check TP peers on startup (includes trunk_quant and all Wave 2/3/5/6/7/9 runtime flags)
     if (I.tp) {
         const uint32_t flag_bits =
             (I.graphs_on ? 1u : 0u) |
@@ -3959,7 +4456,12 @@ Status NemoChonkEngine::create(const EngineConfig& cfg_in, const BundleInfo& inf
             (I.sparse_w2_4w_on ? (1u << 20u) : 0u) |
             (I.fp8_trunk_mma_on ? (1u << 21u) : 0u) |
             (I.int4_fp8_mma_on ? (1u << 22u) : 0u) |
-            (I.gemv_pdl_on ? (1u << 23u) : 0u);
+            (I.gemv_pdl_on ? (1u << 23u) : 0u) |
+            (I.w9_reuse_quant_on ? (1u << 24u) : 0u) |
+            (I.w9_sparse_ffn_on ? (1u << 25u) : 0u) |
+            (I.w9_group_gemv_on ? (1u << 26u) : 0u) |
+            (I.w9_morph_spec_on ? (1u << 27u) : 0u) |
+            (I.suffix_only_on ? (1u << 28u) : 0u);
         const uint32_t my_sig[8] = {
             kNcFamilyConfigVersion, static_cast<uint32_t>(ModelFamily::NemoChonk), I.mc.dim, I.mc.vocab_size,
             I.mc.n_layers, I.mtp_depth, flag_bits, I.cfg.max_model_len,
@@ -3977,7 +4479,7 @@ Status NemoChonkEngine::create(const EngineConfig& cfg_in, const BundleInfo& inf
     sc.max_model_len         = std::max<uint32_t>(I.cfg.max_model_len, 64u);
     sc.page_tokens           = I.cfg.kv_page_tokens ? I.cfg.kv_page_tokens : kNcKvPageTokens;
     sc.kv_budget_bytes       = I.cfg.kv_budget_bytes;
-    sc.spec_records_per_slot = I.mtp_on ? I.mtp_depth : 0u;
+    sc.spec_records_per_slot = (I.mtp_on || I.suffix_only_on) ? I.mtp_depth : 0u;
     sc.kv_fp8                = (I.cfg.kv_dtype == KVDtype::FP8_E4M3);
     sc.num_gdp_layers        = I.mc.num_gdp_blocks;
     sc.gdp_heads_local       = I.mc.gdp_heads_local();
@@ -3990,13 +4492,30 @@ Status NemoChonkEngine::create(const EngineConfig& cfg_in, const BundleInfo& inf
     NCE_TRY(NcStatePool::create(sc, *I.dev, *I.stream, &I.pool));
 
     // Chat template (`leading_system_tokens` for >=1024-token system-prompt pinning) + RecurrentPrefixCache (TP=1).
-    if (!backend().create_tokenizer(I.cfg.tokenizer_dir, info, &I.chat_tok).ok() || !I.chat_tok) {
+    const bool has_real_tok =
+        backend().create_tokenizer(I.cfg.tokenizer_dir, info, &I.chat_tok).ok() && (I.chat_tok != nullptr);
+    if (!has_real_tok) {
         I.chat_tok = std::make_unique<NcTekkenControlTokenizer>();
     }
     (void)armature::create_nemochonk_chat_template(*I.chat_tok, &I.chat_tmpl);
     // Resolved from the bundle tokenizer; the think guard and reasoning count stay inert if either is missing.
     I.think_id     = I.chat_tok->special_token_id("[THINK]").value_or(-1);
     I.think_end_id = I.chat_tok->special_token_id("[/THINK]").value_or(-1);
+
+    // Pre-allocate shared MorphVocabTable + shared L2 MorphSessionCorpus + per-slot MorphSpecDrafter (O(1) reset()).
+    if (has_real_tok && I.chat_tok->vocab_size_real() > 0u) {
+        I.morph_vocab = armature::cache::MorphVocabTable::from_tokenizer(*I.chat_tok);
+    }
+    I.morph_corpus = std::make_shared<armature::cache::MorphSessionCorpus>(
+        armature::cache::MorphSpecConfig::default_preset(), I.morph_vocab);
+    {
+        const std::vector<int32_t> default_stops = nc_collect_stop_ids(nullptr, kTokEos);
+        const auto slot_cfg = armature::cache::MorphSpecConfig::compact_slot_preset();
+        I.slot_morph_drafters.reserve(sc.num_slots);
+        for (uint32_t s = 0u; s < sc.num_slots; ++s) {
+            I.slot_morph_drafters.emplace_back(slot_cfg, default_stops, I.morph_vocab, I.morph_corpus);
+        }
+    }
 
     const bool has_cache_tier =
         (I.cfg.ram_cache_max_bytes > 0u) || (!I.cfg.ssd_cache_dir.empty() && I.cfg.ssd_cache_max_bytes > 0u);
@@ -4225,11 +4744,17 @@ Status NemoChonkEngine::eval_prompt_logprobs(const std::vector<int32_t>& prompt_
 Status NemoChonkEngine::set_runtime_ab_flags(bool spec_enabled, bool, float) {
     Impl& I = *impl_;
     std::lock_guard<std::mutex> ex(I.exec_mu);
-    I.mtp_on = spec_enabled && I.w->has_mtp();
+    if (I.cfg.spec.mode == SpecMode::SuffixOnly) {
+        I.suffix_only_on = spec_enabled;
+        I.mtp_on         = false;
+    } else {
+        I.mtp_on         = spec_enabled && I.w->has_mtp();
+        I.suffix_only_on = false;
+    }
     if (I.tp_leader()) {
         TpHeader h{};
         h.kind = static_cast<uint32_t>(TpCmdKind::SetAbFlags);
-        h.aux0 = I.mtp_on ? 1u : 0u;
+        h.aux0 = (I.mtp_on || I.suffix_only_on) ? 1u : 0u;
         NCE_TRY(I.comm->broadcast_bytes(&h, sizeof(h)));
     }
     return Status::Ok();
@@ -4248,7 +4773,7 @@ PrometheusSnapshot NemoChonkEngine::metrics_snapshot() const {
     s.ssd_cache_hits_total     = I.ssd_cache_hits_total_;
     s.ssd_cache_read_bytes_tot = I.ssd_cache_read_bytes_tot_;
     s.ssd_cache_read_secs_tot  = I.ssd_cache_read_secs_tot_;
-    s.spec_enabled             = I.mtp_on;
+    s.spec_enabled             = I.mtp_on || I.suffix_only_on;
     s.spec_drafts_total        = I.spec_drafts_total_;
     s.spec_draft_tokens_total  = I.spec_proposed_total_;
     s.spec_accepted_total      = I.spec_accepted_total_;
@@ -4284,9 +4809,10 @@ ServerInfo NemoChonkEngine::server_info() const {
     s.model_root            = I.cfg.model_path;
     s.system_fingerprint    = "fp_" + format::hex_encode(I.build_fp).substr(0, 12);
     s.weight_tier           = trunk_quant_weight_tier(I.trunk_quant);
-    s.draft_tier            = I.mtp_on ? "mtp_layers.0" : "none";
+    s.draft_tier            = I.mtp_on ? (I.w9_morph_spec_on ? "morph_spec+mtp_layers.0" : "mtp_layers.0")
+                                       : (I.suffix_only_on ? "morph_spec" : "none");
     s.kv_dtype              = (I.cfg.kv_dtype == KVDtype::FP8_E4M3) ? "fp8_e4m3" : "bf16";
-    s.spec_mode             = I.mtp_on ? "mtp" : "off";
+    s.spec_mode             = I.mtp_on ? "mtp" : (I.suffix_only_on ? "suffix" : "off");
     s.model_family          = "nemochonk";
     s.bundle_format_version = I.info.format_version;
     s.max_model_len         = I.cfg.max_model_len;

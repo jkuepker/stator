@@ -7,17 +7,21 @@
 //   * acceptance-EMA adaptive MTP depth
 //   * train-free drafter selection (context copy, or hybrid copy + token recycler)
 
+#include "armature/morph_spec.hpp"
 #include "armature/spec_sampling.hpp"
 #include "armature/tokenizer.hpp"
 #include "armature/types.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
 #include <span>
+#include <string_view>
+#include <vector>
 
 namespace stator::nemochonk {
 
@@ -130,6 +134,52 @@ inline void nc_record_spec_verify(armature::RequestMetrics* req_metrics, uint64_
     if (drafts_total != nullptr) *drafts_total += 1u;
     if (proposed_total != nullptr) *proposed_total += proposed;
     if (accepted_total != nullptr) *accepted_total += acc;
+}
+
+namespace detail {
+inline std::atomic<int>& nc_w9_morph_spec_override_slot() noexcept {
+    static std::atomic<int> slot{-1};
+    return slot;
+}
+}  // namespace detail
+
+// Wave 9 MorphSpecDrafter MTP-bypass & suffix-spec knob (default ON; STATOR_NO_NC_W9_MORPH_SPEC=1 disables;
+// test override: -1 = env/default, 0 = off, 1 = on).
+inline bool nc_w9_morph_spec_enabled() noexcept {
+    const int ov = detail::nc_w9_morph_spec_override_slot().load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    const char* e = std::getenv("STATOR_NO_NC_W9_MORPH_SPEC");
+    return !(e != nullptr && e[0] != '\0' && std::string_view(e) != "0");
+}
+
+inline void nc_set_w9_morph_spec_override_for_test(int mode) noexcept {
+    detail::nc_w9_morph_spec_override_slot().store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+// Early-reject-safe bitmask of verify rows [0, min(rows, 64)) that carry a valid full-vocab greedy argmax.
+// Early-rejected tail rows have `greedy_out[r] < 0` (`-1` written by `nc_argmax_f32` when `row >= *d_active_m`) and
+// are masked out so `MorphSpecDrafter::observe_verify_greedy` never trains CTW on unevaluated rows.
+inline uint64_t nc_valid_verify_row_mask(std::span<const int32_t> greedy_out, uint32_t rows) noexcept {
+    const uint32_t cap  = static_cast<uint32_t>(std::min<size_t>({static_cast<size_t>(rows), greedy_out.size(), 64u}));
+    uint64_t       mask = 0ULL;
+    for (uint32_t r = 0u; r < cap; ++r) {
+        if (greedy_out[r] >= 0) mask |= (1ULL << r);
+    }
+    return mask;
+}
+
+// Collects active stop token IDs for a request (matching `is_stop_token`: empty when `sp->ignore_eos` is true).
+inline std::vector<int32_t> nc_collect_stop_ids(const armature::SamplingParams* sp, int32_t eos_id) {
+    std::vector<int32_t> stops;
+    if (sp == nullptr || !sp->ignore_eos) {
+        if (eos_id >= 0) stops.push_back(eos_id);
+        if (sp != nullptr) {
+            for (int32_t s : sp->stop_token_ids) {
+                if (std::find(stops.begin(), stops.end(), s) == stops.end()) stops.push_back(s);
+            }
+        }
+    }
+    return stops;
 }
 
 }  // namespace stator::nemochonk

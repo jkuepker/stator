@@ -403,7 +403,7 @@ int main(int argc, char** argv) {
                 engine_cfg.spec.mode = stator::SpecMode::Cascade;
                 dflash_requested = false;
                 explicit_non_dflash_spec = true;
-            } else if (val == "mtp") {
+            } else if (val == "mtp" || val == "suffix+mtp") {
                 engine_cfg.spec.mode = stator::SpecMode::Mtp;
                 dflash_requested = false;
                 explicit_non_dflash_spec = true;

@@ -394,7 +394,7 @@ struct NcGemvDevParams {
     uint32_t        M;
     uint32_t        nseg;
     uint32_t        total_blocks;
-    uint32_t        pad;
+    float           clamp_scale;
     const uint32_t* d_active_m;
     NcGemvDevSeg    seg[kNcGemvMaxSegs];
 };
@@ -1152,6 +1152,313 @@ __global__ void nc_argmax_f32(const float* __restrict__ lg, uint32_t cols, uint3
         if (lane == 0u) {
             ids[row]  = (bi == kNone) ? 0 : static_cast<int32_t>(bi);
             vals[row] = bv;
+        }
+    }
+}
+
+// =====================================================================================================================
+// 2c. Wave 9 Fused Clamped-ReLU^2 + 0-bit Rows-Exact Activation-Sparse Decode/Verify GEMV (M <= 16, STACK:0 LOCAL:0)
+// =====================================================================================================================
+constexpr uint32_t kGvNzMaskWords = kGvLdsElems / (kNcInt4GroupSize * 32u); // 16 words = up to 512 groups of 32 / tile
+
+__device__ __forceinline__ float nc_clamped_relu2_exact(float v, float c) {
+    const float y = fmaxf(0.0f, __fmul_rn(c, tanhf(v / c)));
+    return __fmul_rn(y, y);
+}
+
+__device__ __forceinline__ uint32_t nc_clamped_relu2_bf16x2(uint32_t pair_bf16, float c) {
+    const float v0 = nc_clamped_relu2_exact(nc_bf16_lo(pair_bf16), c);
+    const float v1 = nc_clamped_relu2_exact(nc_bf16_hi(pair_bf16), c);
+    return nc_pack_bf16x2(v0, v1);
+}
+
+__device__ __forceinline__ uint4 nc_clamped_relu2_u4(const uint4& u, float c) {
+    uint4 o;
+    o.x = nc_clamped_relu2_bf16x2(u.x, c);
+    o.y = nc_clamped_relu2_bf16x2(u.y, c);
+    o.z = nc_clamped_relu2_bf16x2(u.z, c);
+    o.w = nc_clamped_relu2_bf16x2(u.w, c);
+    return o;
+}
+
+template <bool kSwizzle>
+__device__ __forceinline__ void nc_gemv_relu2_stage_lds(uint32_t eff_M, const uint16_t* x_base, uint32_t K,
+                                                        uint32_t kc0, uint32_t len, uint32_t kc8, float clamp_scale,
+                                                        uint4* s_x, uint32_t* s_nz_mask) {
+    if (kc0 != 0u) __syncthreads();
+    if (threadIdx.x < kGvNzMaskWords) s_nz_mask[threadIdx.x] = 0u;
+    __syncthreads();
+    const uint32_t l8  = len / 8u;
+    const uint32_t tot = eff_M * l8;
+    for (uint32_t i = threadIdx.x; i < tot; i += kGvThreads) {
+        const uint32_t m   = i / l8;
+        const uint32_t c8  = i - m * l8;
+        const uint4    raw = *reinterpret_cast<const uint4*>(x_base + uint64_t(m) * K + kc0 + 8u * c8);
+        const uint4    v   = nc_clamped_relu2_u4(raw, clamp_scale);
+        if constexpr (kSwizzle) {
+            s_x[m * kc8 + (c8 ^ ((c8 >> 3) & 7u))] = v;
+        } else {
+            s_x[m * kc8 + c8] = v;
+        }
+        if (((v.x | v.y | v.z | v.w) & 0x7FFF7FFFu) != 0u) {
+            const uint32_t g_loc = c8 >> 2;
+            atomicOr(&s_nz_mask[g_loc >> 5], 1u << (g_loc & 31u));
+        }
+    }
+    __syncthreads();
+}
+
+template <uint32_t kM, uint32_t kRW>
+__device__ __forceinline__ void nc_gemv_int4_w4_relu2_sparse_body(uint32_t eff_M, const NcGemvDevSeg& sg,
+                                                                  float clamp_scale, uint4* s_x, uint32_t* s_nz_mask,
+                                                                  uint32_t row0, uint32_t g, float (&acc)[kRW][kM]) {
+    static_assert((kGvLdsElems / kM) % (kNcInt4GroupSize * kWarp) == 0u,
+                  "SMEM tile width must align to L * 32 for 0-bit rows-exact INT4-g32 GEMV");
+    const uint32_t K   = sg.K;
+    const uint32_t L   = sg.lpr;
+    const uint32_t KC  = (K < kGvLdsElems / kM) ? K : (kGvLdsElems / kM);
+    const uint32_t kc8 = ((KC / 8u) + 7u) & ~7u;
+
+    const uint4*    wp[kRW];
+    const uint32_t* mp[kRW];
+#pragma unroll
+    for (uint32_t r = 0u; r < kRW; ++r) {
+        const uint32_t row = (row0 + r < sg.n) ? (row0 + r) : (sg.n - 1u);
+        wp[r]              = reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(sg.w) + uint64_t(row) * (K / 2u));
+        mp[r]              = static_cast<const uint32_t*>(sg.scale) + uint64_t(row) * (K / kNcInt4GroupSize);
+    }
+
+    for (uint32_t kc0 = 0u; kc0 < K; kc0 += KC) {
+        const uint32_t len = (K - kc0 < KC) ? (K - kc0) : KC;
+        nc_gemv_relu2_stage_lds<true>(eff_M, sg.x, K, kc0, len, kc8, clamp_scale, s_x, s_nz_mask);
+
+        const uint32_t cb      = kc0 / kNcInt4GroupSize;
+        const uint32_t n_grp   = len / kNcInt4GroupSize;
+        uint32_t       my_mask = 0u;
+        for (uint32_t t = 0u, g_loc = g; g_loc < n_grp; ++t, g_loc += L) {
+            if (((s_nz_mask[g_loc >> 5] >> (g_loc & 31u)) & 1u) != 0u) {
+                my_mask |= (1u << t);
+            }
+        }
+        if (my_mask == 0u) continue;
+
+        const uint32_t t0 = static_cast<uint32_t>(__ffs(static_cast<int>(my_mask)) - 1);
+        my_mask &= (my_mask - 1u);
+        uint32_t c = cb + g + t0 * L;
+
+        uint4    cur_q[kRW];
+        uint32_t cur_m[kRW];
+#pragma unroll
+        for (uint32_t r = 0u; r < kRW; ++r) {
+            cur_q[r] = wp[r][c];
+            cur_m[r] = mp[r][c];
+        }
+        for (;;) {
+            const bool more  = (my_mask != 0u);
+            uint32_t   c_nxt = c;
+            if (more) {
+                const uint32_t t_nxt = static_cast<uint32_t>(__ffs(static_cast<int>(my_mask)) - 1);
+                my_mask &= (my_mask - 1u);
+                c_nxt = cb + g + t_nxt * L;
+            }
+            uint4    nxt_q[kRW];
+            uint32_t nxt_m[kRW];
+#pragma unroll
+            for (uint32_t r = 0u; r < kRW; ++r) {
+                nxt_q[r] = cur_q[r];
+                nxt_m[r] = cur_m[r];
+            }
+            if (more) {
+#pragma unroll
+                for (uint32_t r = 0u; r < kRW; ++r) {
+                    nxt_q[r] = wp[r][c_nxt];
+                    nxt_m[r] = mp[r][c_nxt];
+                }
+            }
+
+            nc_gemv_int4_accum<kM, kRW, true>(eff_M, sg, s_x, kc8, c, c - cb, cur_q, cur_m, acc);
+
+            if (!more) break;
+            c = c_nxt;
+#pragma unroll
+            for (uint32_t r = 0u; r < kRW; ++r) {
+                cur_q[r] = nxt_q[r];
+                cur_m[r] = nxt_m[r];
+            }
+        }
+    }
+}
+
+template <uint32_t kM, uint32_t kRW, bool kFp8>
+__device__ __forceinline__ void nc_gemv_w4_relu2_sparse_body(uint32_t eff_M, const NcGemvDevSeg& sg, float clamp_scale,
+                                                             uint4* s_x, uint32_t* s_nz_mask, uint32_t row0,
+                                                             uint32_t g, float (&acc)[kRW][kM]) {
+    constexpr uint32_t kU4 = kFp8 ? 1u : 2u;
+    const uint32_t     K   = sg.K;
+    const uint32_t     L   = sg.lpr;
+    const uint32_t     KC  = (K < kGvLdsElems / kM) ? K : (kGvLdsElems / kM);
+    const uint32_t     kc8 = KC / 8u;
+
+    const uint4* wp[kRW];
+#pragma unroll
+    for (uint32_t r = 0u; r < kRW; ++r) {
+        const uint32_t row = (row0 + r < sg.n) ? (row0 + r) : (sg.n - 1u);
+        wp[r]              = reinterpret_cast<const uint4*>(
+            static_cast<const uint8_t*>(sg.w) + uint64_t(row) * K * (kFp8 ? 1u : 2u));
+    }
+
+    for (uint32_t kc0 = 0u; kc0 < K; kc0 += KC) {
+        const uint32_t len = (K - kc0 < KC) ? (K - kc0) : KC;
+        nc_gemv_relu2_stage_lds<false>(eff_M, sg.x, K, kc0, len, kc8, clamp_scale, s_x, s_nz_mask);
+
+        const uint32_t cb      = kc0 / 16u;
+        const uint32_t n_c16   = len / 16u;
+        uint32_t       my_mask = 0u;
+        for (uint32_t t = 0u, c16_loc = g; c16_loc < n_c16; ++t, c16_loc += L) {
+            const uint32_t g32 = c16_loc >> 1;
+            if (((s_nz_mask[g32 >> 5] >> (g32 & 31u)) & 1u) != 0u) {
+                my_mask |= (1u << t);
+            }
+        }
+        if (my_mask == 0u) continue;
+
+        const uint32_t t0 = static_cast<uint32_t>(__ffs(static_cast<int>(my_mask)) - 1);
+        my_mask &= (my_mask - 1u);
+        uint32_t c = cb + g + t0 * L;
+
+        uint4 cur[kRW][kU4];
+#pragma unroll
+        for (uint32_t r = 0u; r < kRW; ++r) {
+#pragma unroll
+            for (uint32_t u = 0u; u < kU4; ++u) cur[r][u] = wp[r][uint64_t(c) * kU4 + u];
+        }
+        for (;;) {
+            const bool more  = (my_mask != 0u);
+            uint32_t   c_nxt = c;
+            if (more) {
+                const uint32_t t_nxt = static_cast<uint32_t>(__ffs(static_cast<int>(my_mask)) - 1);
+                my_mask &= (my_mask - 1u);
+                c_nxt = cb + g + t_nxt * L;
+            }
+            uint4 nxt[kRW][kU4];
+#pragma unroll
+            for (uint32_t r = 0u; r < kRW; ++r) {
+#pragma unroll
+                for (uint32_t u = 0u; u < kU4; ++u) nxt[r][u] = cur[r][u];
+            }
+            if (more) {
+#pragma unroll
+                for (uint32_t r = 0u; r < kRW; ++r) {
+#pragma unroll
+                    for (uint32_t u = 0u; u < kU4; ++u) nxt[r][u] = wp[r][uint64_t(c_nxt) * kU4 + u];
+                }
+            }
+
+            const uint2* xl = reinterpret_cast<const uint2*>(s_x) + uint64_t(c - cb) * 4u;
+#pragma unroll
+            for (uint32_t q = 0u; q < 4u; ++q) {
+                float w[kRW][4];
+#pragma unroll
+                for (uint32_t r = 0u; r < kRW; ++r) {
+                    if constexpr (kFp8) {
+                        const uint4    u  = cur[r][0];
+                        const uint32_t wq = (q == 0u) ? u.x : ((q == 1u) ? u.y : ((q == 2u) ? u.z : u.w));
+                        nc_fp8x4(wq, w[r][0], w[r][1], w[r][2], w[r][3]);
+                    } else {
+                        const uint4    u = cur[r][q >> 1];
+                        const uint32_t a = ((q & 1u) == 0u) ? u.x : u.z;
+                        const uint32_t b = ((q & 1u) == 0u) ? u.y : u.w;
+                        w[r][0]          = nc_bf16_lo(a);
+                        w[r][1]          = nc_bf16_hi(a);
+                        w[r][2]          = nc_bf16_lo(b);
+                        w[r][3]          = nc_bf16_hi(b);
+                    }
+                }
+#pragma unroll
+                for (uint32_t m = 0u; m < kM; ++m) {
+                    if (m >= eff_M) continue;
+                    const uint2 v  = xl[uint64_t(m) * (2u * kc8) + q];
+                    const float x0 = nc_bf16_lo(v.x);
+                    const float x1 = nc_bf16_hi(v.x);
+                    const float x2 = nc_bf16_lo(v.y);
+                    const float x3 = nc_bf16_hi(v.y);
+#pragma unroll
+                    for (uint32_t r = 0u; r < kRW; ++r) {
+                        float s = acc[r][m];
+                        s       = __fmaf_rn(w[r][0], x0, s);
+                        s       = __fmaf_rn(w[r][1], x1, s);
+                        s       = __fmaf_rn(w[r][2], x2, s);
+                        s       = __fmaf_rn(w[r][3], x3, s);
+                        acc[r][m] = s;
+                    }
+                }
+            }
+
+            if (!more) break;
+            c = c_nxt;
+#pragma unroll
+            for (uint32_t r = 0u; r < kRW; ++r) {
+#pragma unroll
+                for (uint32_t u = 0u; u < kU4; ++u) cur[r][u] = nxt[r][u];
+            }
+        }
+    }
+}
+
+template <uint32_t kM, uint32_t kRW, uint32_t kFmt>
+__launch_bounds__(kGvThreads, 1)
+__global__ void nc_gemv_exact_w4_relu2_sparse(const NcGemvDevParams prm) {
+    extern __shared__ uint4 s_gv[];
+    __shared__ uint32_t     s_nz_mask[kGvNzMaskWords];
+    const uint32_t          b = blockIdx.x;
+    if (b >= prm.total_blocks) return;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaGridDependencySynchronize();
+#endif
+    const uint32_t eff_M = (prm.d_active_m != nullptr) ? min(prm.M, __ldg(prm.d_active_m)) : prm.M;
+    if (eff_M == 0u) return;
+    const NcGemvDevSeg sg   = prm.seg[0];
+    const uint32_t     wid  = threadIdx.x >> 5;
+    const uint32_t     lane = nc_lane();
+    const uint32_t     L    = sg.lpr;
+    const uint32_t     q    = lane / L;
+    const uint32_t     g    = lane - q * L;
+    const uint32_t     rpw  = (kWarp / L) * kRW;
+    const uint32_t     row0 = (b - sg.blk_begin) * sg.rpb + wid * rpw + q * kRW;
+
+    float acc[kRW][kM];
+#pragma unroll
+    for (uint32_t r = 0u; r < kRW; ++r) {
+#pragma unroll
+        for (uint32_t m = 0u; m < kM; ++m) acc[r][m] = 0.0f;
+    }
+    if constexpr (kFmt == kGvFmtInt4) {
+        nc_gemv_int4_w4_relu2_sparse_body<kM, kRW>(eff_M, sg, prm.clamp_scale, s_gv, s_nz_mask, row0, g, acc);
+    } else if constexpr (kFmt == kGvFmtFp8) {
+        nc_gemv_w4_relu2_sparse_body<kM, kRW, true>(eff_M, sg, prm.clamp_scale, s_gv, s_nz_mask, row0, g, acc);
+    } else {
+        nc_gemv_w4_relu2_sparse_body<kM, kRW, false>(eff_M, sg, prm.clamp_scale, s_gv, s_nz_mask, row0, g, acc);
+    }
+
+    const uint32_t ldc = sg.ldc;
+#pragma unroll
+    for (uint32_t r = 0u; r < kRW; ++r) {
+        const uint32_t row = row0 + r;
+#pragma unroll
+        for (uint32_t m = 0u; m < kM; ++m) {
+            if (m >= eff_M) continue;
+            float v = acc[r][m];
+            for (uint32_t msk = L >> 1; msk >= 1u; msk >>= 1u) v = __fadd_rn(v, nc_xor_f(v, msk));
+            if (g == ((r * kM + m) & (L - 1u)) && row < sg.n) {
+                float y = v;
+                if constexpr (kFmt == kGvFmtFp8) y = __fmul_rn(v, static_cast<const float*>(sg.scale)[row]);
+                const uint64_t o = uint64_t(m) * ldc + row;
+                if (sg.out_f32 != 0u) {
+                    static_cast<float*>(sg.out)[o] = y;
+                } else {
+                    static_cast<uint16_t*>(sg.out)[o] = static_cast<uint16_t>(nc_f2bf16(y));
+                }
+            }
         }
     }
 }
@@ -2152,6 +2459,50 @@ Status nc_launch_gemv_w4_m(uint32_t rw, uint32_t fmt, cudaStream_t st, uint32_t 
     return nc_launch_gemv_w4_f<kM, kGvFmtBf16>(rw, st, gx, max_k, prm);
 }
 
+std::atomic<int> g_nc_w9_sparse_ffn_override{-1};
+std::atomic<int> g_nc_w9_group_gemv_override{-1};
+
+bool nc_yes_env_flag(const char* name) noexcept {
+    const char* e = std::getenv(name);
+    return e != nullptr && e[0] != '\0' && std::string_view(e) != "0";
+}
+
+bool nc_no_env_flag(const char* name) noexcept {
+    return !nc_yes_env_flag(name);
+}
+
+template <uint32_t kM, uint32_t kRW, uint32_t kFmt>
+Status nc_launch_gemv_relu2_sparse_t(cudaStream_t st, uint32_t gx, uint32_t max_k, const NcGemvDevParams& prm) {
+    const uint32_t tile_k = std::min<uint32_t>(max_k, kGvLdsElems / kM);
+    size_t         lds    = 0u;
+    if constexpr (kFmt == kGvFmtInt4) {
+        const uint32_t kc8_pad = ((tile_k / 8u) + 7u) & ~7u;
+        lds                    = size_t(kM) * size_t(kc8_pad) * 16u;
+    } else {
+        lds = size_t(kM) * size_t(tile_k) * 2u;
+    }
+    return nc_cuda(nc_launch_pdl(nc_gemv_exact_w4_relu2_sparse<kM, kRW, kFmt>, st, gx, lds, prm),
+                   "launch_nc_gemv_relu2_sparse");
+}
+
+template <uint32_t kM, uint32_t kFmt>
+Status nc_launch_gemv_relu2_sparse_f(uint32_t rw, cudaStream_t st, uint32_t gx, uint32_t max_k,
+                                     const NcGemvDevParams& prm) {
+    if constexpr (kM <= 4u) {
+        if (rw >= 4u) return nc_launch_gemv_relu2_sparse_t<kM, 4u, kFmt>(st, gx, max_k, prm);
+    }
+    if (rw >= 2u) return nc_launch_gemv_relu2_sparse_t<kM, 2u, kFmt>(st, gx, max_k, prm);
+    return nc_launch_gemv_relu2_sparse_t<kM, 1u, kFmt>(st, gx, max_k, prm);
+}
+
+template <uint32_t kM>
+Status nc_launch_gemv_relu2_sparse_m(uint32_t rw, uint32_t fmt, cudaStream_t st, uint32_t gx, uint32_t max_k,
+                                     const NcGemvDevParams& prm) {
+    if (fmt == kGvFmtInt4) return nc_launch_gemv_relu2_sparse_f<kM, kGvFmtInt4>(rw, st, gx, max_k, prm);
+    if (fmt == kGvFmtFp8) return nc_launch_gemv_relu2_sparse_f<kM, kGvFmtFp8>(rw, st, gx, max_k, prm);
+    return nc_launch_gemv_relu2_sparse_f<kM, kGvFmtBf16>(rw, st, gx, max_k, prm);
+}
+
 template <uint32_t kM>
 Status nc_launch_lmhead_screen_p1(cudaStream_t st, uint32_t num_ctas, bool p1_lds, size_t p1_smem,
                                   const uint4* x4, const uint4* q2_4, const float* sc2, int32_t* cands,
@@ -2534,6 +2885,109 @@ Status launch_nc_gemv(CudaStream& stream, BufferView x_bf16, uint32_t M, uint32_
         if (!res.ok()) return res;
     }
     return Status::Ok();
+}
+
+bool nc_w9_sparse_ffn_enabled() noexcept {
+    const int ov = g_nc_w9_sparse_ffn_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    return nc_yes_env_flag("STATOR_NC_W9_SPARSE_FFN") && nc_no_env_flag("STATOR_NO_NC_W9_SPARSE_FFN");
+}
+
+void nc_set_w9_sparse_ffn_override_for_test(int mode) noexcept {
+    g_nc_w9_sparse_ffn_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+bool nc_w9_group_gemv_enabled() noexcept {
+    const int ov = g_nc_w9_group_gemv_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    return nc_no_env_flag("STATOR_NO_NC_W9_GROUP_GEMV");
+}
+
+void nc_set_w9_group_gemv_override_for_test(int mode) noexcept {
+    g_nc_w9_group_gemv_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
+
+Status launch_nc_gemv_relu2_sparse(CudaStream& stream, BufferView x_pre_act_bf16, uint32_t M, uint32_t K,
+                                   float clamp_scale, const NcGemvSeg& seg, BufferView active_rows_u32) {
+    constexpr const char* fn = "launch_nc_gemv_relu2_sparse";
+    if (M == 0u) return Status::Ok();
+    if (M > kNcGemvMaxRows) return nc_bad(fn, "M must be <= 16");
+    if (!(clamp_scale > 0.0f) || !std::isfinite(clamp_scale)) return nc_bad(fn, "clamp_scale must be finite > 0");
+    const bool has_active = active_rows_u32.dev_addr != 0u;
+    if (has_active && (!nc_holds(active_rows_u32, 4u) || !nc_aligned(active_rows_u32, 4u))) {
+        return nc_bad(fn, "active_rows_u32 must hold 1 U32 (4 B aligned)");
+    }
+
+    const BufferView& xv  = (seg.x.dev_addr != 0u) ? seg.x : x_pre_act_bf16;
+    const uint32_t    Ks  = (seg.k != 0u) ? seg.k : K;
+    const uint32_t    ldc = (seg.ldc == 0u) ? seg.n : seg.ldc;
+    const uint64_t    eb  = seg.out_f32 ? 4u : 2u;
+    if (seg.fp8 && seg.int4_g32) return nc_bad(fn, "segment cannot set both fp8 and int4_g32");
+    if (Ks == 0u || Ks % kNcInt4GroupSize != 0u) return nc_bad(fn, "K must be a non-zero multiple of 32");
+    if (!nc_holds(xv, uint64_t(M) * Ks * 2u) || !nc_aligned(xv, 16u)) return nc_bad(fn, "x too small / unaligned");
+    if (seg.n == 0u) return nc_bad(fn, "segment with n == 0");
+    if (ldc < seg.n) return nc_bad(fn, "ldc must be >= n");
+    if (seg.int4_g32) {
+        if (!nc_holds(seg.w, uint64_t(seg.n) * (Ks / 2u)) || !nc_aligned(seg.w, 16u)) {
+            return nc_bad(fn, "segment INT4-g32 weights too small / not 16 B aligned");
+        }
+        if (!nc_holds(seg.scale, uint64_t(seg.n) * (Ks / kNcInt4GroupSize) * 4u) || !nc_aligned(seg.scale, 4u)) {
+            return nc_bad(fn, "segment INT4-g32 meta_u32 too small / unaligned");
+        }
+    } else if (seg.fp8) {
+        if (!nc_holds(seg.w, uint64_t(seg.n) * Ks) || !nc_aligned(seg.w, 16u)) {
+            return nc_bad(fn, "segment weights too small / not 16 B aligned");
+        }
+        if (!nc_holds(seg.scale, uint64_t(seg.n) * 4u) || !nc_aligned(seg.scale, 4u)) {
+            return nc_bad(fn, "segment FP8 scale too small / unaligned");
+        }
+    } else {
+        if (!nc_holds(seg.w, uint64_t(seg.n) * Ks * 2u) || !nc_aligned(seg.w, 16u)) {
+            return nc_bad(fn, "segment weights too small / not 16 B aligned");
+        }
+    }
+    if (!nc_holds(seg.out, (uint64_t(M - 1u) * ldc + seg.n) * eb) || !nc_aligned(seg.out, eb)) {
+        return nc_bad(fn, "segment output too small / unaligned");
+    }
+
+    const uint32_t kM  = M <= 1u ? 1u : (M <= 2u ? 2u : (M <= 4u ? 4u : (M <= 8u ? 8u : 16u)));
+    const uint32_t fmt = seg.int4_g32 ? kGvFmtInt4 : (seg.fp8 ? kGvFmtFp8 : kGvFmtBf16);
+    uint32_t       rw  = nc_gemv_w4_rows_per_lane(M, seg.n, fmt == kGvFmtFp8);
+    if (rw > 4u) rw = 4u;
+    if (kM > 4u && rw > 2u) rw = 2u;
+    if (fmt == kGvFmtInt4 && rw > 2u && !nc_gemv_w4_rw_has_override()) rw = 2u;
+
+    NcGemvDevParams prm{};
+    prm.M           = M;
+    prm.nseg        = 1u;
+    prm.clamp_scale = clamp_scale;
+    prm.d_active_m  = has_active ? active_rows_u32.dev_ptr<const uint32_t>() : nullptr;
+    NcGemvDevSeg& d = prm.seg[0];
+    d.w             = seg.w.dev_ptr<const void>();
+    d.scale         = (fmt != kGvFmtBf16) ? seg.scale.dev_ptr<const void>() : nullptr;
+    d.out           = seg.out.dev_ptr<void>();
+    d.x             = xv.dev_ptr<const uint16_t>();
+    d.K             = Ks;
+    d.n             = seg.n;
+    d.ldc           = ldc;
+    d.fmt           = fmt;
+    d.out_f32       = seg.out_f32 ? 1u : 0u;
+    d.lpr           = nc_gemv_lpr(Ks);
+    d.rpb           = kGvWarps * (kWarp / d.lpr) * rw;
+    d.blk_begin     = 0u;
+    const uint64_t blocks = (uint64_t(seg.n) + d.rpb - 1u) / d.rpb;
+    if (blocks > kMaxGridX) return nc_bad(fn, "grid too large");
+    prm.total_blocks = static_cast<uint32_t>(blocks);
+
+    const cudaStream_t st = nc_stream(stream);
+    const uint32_t     gx = prm.total_blocks;
+    switch (kM) {
+        case 1u: return nc_launch_gemv_relu2_sparse_m<1u>(rw, fmt, st, gx, Ks, prm);
+        case 2u: return nc_launch_gemv_relu2_sparse_m<2u>(rw, fmt, st, gx, Ks, prm);
+        case 4u: return nc_launch_gemv_relu2_sparse_m<4u>(rw, fmt, st, gx, Ks, prm);
+        case 8u: return nc_launch_gemv_relu2_sparse_m<8u>(rw, fmt, st, gx, Ks, prm);
+        default: return nc_launch_gemv_relu2_sparse_m<16u>(rw, fmt, st, gx, Ks, prm);
+    }
 }
 
 Status launch_nc_add_bf16(CudaStream& stream, BufferView a_bf16, BufferView b_bf16, BufferView c_bf16,

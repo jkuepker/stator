@@ -7,6 +7,7 @@
 
 #include "models/nemochonk/nc_config.hpp"
 #include "models/nemochonk/nc_constants.hpp"
+#include "models/nemochonk/nc_policy.hpp"
 #include "models/nemochonk/nc_state.hpp"
 #include "models/nemochonk/nc_weights.hpp"
 
@@ -172,6 +173,7 @@ void test_registry_and_tekken() {
     CHECK(be->defaults(info, &d).ok());
     CHECK(d.served_model_name == "nemochonk-nano-95b");
     CHECK(d.default_spec == SpecMode::Off);
+    CHECK((d.supported_spec_mask & (1u << static_cast<uint32_t>(SpecMode::SuffixOnly))) != 0u);
     CHECK((d.supported_spec_mask & (1u << static_cast<uint32_t>(SpecMode::Mtp))) != 0u);
 
     EngineConfig ecfg{};
@@ -884,6 +886,85 @@ void test_weights_load_trunk_quant() {
     }
 }
 
+void test_wave9_morph_spec_policy() {
+    // 1. Default ON + override contract for nc_w9_morph_spec_enabled()
+    const char* env_no = std::getenv("STATOR_NO_NC_W9_MORPH_SPEC");
+    const bool  want_d = !(env_no != nullptr && env_no[0] != '\0' && std::strcmp(env_no, "0") != 0);
+    nc_set_w9_morph_spec_override_for_test(-1);
+    CHECK(nc_w9_morph_spec_enabled() == want_d);
+    nc_set_w9_morph_spec_override_for_test(0);
+    CHECK(!nc_w9_morph_spec_enabled());
+    nc_set_w9_morph_spec_override_for_test(1);
+    CHECK(nc_w9_morph_spec_enabled());
+    nc_set_w9_morph_spec_override_for_test(-1);
+
+    // 2. Early-reject-safe valid_row_mask helper
+    {
+        const std::array<int32_t, 4> full_valid = {11, 22, 33, 44};
+        CHECK(nc_valid_verify_row_mask(full_valid, 4u) == 0xFULL);
+        // Row 0 rejected by seed -> row 0 evaluated (`greedy_out[0] >= 0`), rows 1..3 skipped (`-1`)
+        const std::array<int32_t, 4> er_at_0 = {99, -1, -1, -1};
+        CHECK(nc_valid_verify_row_mask(er_at_0, 4u) == 0x1ULL);
+        // Row 1 rejected by seed -> rows 0..1 evaluated, rows 2..3 skipped (`-1`)
+        const std::array<int32_t, 4> er_at_1 = {11, 88, -1, -1};
+        CHECK(nc_valid_verify_row_mask(er_at_1, 4u) == 0x3ULL);
+        CHECK(nc_valid_verify_row_mask(er_at_1, 1u) == 0x1ULL);
+    }
+
+    // 3. Stop-ID collection parity with `is_stop_token`
+    {
+        CHECK(nc_collect_stop_ids(nullptr, kTokEos) == std::vector<int32_t>{kTokEos});
+        SamplingParams sp{};
+        sp.stop_token_ids = {42, kTokEos, 77, 42};
+        const std::vector<int32_t> got = nc_collect_stop_ids(&sp, kTokEos);
+        CHECK((got == std::vector<int32_t>{kTokEos, 42, 77}));
+        sp.ignore_eos = true;
+        CHECK(nc_collect_stop_ids(&sp, kTokEos).empty());
+    }
+
+    // 4. End-to-end MorphSpecDrafter + shared L2 MorphSessionCorpus lifecycle (slot 0 publishes -> slot 1 hits k >= 2)
+    {
+        auto corpus = std::make_shared<armature::cache::MorphSessionCorpus>(
+            armature::cache::MorphSpecConfig::default_preset(), nullptr);
+        const std::vector<int32_t> stops = {kTokEos};
+        armature::cache::MorphSpecDrafter slot0(armature::cache::MorphSpecConfig::compact_slot_preset(), stops, nullptr,
+                                                corpus);
+        armature::cache::MorphSpecDrafter slot1(armature::cache::MorphSpecConfig::compact_slot_preset(), stops, nullptr,
+                                                corpus);
+
+        // Request 1 on slot 0: 20-token sequence -> verify oracle + ingest_committed + publish_sequence
+        std::vector<int32_t> seq1;
+        for (int i = 0; i < 20; ++i) seq1.push_back(100 + i);
+        slot0.reset();
+        slot0.set_stop_ids(stops);
+        slot0.ingest_prompt(std::span<const int32_t>(seq1.data(), 16u));
+        const int32_t first_tok = seq1[16];
+        slot0.observe_verify_greedy({}, std::span<const int32_t>(&first_tok, 1u), 0u, 1ULL);
+        slot0.ingest_committed(std::span<const int32_t>(&first_tok, 1u));
+        // Simulate a 3-draft verify where draft 0 matched, draft 1 rejected at row 1, rows 2..3 early-rejected (-1)
+        const std::array<int32_t, 3> d0   = {seq1[17], 999, 998};
+        const std::array<int32_t, 4> arg0 = {seq1[17], seq1[18], -1, -1};
+        const uint64_t               vm0  = nc_valid_verify_row_mask(arg0, 4u);
+        CHECK(vm0 == 0x3ULL);
+        slot0.observe_verify_greedy(d0, arg0, /*accepted_count=*/1u, vm0);
+        slot0.ingest_committed(std::span<const int32_t>(seq1.data() + 17, 2u));
+        slot0.ingest_committed(std::span<const int32_t>(seq1.data() + 19, 1u));
+        corpus->publish_sequence(seq1);
+        CHECK(corpus->published_sequences() == 1u && corpus->published_tokens() == seq1.size());
+
+        // Request 2 on slot 1: ends with seq1[0..15] + committed seq1[16] -> MorphSpecDrafter hits L2 corpus with k == 3!
+        slot1.reset();
+        slot1.set_stop_ids(stops);
+        slot1.ingest_prompt(std::span<const int32_t>(seq1.data(), 16u));
+        slot1.ingest_committed(std::span<const int32_t>(&first_tok, 1u));
+        std::array<int32_t, 3> prop{};
+        double                 exp_acc = 0.0;
+        const size_t           k       = slot1.propose_chain(prop, &exp_acc);
+        CHECK(k == 3u && prop[0] == seq1[17] && prop[1] == seq1[18] && prop[2] == seq1[19]);
+        CHECK(exp_acc > 1.0);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -893,6 +974,7 @@ int main() {
     test_state_pool_prefix_snapshot_and_recurrent_cache();
     test_sampled_window_and_spec_reject_property();
     test_weights_load_trunk_quant();
+    test_wave9_morph_spec_policy();
     std::printf("%s: test_nc_config_weights %d checks, %d failures\n", g_fail ? "FAIL" : "PASS", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }
