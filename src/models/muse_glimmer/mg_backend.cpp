@@ -22,6 +22,7 @@
 #include "tokenizer/tokenizer_internal.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -92,7 +93,7 @@ public:
         d.supported_kv_mask = bit(KVDtype::BF16);             // FP4_E2M1_G16 is a reserved kernel hook
         d.default_max_model_len = 65536;
         d.max_model_len_cap = std::max<uint32_t>(c.max_position_embeddings, 1u);
-        d.default_prefill_chunk = 2048;
+        d.default_prefill_chunk = mg_w10_default_prefill_chunk(std::getenv(kMgNoW10Chunk4kEnv));
         d.default_busy_chunk = 2048;
         // Full-model per-slot state at the default context: SWA rings + full-attention pages (TP = 1 geometry; the
         // server divides by tp_size).

@@ -31,6 +31,7 @@
 // Exit code: 0 = pass, 1 = failure, 77 = no CUDA device (the CPU section still runs and can fail with 1).
 
 #include "models/muse_glimmer/kernels/mg_kernels.hpp"
+#include "models/muse_glimmer/mg_constants.hpp"
 
 #include <cublasLt.h>
 #include <cuda_runtime.h>
@@ -57,6 +58,14 @@ namespace {
 // =====================================================================================================================
 // Reporting
 // =====================================================================================================================
+// Wave W10 default prefill chunk and kill-switch parsing.
+static_assert(stator::muse_glimmer::mg_w10_default_prefill_chunk(nullptr) == 4096u &&
+                  stator::muse_glimmer::mg_w10_default_prefill_chunk("") == 4096u &&
+                  stator::muse_glimmer::mg_w10_default_prefill_chunk("0") == 4096u &&
+                  stator::muse_glimmer::mg_w10_default_prefill_chunk("1") == 2048u &&
+                  stator::muse_glimmer::mg_w10_default_prefill_chunk("00") == 2048u,
+              "W10 chunk default: 4096, STATOR_NO_MG_W10_CHUNK4K => 2048");
+
 int g_checks   = 0;
 int g_failures = 0;
 
@@ -568,6 +577,56 @@ void test_qk_rope() {
         return;
     report(std::memcmp(qa.p, qb.p, qa.bytes()) == 0 && std::memcmp(ka.p, kb.p, ka.bytes()) == 0,
            "d_meta pos -3 (padding row) == position 0 bitwise");
+}
+
+// Wave W10 property (seeded): the one-CTA-per-row prefill kernel is BITWISE == mg_qk_norm_rope_exact over randomized
+// head counts (fewer / more than the 8 warps, uneven warp trip counts), row counts past the exact-pass limit, rope
+// on / off, host pos0 vs d_meta positions (incl. negative), out of place and in place.
+void test_qk_rope_rows_property() {
+    section("mg_qk_norm_rope_rows_exact == mg_qk_norm_rope_exact (property)");
+    float invh[64];
+    mg_rope_inv_freq_host(kMgRopeTheta, kMgHeadDim, invh);
+    DBuf<float> invf(64);
+    std::memcpy(invf.p, invh, sizeof(invh));
+    DBuf<MgStepMetaDev> meta(1);
+    const uint32_t      fixed[5][3] = {{32u, 2u, 300u}, {16u, 1u, 4096u}, {1u, 0u, 1u}, {0u, 3u, 7u}, {7u, 2u, 17u}};
+    constexpr uint32_t  kTrials     = 24;
+    for (uint32_t trial = 0; trial < kTrials; ++trial) {
+        const bool     rnd      = trial >= 5u;
+        const uint32_t qh       = rnd ? g_rng.below(40u) : fixed[trial][0];
+        const uint32_t kvh      = rnd ? 1u + g_rng.below(8u) : fixed[trial][1];
+        const bool     use_meta = rnd && (trial % 3u) == 0u;
+        const uint32_t R        = rnd ? 1u + g_rng.below(use_meta ? kMgMaxRows : 200u) : fixed[trial][2];
+        const bool     rope     = (trial % 4u) != 1u;
+        const int32_t  pos0     = int32_t(g_rng.below(2000000u));
+        if (use_meta)
+            for (uint32_t r = 0; r < R; ++r) meta.p->pos[r] = int32_t(g_rng.below(100000u)) - 5;
+        const MgStepMetaDev* dm = use_meta ? meta.p : nullptr;
+        const size_t         nq = size_t(R) * qh * kMgHeadDim, nk = size_t(R) * kvh * kMgHeadDim;
+        DBuf<uint16_t>       q(nq + 1u), k(nk + 1u), qa(nq + 1u), ka(nk + 1u), qb(nq + 1u), kb(nk + 1u);
+        fill_bf16(q.p, q.n, 1.5);
+        fill_bf16(k.p, k.n, 0.7);
+        if (nk >= kMgHeadDim) std::memset(k.p, 0, kMgHeadDim * sizeof(uint16_t));  // an all-zero head (eps path)
+        std::memset(qa.p, 0xA5, qa.bytes());
+        std::memset(qb.p, 0xA5, qb.bytes());
+        std::memset(ka.p, 0xA5, ka.bytes());
+        std::memset(kb.p, 0xA5, kb.bytes());
+        const float* iv = rope ? invf.p : nullptr;
+        bool ok = st_ok(mg_qk_norm_rope_exact(g_s, q.p, k.p, qa.p, ka.p, iv, R, qh, kvh, kMgHeadDim, dm, pos0, rope),
+                        "per head");
+        ok = ok && st_ok(mg_qk_norm_rope_rows_exact(g_s, q.p, k.p, qb.p, kb.p, iv, R, qh, kvh, kMgHeadDim, dm, pos0,
+                                                    rope),
+                         "per row");
+        ok = ok && st_ok(mg_qk_norm_rope_rows_exact(g_s, q.p, k.p, q.p, k.p, iv, R, qh, kvh, kMgHeadDim, dm, pos0,
+                                                    rope),
+                         "per row in place");
+        if (!ok || !sync_ok("qk rows")) return;
+        const bool out_eq = std::memcmp(qa.p, qb.p, qa.bytes()) == 0 && std::memcmp(ka.p, kb.p, ka.bytes()) == 0;
+        const bool inp_eq = std::memcmp(qa.p, q.p, nq * sizeof(uint16_t)) == 0 &&
+                            std::memcmp(ka.p, k.p, nk * sizeof(uint16_t)) == 0;
+        report(out_eq && inp_eq, "trial %u: %u q / %u kv heads, R %u, rope %d, meta %d: out %s, in place %s", trial, qh,
+               kvh, R, int(rope), int(use_meta), out_eq ? "==" : "DIFFERS", inp_eq ? "==" : "DIFFERS");
+    }
 }
 
 // =====================================================================================================================
@@ -1418,8 +1477,8 @@ void test_attrs() {
     section("kernel resource audit");
     uint32_t     lb = 0, regs = 0, nk = 0;
     const Status st = mg_kernel_attrs_for_test(&lb, &regs, &nk);
-    // 25 mg_exact.cu + 3 prefill + 4 mg_nvfp4_w4a16_mma_kernel<kWN, kWK> instantiations (8x1, 4x2, 2x4, 1x8).
-    report(st.ok() && lb == 0u && nk == 32u, "mg_kernel_attrs_for_test: %u kernels (want 32), max localSizeBytes %u "
+    // 26 mg_exact.cu + 3 prefill + 4 mg_nvfp4_w4a16_mma_kernel<kWN, kWK> instantiations (8x1, 4x2, 2x4, 1x8).
+    report(st.ok() && lb == 0u && nk == 33u, "mg_kernel_attrs_for_test: %u kernels (want 33), max localSizeBytes %u "
                                              "(want 0), max regs %u%s%s",
            nk, lb, regs, st.ok() ? "" : " -- ", st.ok() ? "" : st.message.c_str());
 }
@@ -1451,6 +1510,7 @@ int main() {
     test_norms();
     test_res_add();
     test_qk_rope();
+    test_qk_rope_rows_property();
 
     section("SWA ring + decode / verify attention");
     test_swa_case(32, 2, 5, 16);

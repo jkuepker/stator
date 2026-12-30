@@ -801,6 +801,8 @@ struct MuseGlimmerEngine::Impl {
     bool                g12_prefill_qkvg           = false;  // mxf4_prefill && STATOR_MG_G12_PREFILL_QKVG && !NO_
     bool                g12_prefill_gate_up        = false;  // mxf4_prefill && STATOR_MG_G12_PREFILL_GATE_UP && !NO_
     bool                g12_prefill_attn_fast      = false;  // !strict && gqa_prefill_attn && !STATOR_NO_MG_G12_PREFILL_ATTN_FAST
+    bool                w10_quant_opt              = false;  // !STATOR_NO_MG_W10_QUANT_OPT (same bits either way)
+    bool                w10_rope_rows              = false;  // !STATOR_NO_MG_W10_ROPE_FUSE (same bits either way)
     bool                g12_prefill_attn_gate_fuse = false;  // g12_prefill_attn_fast && !STATOR_NO_MG_G12_PREFILL_ATTN_GATE_FUSE
     bool                g13_adaptive_r16           = false;  // adaptive_tree32 && STATOR_MG_G13_ADAPTIVE_R16 && !NO_
     MgAdaptiveBudgetCfg adap_budget_cfg{};                   // STATOR_MG_G13_R16_MS / STATOR_MG_G13_R32_MS (defaults 49/54)
@@ -1149,13 +1151,14 @@ struct MuseGlimmerEngine::Impl {
     // Fused centered norm + MXF4 quant (prefill_fused_quant): x = bf16(norm(h)) is still written (sc.x feeds the
     // cuBLASLt fallback consumers through a->x) and a->q holds its MXF4 rows — BITWISE == mg_centered_rmsnorm_exact +
     // prefill_act. Unsupported (nothing enqueued) => exactly that unfused pair.
-    Status prefill_norm_act(const uint16_t* h, const uint16_t* w_norm, uint16_t* x, uint32_t R, PAct* a) {
+    Status prefill_norm_act(const uint16_t* h, const uint16_t* w_norm, uint16_t* x, uint32_t R, PAct* a, bool need_x) {
         if (prefill_fused_quant && sc.mxf4.valid()) {
-            a->x = x;
+            uint16_t* const xo = need_x ? x : nullptr;  // nullptr: a fallback consumer would be rejected, never stale
+            a->x = xo;
             a->R = R;
             a->q = kn::MgMxf4Rows{};
             const Status st = kn::mg_centered_rmsnorm_mxf4_quant_rows(cs(), h, w_norm, R, D, mc.rms_norm_eps, mxf4_terms,
-                                                                      dptr<void>(sc.mxf4), sc.mxf4.size, &a->q, x);
+                                                                      dptr<void>(sc.mxf4), sc.mxf4.size, &a->q, xo);
             if (!unsupported(st)) return st;
             a->q = kn::MgMxf4Rows{};
         }
@@ -1202,17 +1205,32 @@ struct MuseGlimmerEngine::Impl {
     // Post-sublayer residual + next centered norm + MXF4 quant on the (all-reduced) sc.o rows [r0, r0 + R):
     // h += post_norm(o), x = next_norm(h), a->q = quant(x) — BITWISE == mg_centered_rmsnorm_res_add_exact(next_w) +
     // prefill_act.
-    Status prefill_res_norm_act(const uint16_t* post_w, const uint16_t* next_w, uint32_t r0, uint32_t R, PAct* a) {
+    // W10: true when the prefill GEMM of `wv` reads the MXF4 rows only (never the BF16 copy of its activation).
+    bool mxf4_reads_only(const MgNvfp4View& wv) const noexcept {
+        const kn::MgNvfp4Weight wt = w4(wv);
+        return wt.k == D && kn::mg_nvfp4_prefill_mxf4_eligible(wt);
+    }
+    // Whether the next-norm BF16 copy (sc.x) must be written for q | k | v | gate, resp. mlp gate / up.
+    bool qkvg_need_x(const MgLayerWeights& lw) const noexcept {
+        return !(w10_quant_opt && mxf4_reads_only(lw.q) && mxf4_reads_only(lw.k) && mxf4_reads_only(lw.v) &&
+                 mxf4_reads_only(lw.gate));
+    }
+    bool gate_up_need_x(const MgLayerWeights& lw) const noexcept {
+        return !(w10_quant_opt && mxf4_reads_only(lw.mlp_gate) && mxf4_reads_only(lw.mlp_up));
+    }
+    Status prefill_res_norm_act(const uint16_t* post_w, const uint16_t* next_w, uint32_t r0, uint32_t R, PAct* a,
+                                bool need_x) {
         uint16_t* const h = h_rows(r0);
         uint16_t* const x = x_rows(r0);
         const void*     o = o_rows(r0);
         if (prefill_fused_quant && sc.mxf4.valid()) {
-            a->x = x;
+            uint16_t* const xo = need_x ? x : nullptr;
+            a->x = xo;
             a->R = R;
             a->q = kn::MgMxf4Rows{};
             const Status st = kn::mg_post_norm_res_add_norm_mxf4_quant_rows(
                 cs(), o, odt, post_w, h, next_w, R, D, mc.post_norm_eps, mc.rms_norm_eps, true, mxf4_terms,
-                dptr<void>(sc.mxf4), sc.mxf4.size, &a->q, x);
+                dptr<void>(sc.mxf4), sc.mxf4.size, &a->q, xo, 0u, w10_quant_opt);
             if (!unsupported(st)) return st;
             a->q = kn::MgMxf4Rows{};
         }
@@ -1526,8 +1544,9 @@ struct MuseGlimmerEngine::Impl {
             MGE_TRY(prefill_linear(ax, lw.gate, g, DType::BF16));
         }
         const bool rope = mc.uses_rope(l);
-        MGE_TRY(kn::mg_qk_norm_rope_exact(s, q, k, q, k, rope ? inv : nullptr, n, Hql, Hkvl, head_dim, nullptr, p0, rope,
-                                          mc.qk_scale_factor, 1.0f, mc.rms_norm_eps));
+        const auto qk_norm = w10_rope_rows ? &kn::mg_qk_norm_rope_rows_exact : &kn::mg_qk_norm_rope_exact;
+        MGE_TRY(qk_norm(s, q, k, q, k, rope ? inv : nullptr, n, Hql, Hkvl, head_dim, nullptr, p0, rope,
+                        mc.qk_scale_factor, 1.0f, mc.rms_norm_eps));
         bool attn_gated = false;
         if (mc.is_full(l)) {
             const kn::MgPagedKv kv = paged(static_cast<uint32_t>(mc.full_index[l]), slot);
@@ -1588,7 +1607,7 @@ struct MuseGlimmerEngine::Impl {
         uint16_t* const       mup = dptr<uint16_t>(sc.mu);
         PAct                  am;  // x quantized ONCE for mlp gate / up (fused with the post_attn residual + pre_ff norm)
         MGE_TRY(prefill_res_norm_act(lw.post_attn_norm.dev_ptr<const uint16_t>(), lw.pre_ff_norm.dev_ptr<const uint16_t>(),
-                                     r0, n, &am));
+                                     r0, n, &am, gate_up_need_x(lw)));
         PAct ad;
         bool gu_fused = false;
         if (g12_prefill_gate_up && am.q.scratch != nullptr && am.q.layout.k == D) {
@@ -1614,7 +1633,8 @@ struct MuseGlimmerEngine::Impl {
         const MgLayerWeights& lw = w->layers[l];
         if (l + 1u < L) {
             MGE_TRY(prefill_res_norm_act(lw.post_ff_norm.dev_ptr<const uint16_t>(),
-                                         w->layers[l + 1u].input_norm.dev_ptr<const uint16_t>(), r0, n, ax));
+                                         w->layers[l + 1u].input_norm.dev_ptr<const uint16_t>(), r0, n, ax,
+                                         qkvg_need_x(w->layers[l + 1u])));
         } else {
             MGE_TRY(kn::mg_centered_rmsnorm_res_add_exact(cs(), o_rows(r0), odt, lw.post_ff_norm.dev_ptr<const uint16_t>(),
                                                           h_rows(r0), n, D, mc.post_norm_eps,
@@ -1633,7 +1653,8 @@ struct MuseGlimmerEngine::Impl {
         // ax = x quantized ONCE for q / k / v / gate — produced by the (fused) norm + quant before layer 0 and by the
         // (fused) post_ff residual + next input_layernorm + quant at the end of every non-final layer.
         PAct ax;
-        MGE_TRY(prefill_norm_act(h_rows(0), w->layers[0].input_norm.dev_ptr<const uint16_t>(), x_rows(0), R, &ax));
+        MGE_TRY(prefill_norm_act(h_rows(0), w->layers[0].input_norm.dev_ptr<const uint16_t>(), x_rows(0), R, &ax,
+                                 qkvg_need_x(w->layers[0])));
         for (uint32_t l = 0; l < L; ++l) {
             MGE_TRY(prefill_attn_block(slot, l, 0u, R, pos0, ax));
             MGE_TRY(allreduce_o(R));
@@ -1693,7 +1714,7 @@ struct MuseGlimmerEngine::Impl {
             for (uint32_t b = 0; b < 2u; ++b) {
                 if (l == 0u) {
                     MGE_TRY(prefill_norm_act(h_rows(r0s[b]), w->layers[0].input_norm.dev_ptr<const uint16_t>(),
-                                             x_rows(r0s[b]), ns[b], &ax));
+                                             x_rows(r0s[b]), ns[b], &ax, qkvg_need_x(w->layers[0])));
                 } else {
                     MGE_TRY(ovl.wait(M, PO::kEvG + b));
                     MGE_TRY(prefill_layer_tail(l - 1u, r0s[b], ns[b], &ax));
@@ -3926,6 +3947,8 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
     I.g12_prefill_gate_up        = I.mxf4_prefill && env_flag(kMgG12PrefillGateUpEnv) && !env_flag(kMgNoG12PrefillGateUpEnv);
     I.g12_prefill_attn_fast      = !I.cfg.strict_rows_exact && I.gqa_prefill_attn && kn::mg_prefill_attn_fast_enabled();
     I.g12_prefill_attn_gate_fuse = I.g12_prefill_attn_fast && kn::mg_prefill_attn_gate_fuse_enabled();
+    I.w10_quant_opt              = !mg_w10_killed(std::getenv(kMgNoW10QuantOptEnv));
+    I.w10_rope_rows              = !mg_w10_killed(std::getenv(kMgNoW10RopeFuseEnv));
     //   The R = 1 GEMV head is not the W4A4 head: R = 1 decode must take the same lm_head + argmax as R = 2..64 verify.
     if (I.verify_mxf4) I.lmhead_r1_gemv = false;
     //   commit || ingest: only tree steps overlap (aux stream + events of `ovl`, created here when prefill_overlap did
@@ -4052,7 +4075,7 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
                      "hybrid_tree=%d commit_overlap=%d df_mxf4_body=%d df_mxf4_head=%d df_kp_nvfp4=%d "
                      "roce_quant_fuse=%d fp8_ar=%d hybrid_w4a16_guq=%d hybrid_w4a16_q_only=%d comb31_v2=%d "
                      "hybrid_tree_v2=%d adaptive_tree32=%d g11_quant_pad=%d g11_head_quant_fuse=%d "
-                     "g12_qkvg=%d g12_gate_up=%d g12_attn_fast=%d g12_attn_gate=%d g13_adap_r16=%d chunk=%u%s\n",
+                     "g12_qkvg=%d g12_gate_up=%d g12_attn_fast=%d g12_attn_gate=%d g13_adap_r16=%d w10_quant_opt=%d w10_rope_rows=%d chunk=%u%s\n",
                      I.rank, I.W, int(I.w4a16_mma), int(I.decode_fused), int(I.fused_lmhead), int(I.lmhead_r1_gemv),
                      int(I.bf16_ar), int(I.mxf4_prefill), I.mxf4_terms, int(I.prefill_fused_quant),
                      int(I.gqa_prefill_attn), int(I.graphs_on), int(I.df_on), int(I.df_graphs), int(I.tree_verify),
@@ -4062,7 +4085,8 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
                      int(I.fp8_ar), int(I.hybrid_w4a16_guq), int(I.hybrid_w4a16_q_only), int(I.comb31_v2),
                      int(I.hybrid_tree_v2), int(I.adaptive_tree32), int(I.g11_quant_pad), int(I.g11_head_quant_fuse),
                      int(I.g12_prefill_qkvg), int(I.g12_prefill_gate_up), int(I.g12_prefill_attn_fast),
-                     int(I.g12_prefill_attn_gate_fuse), int(I.g13_adaptive_r16), I.chunk_rows, adap_s);
+                     int(I.g12_prefill_attn_gate_fuse), int(I.g13_adaptive_r16), int(I.w10_quant_opt),
+                     int(I.w10_rope_rows), I.chunk_rows, adap_s);
     }
     *out = std::move(e);
     return Status::Ok();

@@ -386,6 +386,14 @@ Status mg_qk_norm_rope_exact(cudaStream_t stream, const uint16_t* q_in_bf16, con
                              int32_t pos0, bool apply_rope, float q_scale = kMgQScale, float k_scale = kMgKScale,
                              float eps = kMgRmsEps);
 
+// Same contract and BITWISE the same outputs as mg_qk_norm_rope_exact, one CTA per row (sincos once per row instead of
+// once per head). Used for prefill chunks; STATOR_NO_MG_W10_ROPE_FUSE=1 routes prefill back to the per-head kernel.
+Status mg_qk_norm_rope_rows_exact(cudaStream_t stream, const uint16_t* q_in_bf16, const uint16_t* k_in_bf16,
+                                  uint16_t* q_out_bf16, uint16_t* k_out_bf16, const float* inv_freq_f32, uint32_t rows,
+                                  uint32_t q_heads, uint32_t kv_heads, uint32_t head_dim, const MgStepMetaDev* d_meta,
+                                  int32_t pos0, bool apply_rope, float q_scale = kMgQScale, float k_scale = kMgKScale,
+                                  float eps = kMgRmsEps);
+
 // SWA ring COMMIT (run AFTER mg_swa_attn_exact / mg_prefill_swa_attn of the same rows — see SWA ring protocol):
 //   n    = d_meta ? clamp(d_meta->n_commit, 0, rows) : rows;  base = d_meta ? d_meta->hist_len : pos0  (base >= 0,
 //          else nothing is written);

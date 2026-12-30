@@ -243,6 +243,70 @@ __global__ void mg_qk_norm_rope_kernel(const uint16_t* q_in, const uint16_t* k_i
     dst[i + 64u] = f2bf(y1);
 }
 
+// Prefill form of mg_qk_norm_rope_kernel (bitwise identical outputs): grid (rows), 256 threads. sincos depends only on
+// (pos, i), so it is computed ONCE per row (64 pairs, FP64 range reduction) instead of once per head; warp w then
+// walks heads w, w + 8, ... with no further barrier. Lane l owns the RoPE pairs (l, l + 64) and (l + 32, l + 96): the
+// two warp sums are exactly red[0] / red[1] of the 64-thread kernel. In place is safe (a lane writes what it read).
+constexpr uint32_t kQkRowThreads = 256;
+
+__launch_bounds__(kQkRowThreads)
+__global__ void mg_qk_norm_rope_rows_kernel(const uint16_t* q_in, const uint16_t* k_in, uint16_t* q_out,
+                                            uint16_t* k_out, const float* __restrict__ inv_freq, uint32_t q_heads,
+                                            uint32_t kv_heads, const MgStepMetaDev* __restrict__ meta, int32_t pos0,
+                                            int apply_rope, float q_scale, float k_scale, float eps) {
+    __shared__ float sn[64];
+    __shared__ float cs[64];
+    const uint32_t   r    = blockIdx.x;
+    const uint32_t   tid  = threadIdx.x;
+    const uint32_t   lane = tid & 31u;
+    float            s0 = 0.0f, c0 = 1.0f, s1 = 0.0f, c1 = 1.0f;
+    if (apply_rope != 0) {
+        if (tid < 64u) {
+            int32_t pos = meta != nullptr ? meta->pos[r] : pos0 + int32_t(r);
+            if (pos < 0) pos = 0;
+            const float ang = __fmul_rn(float(pos), inv_freq[tid]);
+            float       s = 0.0f, c = 0.0f;
+            mg_sincosf_bits_exact(ang, __float_as_uint(ang), &s, &c);
+            sn[tid] = s;
+            cs[tid] = c;
+        }
+        __syncthreads();
+        s0 = sn[lane];
+        c0 = cs[lane];
+        s1 = sn[lane + 32u];
+        c1 = cs[lane + 32u];
+    }
+    for (uint32_t hh = tid >> 5; hh < q_heads + kv_heads; hh += kQkRowThreads / 32u) {
+        const bool      is_q = hh < q_heads;
+        const uint32_t  h    = is_q ? hh : hh - q_heads;
+        const uint64_t  off  = uint64_t(r) * ((is_q ? q_heads : kv_heads) * kMgHeadDim) + uint64_t(h) * kMgHeadDim;
+        const uint16_t* src  = (is_q ? q_in : k_in) + off;
+        uint16_t*       dst  = (is_q ? q_out : k_out) + off;
+        const float     a0   = bf2f(src[lane]);
+        const float     b0   = bf2f(src[lane + 32u]);
+        const float     a1   = bf2f(src[lane + 64u]);
+        const float     b1   = bf2f(src[lane + 96u]);
+        const float     ssa  = warp_sum(__fmaf_rn(a1, a1, __fmul_rn(a0, a0)));
+        const float     ssb  = warp_sum(__fmaf_rn(b1, b1, __fmul_rn(b0, b0)));
+        const float     inv  = rms_inv(__fadd_rn(ssa, ssb), kMgHeadDim, eps);
+        const float     sc   = is_q ? q_scale : k_scale;
+        float           y0 = __fmul_rn(__fmul_rn(a0, inv), sc), y1 = __fmul_rn(__fmul_rn(a1, inv), sc);
+        float           z0 = __fmul_rn(__fmul_rn(b0, inv), sc), z1 = __fmul_rn(__fmul_rn(b1, inv), sc);
+        if (apply_rope != 0) {
+            const float t0 = __fsub_rn(__fmul_rn(y0, c0), __fmul_rn(y1, s0));
+            y1             = __fadd_rn(__fmul_rn(y1, c0), __fmul_rn(y0, s0));
+            y0             = t0;
+            const float u0 = __fsub_rn(__fmul_rn(z0, c1), __fmul_rn(z1, s1));
+            z1             = __fadd_rn(__fmul_rn(z1, c1), __fmul_rn(z0, s1));
+            z0             = u0;
+        }
+        dst[lane]       = f2bf(y0);
+        dst[lane + 32u] = f2bf(z0);
+        dst[lane + 64u] = f2bf(y1);
+        dst[lane + 96u] = f2bf(z1);
+    }
+}
+
 // SWA ring commit. grid-stride over (row, element) of `rows` rows x width elements.
 __global__ void mg_swa_kv_write_kernel(const uint16_t* __restrict__ ks, const uint16_t* __restrict__ vs,
                                        uint16_t* __restrict__ kr, uint16_t* __restrict__ vr, uint32_t rows,
@@ -849,12 +913,13 @@ Status mg_rmsnorm_exact(cudaStream_t stream, const uint16_t* x_bf16, const uint1
     return launch_status(fn);
 }
 
-Status mg_qk_norm_rope_exact(cudaStream_t stream, const uint16_t* q_in_bf16, const uint16_t* k_in_bf16,
-                             uint16_t* q_out_bf16, uint16_t* k_out_bf16, const float* inv_freq_f32, uint32_t rows,
-                             uint32_t q_heads, uint32_t kv_heads, uint32_t head_dim, const MgStepMetaDev* d_meta,
-                             int32_t pos0, bool apply_rope, float q_scale, float k_scale, float eps) {
-    constexpr const char* fn = "mg_qk_norm_rope_exact";
-    if (rows == 0u) return Status::Ok();
+namespace {
+
+// Shared argument checks of the two QK norm + RoPE launchers.
+Status qk_rope_check(const char* fn, const uint16_t* q_in_bf16, const uint16_t* k_in_bf16, const uint16_t* q_out_bf16,
+                     const uint16_t* k_out_bf16, const float* inv_freq_f32, uint32_t rows, uint32_t q_heads,
+                     uint32_t kv_heads, uint32_t head_dim, const MgStepMetaDev* d_meta, int32_t pos0,
+                     bool apply_rope) {
     if (rows > (d_meta != nullptr ? kMgMaxRows : kMgMaxPrefillRows)) return bad(fn, "rows over limit");
     if (head_dim != kMgHeadDim) return unsupported(fn, "head_dim must be 128");
     if (q_heads + kv_heads == 0u || q_heads + kv_heads > 65535u) return bad(fn, "bad head counts");
@@ -863,10 +928,41 @@ Status mg_qk_norm_rope_exact(cudaStream_t stream, const uint16_t* q_in_bf16, con
         return bad(fn, "null q / k pointer");
     if (apply_rope && inv_freq_f32 == nullptr) return bad(fn, "apply_rope needs inv_freq_f32");
     if (d_meta == nullptr && apply_rope && int64_t(pos0) + rows - 1 > INT32_MAX) return bad(fn, "pos0 + rows overflow");
+    return Status::Ok();
+}
+
+}  // namespace
+
+Status mg_qk_norm_rope_exact(cudaStream_t stream, const uint16_t* q_in_bf16, const uint16_t* k_in_bf16,
+                             uint16_t* q_out_bf16, uint16_t* k_out_bf16, const float* inv_freq_f32, uint32_t rows,
+                             uint32_t q_heads, uint32_t kv_heads, uint32_t head_dim, const MgStepMetaDev* d_meta,
+                             int32_t pos0, bool apply_rope, float q_scale, float k_scale, float eps) {
+    constexpr const char* fn = "mg_qk_norm_rope_exact";
+    if (rows == 0u) return Status::Ok();
+    if (Status st = qk_rope_check(fn, q_in_bf16, k_in_bf16, q_out_bf16, k_out_bf16, inv_freq_f32, rows, q_heads,
+                                  kv_heads, head_dim, d_meta, pos0, apply_rope);
+        !st.ok())
+        return st;
     const dim3 grid(rows, q_heads + kv_heads);
     mg_qk_norm_rope_kernel<<<grid, 64, 0, stream>>>(q_in_bf16, k_in_bf16, q_out_bf16, k_out_bf16, inv_freq_f32,
                                                    q_heads, kv_heads, d_meta, pos0, apply_rope ? 1 : 0, q_scale,
                                                    k_scale, eps);
+    return launch_status(fn);
+}
+
+Status mg_qk_norm_rope_rows_exact(cudaStream_t stream, const uint16_t* q_in_bf16, const uint16_t* k_in_bf16,
+                             uint16_t* q_out_bf16, uint16_t* k_out_bf16, const float* inv_freq_f32, uint32_t rows,
+                             uint32_t q_heads, uint32_t kv_heads, uint32_t head_dim, const MgStepMetaDev* d_meta,
+                             int32_t pos0, bool apply_rope, float q_scale, float k_scale, float eps) {
+    constexpr const char* fn = "mg_qk_norm_rope_rows_exact";
+    if (rows == 0u) return Status::Ok();
+    if (Status st = qk_rope_check(fn, q_in_bf16, k_in_bf16, q_out_bf16, k_out_bf16, inv_freq_f32, rows, q_heads,
+                                  kv_heads, head_dim, d_meta, pos0, apply_rope);
+        !st.ok())
+        return st;
+    mg_qk_norm_rope_rows_kernel<<<rows, kQkRowThreads, 0, stream>>>(q_in_bf16, k_in_bf16, q_out_bf16, k_out_bf16,
+                                                                    inv_freq_f32, q_heads, kv_heads, d_meta, pos0,
+                                                                    apply_rope ? 1 : 0, q_scale, k_scale, eps);
     return launch_status(fn);
 }
 
@@ -1070,6 +1166,7 @@ Status mg_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs, u
         reinterpret_cast<const void*>(&mg_rmsnorm_kernel),
         reinterpret_cast<const void*>(&mg_rmsnorm_res_add_kernel),
         reinterpret_cast<const void*>(&mg_qk_norm_rope_kernel),
+        reinterpret_cast<const void*>(&mg_qk_norm_rope_rows_kernel),
         reinterpret_cast<const void*>(&mg_swa_kv_write_kernel),
         reinterpret_cast<const void*>(&mg_paged_kv_write_kernel),
         reinterpret_cast<const void*>(&mg_attn_decode_kernel<false>),
@@ -1092,7 +1189,7 @@ Status mg_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs, u
         reinterpret_cast<const void*>(&mg_nvfp4_gemv_kernel<8, false>),
         reinterpret_cast<const void*>(&mg_nvfp4_gemv_kernel<16, false>),
     };
-    uint32_t count = 25u;
+    uint32_t count = 26u;
     count += detail::mg_mma_kernel_fns(fns + count, 64u - count);
     uint32_t mx_lb = 0u, mx_regs = 0u;
     for (uint32_t i = 0; i < count; ++i) {

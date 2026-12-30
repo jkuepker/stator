@@ -117,4 +117,20 @@ static_assert(hidden_size % kNvfp4KAlign == 0, "D % 64");
 static_assert(nvfp4_row_bytes(4096) == 2048 && nvfp4_scale_row_bytes(4096) == 256, "o_proj HF U8 [6656, 2048]");
 static_assert(nvfp4_row_bytes(19968) == 9984 && nvfp4_scale_row_bytes(19968) == 1248, "down_proj HF U8 [6656, 9984]");
 
+// Wave W10 prefill defaults and rollback flags (latched once; "" / "0" / unset => the W10 lever stays ON).
+//   STATOR_NO_MG_W10_CHUNK4K=1   : default prefill chunk 2048 instead of 4096 (--prefill-chunk always wins)
+//   STATOR_NO_MG_W10_QUANT_OPT=1 : fused norm + quant keeps the scalar row staging and always writes the BF16 copy
+//   STATOR_NO_MG_W10_ROPE_FUSE=1 : prefill QK norm + RoPE uses the one-CTA-per-head mg_qk_norm_rope_kernel
+inline constexpr const char* kMgNoW10Chunk4kEnv  = "STATOR_NO_MG_W10_CHUNK4K";
+inline constexpr const char* kMgNoW10QuantOptEnv = "STATOR_NO_MG_W10_QUANT_OPT";
+inline constexpr const char* kMgNoW10RopeFuseEnv = "STATOR_NO_MG_W10_ROPE_FUSE";
+
+// Value of a W10 kill switch: any value but unset / "" / "0" disables the lever.
+constexpr bool mg_w10_killed(const char* v) noexcept {
+    return v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
+}
+constexpr uint32_t mg_w10_default_prefill_chunk(const char* no_chunk4k) noexcept {
+    return mg_w10_killed(no_chunk4k) ? 2048u : 4096u;
+}
+
 } // namespace stator::muse_glimmer

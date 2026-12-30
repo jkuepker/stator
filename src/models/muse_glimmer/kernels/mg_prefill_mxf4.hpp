@@ -334,12 +334,14 @@ inline Status mg_centered_rmsnorm_mxf4_quant_rows(cudaStream_t stream, const uin
 //   o [rows, k] BF16 / F32 (4-byte aligned), h_inout BF16 [rows, k] (4-byte aligned), post_w / next_w [k]; o, h_inout,
 //   x_bf16_out (16-byte aligned) and scratch pairwise disjoint. Padded rows never touch h_inout / x_bf16_out.
 //   Errors as mg_rmsnorm_mxf4_quant_rows (null h_inout / post_w / next_w => InvalidArgument).
+//   vec_io (BF16 o, o and h 16 B aligned): 16 B coalesced row staging; false = scalar staging. Same bits either way.
 Status mg_post_norm_res_add_norm_mxf4_quant_rows(cudaStream_t stream, const void* o, DType o_dtype,
                                                  const uint16_t* post_w_bf16, uint16_t* h_inout_bf16,
                                                  const uint16_t* next_w_bf16, uint32_t rows, uint32_t k, float post_eps,
                                                  float next_eps, bool next_centered, uint32_t terms, void* scratch,
                                                  uint64_t scratch_bytes, MgMxf4Rows* out,
-                                                 uint16_t* x_bf16_out = nullptr, uint32_t rows_zero = 0);
+                                                 uint16_t* x_bf16_out = nullptr, uint32_t rows_zero = 0,
+                                                 bool vec_io = true);
 
 // Alias (same contract) under the "next norm" name used by the wiring plan.
 inline Status mg_post_norm_res_add_next_norm_mxf4_quant_rows(cudaStream_t stream, const void* o, DType o_dtype,
@@ -414,9 +416,9 @@ void mg_nvfp4_prefill_cublaslt_cache_stats(uint64_t* hits, uint64_t* misses, uin
 
 // Test-only resource audit over every instantiated kernel of mg_prefill_mxf4.cu (2 x 6 register-resident quantizers +
 // 2 wide quantizers + 3 x 2 x 2 GEMMs (kGKt=1) + 4 x 2 GEMMs (kGKt=2) + 3 x 2 qkvg + 2 x 2 gate_up_swiglu +
-// 1 dequant + 2 x 2 x 2 fused norm + quant + 2 ops x 2 T x 6 fused gate + quant = 77):
+// 1 dequant + 2 x 2 x 2 fused norm + quant + 2 ops x 2 T x 6 fused gate + quant + 2 x 2 vectorized res norm + quant = 81):
 // max localSizeBytes (must be 0), max numRegs, number of kernels inspected.
-inline constexpr uint32_t kMgMxf4NumKernels = 77;
+inline constexpr uint32_t kMgMxf4NumKernels = 81;
 Status mg_prefill_mxf4_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs, uint32_t* num_kernels);
 
 }  // namespace stator::muse_glimmer::kernels

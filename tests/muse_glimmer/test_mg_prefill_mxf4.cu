@@ -868,6 +868,28 @@ void test_fused_res_norm_quant(uint32_t M, uint32_t K, uint32_t T, bool o_f32, b
            "(BITWISE == unfused)",
            next_centered ? "centered" : "standard", M, K, T, o_f32 ? "F32" : "BF16", h_ok ? "==" : "DIFFERS",
            scr ? "==" : "DIFFERS", copy ? "==" : "DIFFERS");
+
+    // W10: scalar staging (vec_io = false) is BITWISE == the default vectorized staging.
+    DBuf<uint16_t> h_sc(size_t(M) * K);
+    DBuf<uint8_t>  s_sc(sbytes);
+    std::memset(s_sc.p, 0xCD, s_sc.bytes());
+    fill_x(h_sc.p, h_sc.n, 3.0);
+    DBuf<uint16_t> h_vc(size_t(M) * K);
+    std::memcpy(h_vc.p, h_sc.p, h_sc.bytes());
+    DBuf<uint8_t> s_vc(sbytes);
+    std::memset(s_vc.p, 0xCD, s_vc.bytes());
+    MgMxf4Rows asc{}, avc{};
+    if (!st_ok(mg_post_norm_res_add_norm_mxf4_quant_rows(g_s, oin, dt, pw.p, h_sc.p, nw.p, M, K, peps, eps,
+                                                         next_centered, T, s_sc.p, sbytes, &asc, nullptr, 0u, false),
+               "scalar staging") ||
+        !st_ok(mg_post_norm_res_add_norm_mxf4_quant_rows(g_s, oin, dt, pw.p, h_vc.p, nw.p, M, K, peps, eps,
+                                                         next_centered, T, s_vc.p, sbytes, &avc),
+               "vector staging") ||
+        !sync_ok("vec_io equivalence"))
+        return;
+    const bool vio = std::memcmp(h_sc.p, h_vc.p, h_sc.bytes()) == 0 && std::memcmp(s_sc.p, s_vc.p, sbytes) == 0;
+    report(vio, "fused res norm quant M %u K %u T %u: vec_io on == off (h and scratch) %s", M, K, T,
+           vio ? "==" : "DIFFERS");
 }
 
 // Argument guards of (A'): nothing enqueued on rejection (h / x copy / scratch untouched).
