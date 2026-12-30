@@ -2537,7 +2537,22 @@ void test_sparse_w2_and_early_reject(CudaDevice& dev, CudaStream& st) {
                "sparse_w2 (T=%u) 0-bit == dense incl. -0.0f->+0.0f & UE8M0=255 NaN (diffs=%zu)", T, diffs);
     }
 
-    // 9a'. 4-wide group skip: scattered zero groups inside otherwise-live 32-blocks, both MoE paths, dense == skip.
+    // 9a'. 4-wide group skip (opt-in default OFF): verify default/override contract & 0-bit == dense on both MoE paths.
+    {
+        const char* en = std::getenv("STATOR_NC_W7_SPARSE_W2_4W");
+        const char* no = std::getenv("STATOR_NO_NC_W7_SPARSE_W2_4W");
+        const bool  want_default = (en != nullptr && en[0] != '\0' && std::strcmp(en, "0") != 0) &&
+                                   !(no != nullptr && no[0] != '\0' && std::strcmp(no, "0") != 0);
+        nc_set_moe_sparse_w2_4w_override_for_test(-1);
+        const bool def_ok = (nc_moe_sparse_w2_4w_enabled() == want_default);
+        nc_set_moe_sparse_w2_4w_override_for_test(1);
+        const bool on_ok = nc_moe_sparse_w2_4w_enabled();
+        nc_set_moe_sparse_w2_4w_override_for_test(0);
+        const bool off_ok = !nc_moe_sparse_w2_4w_enabled();
+        nc_set_moe_sparse_w2_4w_override_for_test(-1);
+        report(def_ok && on_ok && off_ok, "sparse_w2 4-wide opt-in default (%s) & test overrides",
+               want_default ? "ON via env" : "OFF");
+    }
     for (uint32_t trial = 0u; trial < 12u; ++trial) {
         const uint32_t       T = 1u + trial % 5u, E = 6u, topk = 3u, K = 128u, I = (trial % 2u) ? 256u : 1024u;
         std::vector<uint8_t> w1p, w1s, w2p, w2s;
@@ -2570,7 +2585,8 @@ void test_sparse_w2_and_early_reject(CudaDevice& dev, CudaStream& st) {
         const bool dedup = nc_mxfp4_moe_small_dedup_supported(T, E, topk);
         if (dedup) REQUIRE_OK(dded.alloc(dev, nc_mxfp4_moe_small_dedup_scratch_bytes(T, topk)));
         std::vector<uint16_t> ref, got;
-        size_t                diffs = 0u;
+        size_t                diffs    = 0u;
+        bool                  mode_ok  = true;
         for (uint32_t mode = 0u; mode < 3u; ++mode) { // 0 = dense, 1 = 4-wide grid path, 2 = 4-wide dedup path
             if (mode == 2u && !dedup) break;
             DevBuf out;
@@ -2578,6 +2594,7 @@ void test_sparse_w2_and_early_reject(CudaDevice& dev, CudaStream& st) {
             nc_set_moe_sparse_w2_override_for_test(mode == 0u ? 0 : 1);
             nc_set_moe_sparse_w2_4w_override_for_test(mode == 0u ? 0 : 1);
             nc_set_moe_dedup_override_for_test(mode == 2u ? 1 : 0);
+            mode_ok = mode_ok && (nc_moe_sparse_w2_4w_enabled() == (mode != 0u));
             const Status s =
                 mode == 2u ? nc_mxfp4_moe_small_dedup(st, dx.view(), dw1p.view(), dw1s.view(), dw2p.view(), dw2s.view(),
                                                       dids.view(), dwts.view(), dws.view(), dded.view(), out.view(), T,
@@ -2592,8 +2609,8 @@ void test_sparse_w2_and_early_reject(CudaDevice& dev, CudaStream& st) {
             REQUIRE_OK(out.download(st, mode == 0u ? &ref : &got, size_t(T) * K));
             if (mode != 0u) diffs += count_bit_diffs(ref, got);
         }
-        report(diffs == 0u, "sparse_w2 4-wide (T=%u I=%u) 0-bit == dense, scattered zero groups (diffs=%zu)", T, I,
-               diffs);
+        report(diffs == 0u && mode_ok, "sparse_w2 4-wide (T=%u I=%u) 0-bit == dense, scattered zero groups (diffs=%zu)",
+               T, I, diffs);
     }
 
     // 9b. Speculative Prefix Early-Rejection `lm_head` across BF16, FP8, and INT4-g32 (both legacy & W4 GEMV)

@@ -1683,34 +1683,35 @@ Status nc_launch_mqa_hg(uint32_t hg, cudaStream_t st, uint32_t T, uint32_t Hq, c
                                          num_slots);
 }
 
-// Rollback env knobs (STATOR_NO_NC_*=1 disables; default enabled).
+// Rollback / opt-in env knobs (default enabled unless noted; STATOR_NO_NC_*=1 disables).
 std::atomic<int> g_nc_mqa_splitk_override{-1};
 std::atomic<int> g_nc_moe_dedup_override{-1};
 std::atomic<int> g_nc_moe_sparse_w2_override{-1};
 std::atomic<int> g_nc_moe_sparse_w2_4w_override{-1};
 
-bool nc_env_disables(const char* name) noexcept {
+bool nc_env_set(const char* name) noexcept {
     const char* v = std::getenv(name);
     return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
 }
 
 bool nc_mqa_splitk_env() noexcept {
-    static const bool on = !nc_env_disables("STATOR_NO_NC_MQA_SPLITK");
+    static const bool on = !nc_env_set("STATOR_NO_NC_MQA_SPLITK");
     return on;
 }
 
 bool nc_moe_dedup_env() noexcept {
-    static const bool on = !nc_env_disables("STATOR_NO_NC_MOE_DEDUP");
+    static const bool on = !nc_env_set("STATOR_NO_NC_MOE_DEDUP");
     return on;
 }
 
 bool nc_moe_sparse_w2_env() noexcept {
-    static const bool on = !nc_env_disables("STATOR_NO_NC_SPARSE_W2");
+    static const bool on = !nc_env_set("STATOR_NO_NC_SPARSE_W2");
     return on;
 }
 
 bool nc_moe_sparse_w2_4w_env() noexcept {
-    static const bool on = !nc_env_disables("STATOR_NO_NC_W7_SPARSE_W2_4W");
+    static const bool on =
+        nc_env_set("STATOR_NC_W7_SPARSE_W2_4W") && !nc_env_set("STATOR_NO_NC_W7_SPARSE_W2_4W");
     return on;
 }
 

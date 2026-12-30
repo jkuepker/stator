@@ -1920,10 +1920,13 @@ bool prop_sparse_w2_zero_bit_diff(CudaDevice& dev, CudaStream& st, const Config&
             PROP_OK(nc_mxfp4_moe_forward(st, dx.view(), dw1p.view(), dw1s.view(), dw2p.view(), dw2s.view(),
                                          dids.view(), dwts.view(), dws.view(), do_dense.view(), in.T, in.E, in.topk,
                                          in.k_in, in.n_inter, 16.0f, /*allow_sparse_w2=*/false));
+            const int use_4w = static_cast<int>(dr.below(2u));
             nc_set_moe_sparse_w2_override_for_test(1);
+            nc_set_moe_sparse_w2_4w_override_for_test(use_4w);
             const Status s_fw = nc_mxfp4_moe_forward(st, dx.view(), dw1p.view(), dw1s.view(), dw2p.view(), dw2s.view(),
                                                      dids.view(), dwts.view(), dws.view(), do_sparse.view(), in.T, in.E,
                                                      in.topk, in.k_in, in.n_inter, 16.0f, /*allow_sparse_w2=*/true);
+            nc_set_moe_sparse_w2_4w_override_for_test(-1);
             nc_set_moe_sparse_w2_override_for_test(-1);
             PROP_OK(s_fw);
 
@@ -1946,10 +1949,12 @@ bool prop_sparse_w2_zero_bit_diff(CudaDevice& dev, CudaStream& st, const Config&
                                                             dded.view(), do_dd_dense.view(), in.T, in.E, in.topk,
                                                             in.k_in, in.n_inter, 16.0f, /*allow_sparse_w2=*/false);
                 nc_set_moe_sparse_w2_override_for_test(1);
+                nc_set_moe_sparse_w2_4w_override_for_test(use_4w);
                 const Status sd1 = nc_mxfp4_moe_small_dedup(st, dx.view(), dw1p.view(), dw1s.view(), dw2p.view(),
                                                             dw2s.view(), dids.view(), dwts.view(), dws.view(),
                                                             dded.view(), do_dd_sparse.view(), in.T, in.E, in.topk,
                                                             in.k_in, in.n_inter, 16.0f, /*allow_sparse_w2=*/true);
+                nc_set_moe_sparse_w2_4w_override_for_test(-1);
                 nc_set_moe_sparse_w2_override_for_test(-1);
                 nc_set_moe_dedup_override_for_test(-1);
                 PROP_OK(sd0);

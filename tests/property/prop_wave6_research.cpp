@@ -324,6 +324,43 @@ bool prop_incremental_chat(const Seeded& s, std::string* why) {
     return true;
 }
 
+bool prop_spec_telemetry_accounting(const Seeded& s, std::string* why) {
+    prop::Rng rng(s.seed);
+    uint64_t  drafts_tot   = 0u;
+    uint64_t  proposed_tot = 0u;
+    uint64_t  accepted_tot = 0u;
+    uint64_t  sum_steps    = 0u;
+    uint64_t  sum_proposed = 0u;
+    uint64_t  sum_accepted = 0u;
+
+    const uint32_t n_reqs = 1u + static_cast<uint32_t>(rng.below(8u));
+    for (uint32_t r = 0u; r < n_reqs; ++r) {
+        armature::RequestMetrics rm{};
+        const uint32_t           n_rounds  = 1u + static_cast<uint32_t>(rng.below(32u));
+        uint32_t                 nonzero_k = 0u;
+        for (uint32_t step = 0u; step < n_rounds; ++step) {
+            const uint32_t k   = static_cast<uint32_t>(rng.below(4u)); // 0..3 (0 = no-op)
+            const uint32_t raw = static_cast<uint32_t>(rng.below(k + 2u));
+            stator::nemochonk::nc_record_spec_verify(&rm, &drafts_tot, &proposed_tot, &accepted_tot, k, raw);
+            if (k > 0u) ++nonzero_k;
+        }
+        if (rm.spec_steps != nonzero_k) return *why = "spec_steps != nonzero_k", false;
+        if (rm.spec_accepted > rm.spec_proposed) return *why = "spec_accepted > spec_proposed", false;
+        if (nonzero_k > 0u && rm.spec_proposed == 0u) return *why = "spec_proposed == 0 with spec_steps > 0", false;
+        if (rm.spec_steps > 0u) {
+            const double eff = double(rm.spec_accepted + rm.spec_steps) / double(rm.spec_steps);
+            if (eff < 1.0 || eff > 4.0) return *why = "effective_tok_per_step out of [1, 4]", false;
+        }
+        sum_steps    += rm.spec_steps;
+        sum_proposed += rm.spec_proposed;
+        sum_accepted += rm.spec_accepted;
+    }
+    if (sum_steps != drafts_tot || sum_proposed != proposed_tot || sum_accepted != accepted_tot) {
+        return *why = "per-request RequestMetrics sums diverged from Prometheus totals", false;
+    }
+    return true;
+}
+
 // --- benchmarks ------------------------------------------------------------------------------------------------
 
 void bench_cert_head(uint64_t seed) {
@@ -425,6 +462,7 @@ int main(int argc, char** argv) {
     ok &= prop::check<Seeded>("nc_think_guard", cfg, gen_seed, prop_think_guard, show_seed);
     ok &= prop::check<Seeded>("nc_snapshot_guard_matches_cache", cfg, gen_seed, prop_snapshot_guard, show_seed);
     ok &= prop::check<Seeded>("nc_policy_scalars", cfg, gen_seed, prop_policy_scalars, show_seed);
+    ok &= prop::check<Seeded>("nc_spec_telemetry_accounting", cfg, gen_seed, prop_spec_telemetry_accounting, show_seed);
     bench_cert_head(cfg.seed);
     bench_recycler(cfg.seed);
     ok &= check_qjl_recall(cfg.seed);

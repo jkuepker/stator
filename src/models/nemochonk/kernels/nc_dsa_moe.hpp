@@ -119,7 +119,8 @@ void nc_set_moe_mxf8f4_override_for_test(int mode) noexcept;
 bool nc_moe_mxf8f4_device_supported() noexcept;
 bool nc_moe_sparse_w2_enabled() noexcept;
 void nc_set_moe_sparse_w2_override_for_test(int mode) noexcept;
-// STATOR_NO_NC_W7_SPARSE_W2_4W=1 -> keep only the 32-wide skip (both are 0-bit identical to dense).
+// Opt-in 4-wide activation-group skip inside Stage-2 W2 (default OFF; 32-wide skip stays default ON; both 0-bit
+// identical to dense): STATOR_NC_W7_SPARSE_W2_4W=1 enables; STATOR_NO_NC_W7_SPARSE_W2_4W=1 forces off.
 bool nc_moe_sparse_w2_4w_enabled() noexcept;
 void nc_set_moe_sparse_w2_4w_override_for_test(int mode) noexcept;
 

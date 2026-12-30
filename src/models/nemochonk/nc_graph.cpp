@@ -453,7 +453,7 @@ struct NemoChonkEngine::Impl {
     bool             use_moe_mma        = true;
     bool             moe_mxf8f4_on      = true;
     bool             sparse_w2_on       = true;
-    bool             sparse_w2_4w_on    = true;
+    bool             sparse_w2_4w_on    = false; // Wave 7 opt-in (default OFF; 32-wide Sparse-W2 stays ON)
     bool             fp8_trunk_mma_on   = false; // Wave 7 opt-in (approximate: FP8 activations)
     bool             int4_fp8_mma_on    = false; // Wave 7 opt-in (approximate: FP8 activations)
     bool             gemv_pdl_on        = true;
@@ -2221,9 +2221,8 @@ struct NemoChonkEngine::Impl {
 
                     {
                         std::lock_guard<std::mutex> lk(mu);
-                        spec_drafts_total_   += 1u;
-                        spec_proposed_total_ += K;
-                        spec_accepted_total_ += matched;
+                        nc_record_spec_verify(&rmet, &spec_drafts_total_, &spec_proposed_total_, &spec_accepted_total_,
+                                              K, matched);
                     }
 
                     std::vector<int32_t> emitted;
@@ -2309,9 +2308,8 @@ struct NemoChonkEngine::Impl {
                     pool->accept_spec(slot, cur_pos + accepted_rows, accepted_rows);
                     {
                         std::lock_guard<std::mutex> lk(mu);
-                        spec_drafts_total_   += 1u;
-                        spec_proposed_total_ += K;
-                        spec_accepted_total_ += vw.matched;
+                        nc_record_spec_verify(&rmet, &spec_drafts_total_, &spec_proposed_total_, &spec_accepted_total_,
+                                              K, vw.matched);
                     }
 
                     for (uint32_t j = 0; j < accepted_rows && !stopped; ++j) {
@@ -3477,9 +3475,8 @@ struct NemoChonkEngine::Impl {
                         }
                         {
                             std::lock_guard<std::mutex> lk(mu);
-                            spec_drafts_total_   += 1u;
-                            spec_proposed_total_ += K;
-                            spec_accepted_total_ += matched;
+                            nc_record_spec_verify(&s.rmet, &spec_drafts_total_, &spec_proposed_total_,
+                                                  &spec_accepted_total_, K, matched);
                         }
                         bool     stopped       = false;
                         uint32_t emitted_count = 0u;
@@ -3636,9 +3633,8 @@ struct NemoChonkEngine::Impl {
                         vw.matched = matched;
                         {
                             std::lock_guard<std::mutex> lk(mu);
-                            spec_drafts_total_   += 1u;
-                            spec_proposed_total_ += K;
-                            spec_accepted_total_ += matched;
+                            nc_record_spec_verify(&s.rmet, &spec_drafts_total_, &spec_proposed_total_,
+                                                  &spec_accepted_total_, K, matched);
                         }
                     } else {
                         vw.matched = 0u;
@@ -3910,7 +3906,7 @@ Status NemoChonkEngine::create(const EngineConfig& cfg_in, const BundleInfo& inf
                            nc_verify_mxf8f6f4_device_once(*I.dev, *I.stream);
     I.sparse_w2_on       = !env_flag("STATOR_NO_NC_SPARSE_W2");
     I.dsa_dense2k_on     = !env_flag("STATOR_NO_NC_DSA_DENSE2K");
-    I.sparse_w2_4w_on    = I.sparse_w2_on && nc_moe_sparse_w2_4w_enabled();
+    I.sparse_w2_4w_on    = I.sparse_w2_on && nc_moe_sparse_w2_enabled() && nc_moe_sparse_w2_4w_enabled();
     I.fp8_trunk_mma_on   = nc_fp8_trunk_mma_enabled();
     I.int4_fp8_mma_on    = nc_int4_fp8_mma_enabled();
     I.gemv_pdl_on        = nc_gemv_pdl_enabled();

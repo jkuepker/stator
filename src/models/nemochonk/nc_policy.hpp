@@ -9,6 +9,7 @@
 
 #include "armature/spec_sampling.hpp"
 #include "armature/tokenizer.hpp"
+#include "armature/types.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -112,6 +113,23 @@ inline std::unique_ptr<armature::SuffixAutomaton> nc_make_drafter(bool token_rec
     armature::cache::HybridRecyclerConfig h{};
     h.copy = copy;
     return std::make_unique<armature::cache::HybridRecyclerDrafter>(h, stop_ids);
+}
+
+// Single source of truth for NemoChonk speculative verify accounting so per-request `RequestMetrics` (emitted on
+// `TokenStreamEvent` for `stator-bench` / OpenAI) and engine-wide `PrometheusSnapshot` totals stay strictly aligned.
+inline void nc_record_spec_verify(armature::RequestMetrics* req_metrics, uint64_t* drafts_total,
+                                  uint64_t* proposed_total, uint64_t* accepted_total, uint32_t proposed,
+                                  uint32_t accepted) noexcept {
+    if (proposed == 0u) return;
+    const uint32_t acc = std::min<uint32_t>(accepted, proposed);
+    if (req_metrics != nullptr) {
+        req_metrics->spec_steps    += 1u;
+        req_metrics->spec_proposed += proposed;
+        req_metrics->spec_accepted += acc;
+    }
+    if (drafts_total != nullptr) *drafts_total += 1u;
+    if (proposed_total != nullptr) *proposed_total += proposed;
+    if (accepted_total != nullptr) *accepted_total += acc;
 }
 
 }  // namespace stator::nemochonk

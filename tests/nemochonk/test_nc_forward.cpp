@@ -972,7 +972,14 @@ void test_continuous_batching(const fs::path& fx, const std::vector<int32_t>& pr
                 Collector c1;
                 run_request(*eng, prompts[0], sp, 99u, &c1);
                 CHECK(c1.toks.size() == 8u);
-                CHECK(eng->metrics_snapshot().requests_running == 0u);
+                CHECK(c1.metrics.spec_steps > 0u);
+                CHECK(c1.metrics.spec_proposed > 0u);
+                CHECK(c1.metrics.spec_accepted <= c1.metrics.spec_proposed);
+                const auto m1 = eng->metrics_snapshot();
+                CHECK(m1.requests_running == 0u);
+                CHECK(m1.spec_drafts_total == c1.metrics.spec_steps);
+                CHECK(m1.spec_draft_tokens_total == c1.metrics.spec_proposed);
+                CHECK(m1.spec_accepted_total == c1.metrics.spec_accepted);
             }
             run_concurrent4(*eng, &cb_tp1);
             CHECK(eng->metrics_snapshot().requests_running == 0u);
@@ -1269,7 +1276,13 @@ void test_prefix_cache_and_sampled_mtp(const fs::path& fx, const std::vector<int
                     static_cast<unsigned long long>(m.spec_draft_tokens_total),
                     static_cast<unsigned long long>(m.spec_accepted_total));
         CHECK(r1.fr == FinishReason::Length && valid_toks && r1.toks == r2.toks);
-        CHECK(m.spec_drafts_total > 0u && m.spec_draft_tokens_total > 0u);
+        CHECK(r1.metrics.spec_steps > 0u && r1.metrics.spec_proposed > 0u &&
+              r1.metrics.spec_accepted <= r1.metrics.spec_proposed);
+        CHECK(r2.metrics.spec_steps > 0u && r2.metrics.spec_proposed > 0u &&
+              r2.metrics.spec_accepted <= r2.metrics.spec_proposed);
+        CHECK(m.spec_drafts_total == uint64_t(r1.metrics.spec_steps) + r2.metrics.spec_steps);
+        CHECK(m.spec_draft_tokens_total == uint64_t(r1.metrics.spec_proposed) + r2.metrics.spec_proposed);
+        CHECK(m.spec_accepted_total == uint64_t(r1.metrics.spec_accepted) + r2.metrics.spec_accepted);
         CHECK(m.requests_running == 0u);
         eng->stop();
     }
@@ -1309,7 +1322,13 @@ void test_prefix_cache_and_sampled_mtp(const fs::path& fx, const std::vector<int
                         static_cast<unsigned long long>(m_tp2.spec_draft_tokens_total),
                         static_cast<unsigned long long>(m_tp2.spec_accepted_total));
             CHECK(tp2_r1.fr == FinishReason::Length && tp2_r1.toks.size() == 12u && tp2_r1.toks == tp2_r2.toks);
-            CHECK(m_tp2.spec_drafts_total > 0u && m_tp2.spec_draft_tokens_total > 0u);
+            CHECK(tp2_r1.metrics.spec_steps > 0u && tp2_r1.metrics.spec_proposed > 0u &&
+                  tp2_r1.metrics.spec_accepted <= tp2_r1.metrics.spec_proposed);
+            CHECK(tp2_r2.metrics.spec_steps > 0u && tp2_r2.metrics.spec_proposed > 0u &&
+                  tp2_r2.metrics.spec_accepted <= tp2_r2.metrics.spec_proposed);
+            CHECK(m_tp2.spec_drafts_total == uint64_t(tp2_r1.metrics.spec_steps) + tp2_r2.metrics.spec_steps);
+            CHECK(m_tp2.spec_draft_tokens_total == uint64_t(tp2_r1.metrics.spec_proposed) + tp2_r2.metrics.spec_proposed);
+            CHECK(m_tp2.spec_accepted_total == uint64_t(tp2_r1.metrics.spec_accepted) + tp2_r2.metrics.spec_accepted);
             e0->stop();
             e1->stop();
         }
@@ -1415,6 +1434,12 @@ void test_wave6_research_and_rollbacks(const fs::path& fx, const std::vector<int
             Collector col;
             run_request(*eng, rep_prompt, sp, 901u, &col);
             got_cb_on = col.toks;
+            const auto m_cb = eng->metrics_snapshot();
+            CHECK(col.metrics.spec_steps > 0u && col.metrics.spec_proposed > 0u &&
+                  col.metrics.spec_accepted <= col.metrics.spec_proposed);
+            CHECK(m_cb.spec_drafts_total == col.metrics.spec_steps &&
+                  m_cb.spec_draft_tokens_total == col.metrics.spec_proposed &&
+                  m_cb.spec_accepted_total == col.metrics.spec_accepted);
             eng->stop();
         }
     }
@@ -1433,6 +1458,12 @@ void test_wave6_research_and_rollbacks(const fs::path& fx, const std::vector<int
             Collector col;
             run_request(*eng, rep_prompt, sp, 902u, &col);
             got_ser_on = col.toks;
+            const auto m_ser = eng->metrics_snapshot();
+            CHECK(col.metrics.spec_steps > 0u && col.metrics.spec_proposed > 0u &&
+                  col.metrics.spec_accepted <= col.metrics.spec_proposed);
+            CHECK(m_ser.spec_drafts_total == col.metrics.spec_steps &&
+                  m_ser.spec_draft_tokens_total == col.metrics.spec_proposed &&
+                  m_ser.spec_accepted_total == col.metrics.spec_accepted);
             eng->stop();
         }
     }
@@ -1487,6 +1518,16 @@ void test_wave6_research_and_rollbacks(const fs::path& fx, const std::vector<int
         Collector col;
         run_request(*e0, rep_prompt, sp, 950u + port, &col);
         *out_toks = col.toks;
+        if (spec == SpecMode::Mtp) {
+            const auto m_tp2 = e0->metrics_snapshot();
+            CHECK(col.metrics.spec_steps > 0u && col.metrics.spec_proposed > 0u &&
+                  col.metrics.spec_accepted <= col.metrics.spec_proposed);
+            CHECK(m_tp2.spec_drafts_total == col.metrics.spec_steps &&
+                  m_tp2.spec_draft_tokens_total == col.metrics.spec_proposed &&
+                  m_tp2.spec_accepted_total == col.metrics.spec_accepted);
+        } else {
+            CHECK(col.metrics.spec_steps == 0u && col.metrics.spec_proposed == 0u && col.metrics.spec_accepted == 0u);
+        }
         e0->stop();
         e1->stop();
     };
