@@ -1042,18 +1042,29 @@ bool run_moe_grouped_compare(CudaDevice& dev, CudaStream& st, const MoeGroupedCa
                                          c.topk, c.k_in, c.n_inter, 16.0f, /*allow_mxf8f4=*/false));
 
     nc_set_moe_mxf8f4_override_for_test(1);
+    nc_set_moe_e4m3_inter_override_for_test(1);
     const Status sm = nc_mxfp4_moe_forward_grouped(st, dx.view(), dw1p.view(), dw1s.view(), dw2p.view(), dw2s.view(),
                                                    dids.view(), dwts.view(), dws_grp.view(), dout_mxf8.view(),
                                                    c.num_tokens, c.num_experts, c.topk, c.k_in, c.n_inter, 16.0f,
                                                    /*allow_mxf8f4=*/true);
+    DevBuf dout_mxf8_legacy;
+    PROP_OK(dout_mxf8_legacy.alloc_fill(dev, st, obytes, 0x33));
+    nc_set_moe_e4m3_inter_override_for_test(0);
+    const Status sm_leg = nc_mxfp4_moe_forward_grouped(st, dx.view(), dw1p.view(), dw1s.view(), dw2p.view(), dw2s.view(),
+                                                       dids.view(), dwts.view(), dws_grp.view(),
+                                                       dout_mxf8_legacy.view(), c.num_tokens, c.num_experts, c.topk,
+                                                       c.k_in, c.n_inter, 16.0f, /*allow_mxf8f4=*/true);
+    nc_set_moe_e4m3_inter_override_for_test(-1);
     nc_set_moe_mxf8f4_override_for_test(-1);
     PROP_OK(sm);
+    PROP_OK(sm_leg);
 
     const size_t          nelem = size_t(c.num_tokens) * c.k_in;
-    std::vector<uint16_t> o_ref, o_bf16, o_mxf8;
+    std::vector<uint16_t> o_ref, o_bf16, o_mxf8, o_mxf8_leg;
     PROP_OK(dout_ref.download(st, &o_ref, nelem));
     PROP_OK(dout_bf16.download(st, &o_bf16, nelem));
     PROP_OK(dout_mxf8.download(st, &o_mxf8, nelem));
+    PROP_OK(dout_mxf8_legacy.download(st, &o_mxf8_leg, nelem));
 
     const ErrStats e_bf16 = compare_bf16(o_bf16, o_ref);
     if (e_bf16.non_finite || e_bf16.rel_l2 >= 1e-2) {
@@ -1063,12 +1074,14 @@ bool run_moe_grouped_compare(CudaDevice& dev, CudaStream& st, const MoeGroupedCa
     if (dev.caps().sm_major >= 12 && nc_moe_mxf8f4_device_supported()) {
         const auto     o_mxf8_oracle = host_mxf8f6f4_moe_oracle(x_h, w1p, w1s, w2p, w2s, ids, wts, c, 16.0f);
         const ErrStats e_oracle      = compare_bf16(o_mxf8, o_mxf8_oracle);
-        if (e_oracle.non_finite || e_oracle.rel_l2 >= 3e-3) {
+        const ErrStats e_vs_leg      = compare_bf16(o_mxf8, o_mxf8_leg);
+        if (e_oracle.non_finite || e_oracle.rel_l2 >= 3e-3 || e_vs_leg.non_finite || e_vs_leg.rel_l2 >= 2e-3) {
             if (why != nullptr) {
-                char buf[180];
+                char buf[220];
                 std::snprintf(buf, sizeof(buf),
-                              "mxf8f6f4 grouped MoE vs MXF8xMXF4 CPU oracle mismatch: non_finite=%d max_abs=%.6f rel_l2=%.6f",
-                              e_oracle.non_finite ? 1 : 0, e_oracle.max_abs, e_oracle.rel_l2);
+                              "mxf8f6f4 E4M3-inter MoE mismatch: oracle_rel_l2=%.6f vs_bf16inter_rel_l2=%.6f nf=%d/%d",
+                              e_oracle.rel_l2, e_vs_leg.rel_l2, e_oracle.non_finite ? 1 : 0,
+                              e_vs_leg.non_finite ? 1 : 0);
                 *why = buf;
             }
             return false;
@@ -1093,7 +1106,7 @@ bool prop_moe_grouped_mxf8f4(CudaDevice& dev, CudaStream& st, const Config& cfg)
         [](Rng& r) {
             static const std::vector<uint32_t> kDims = {128u, 256u};
             static const std::vector<uint32_t> kEs   = {8u, 16u, 32u};
-            static const std::vector<uint32_t> kTks  = {2u, 4u, 8u};
+            static const std::vector<uint32_t> kTks  = {1u, 2u, 4u, 8u};
             MoeGroupedCase                     c;
             c.num_tokens  = static_cast<uint32_t>(r.range(64u, 160u));
             c.num_experts = r.pick(kEs);
@@ -1110,6 +1123,267 @@ bool prop_moe_grouped_mxf8f4(CudaDevice& dev, CudaStream& st, const Config& cfg)
             return "T=" + std::to_string(c.num_tokens) + " E=" + std::to_string(c.num_experts) +
                    " topk=" + std::to_string(c.topk) + " K=" + std::to_string(c.k_in) +
                    " I=" + std::to_string(c.n_inter) + " zsc=" + std::to_string(c.has_zero_sc ? 1 : 0);
+        });
+}
+
+// =====================================================================================================================
+// Wave 10 Property 5: GDP Conv1D Vec8 0-bit Parity + WY Opt (BF16 Prep + V-Split Scan) vs Rollback
+// =====================================================================================================================
+bool prop_w10_gdp_conv_and_wy_vsplit(CudaDevice& dev, CudaStream& st, const Config& cfg) {
+    struct ConvCase {
+        uint32_t seq0 = 72u;
+        uint32_t seq1 = 64u;
+        uint32_t qd   = 128u;
+        uint32_t kd   = 256u;
+        uint32_t vd   = 128u;
+        bool     init = true;
+        uint64_t seed = 1u;
+    };
+    const bool ok_conv = stator::prop::check<ConvCase>(
+        "nc_w10_gdp_conv_parallel_vec8_0bit_eq_scalar", cfg,
+        [](Rng& r) {
+            static const std::vector<uint32_t> kDims = {64u, 128u, 256u};
+            ConvCase                           c;
+            c.seq0 = static_cast<uint32_t>(r.range(64u, 160u));
+            c.seq1 = r.chance(1, 2) ? static_cast<uint32_t>(r.range(16u, 96u)) : 0u;
+            c.qd   = r.pick(kDims);
+            c.kd   = r.pick(kDims);
+            c.vd   = r.pick(kDims);
+            c.init = r.chance(2, 3);
+            c.seed = r.next_u64();
+            return c;
+        },
+        [&](const ConvCase& c, std::string* why) -> bool {
+            Rng            rng(c.seed);
+            const uint32_t T     = c.seq0 + c.seq1;
+            const uint32_t nseqs = c.seq1 > 0u ? 2u : 1u;
+            const uint32_t C     = c.qd + c.kd + c.vd;
+            const auto     in_h  = rand_bf16(rng, size_t(T) * C, -1.5f, 1.5f);
+            const auto     wq_h  = rand_bf16(rng, size_t(c.qd) * 4u, -0.8f, 0.8f);
+            const auto     wk_h  = rand_bf16(rng, size_t(c.kd) * 4u, -0.8f, 0.8f);
+            const auto     wv_h  = rand_bf16(rng, size_t(c.vd) * 4u, -0.8f, 0.8f);
+            const uint64_t rec_b = nc_prefill_align256(uint64_t(3u) * C * 2u);
+            const uint32_t nrec  = 4u;
+            auto           st_h  = rand_bf16(rng, size_t(nrec) * (rec_b / 2u), -1.0f, 1.0f);
+
+            std::vector<int32_t> cu   = (nseqs == 2u) ? std::vector<int32_t>{0, int32_t(c.seq0), int32_t(T)}
+                                                      : std::vector<int32_t>{0, int32_t(T)};
+            std::vector<int32_t> sin  = (nseqs == 2u) ? std::vector<int32_t>{c.init ? 0 : -1, c.init ? 1 : -1}
+                                                      : std::vector<int32_t>{c.init ? 0 : -1};
+            std::vector<int32_t> tso(T, -1);
+            tso[c.seq0 / 2u] = 2; // mid-chunk snapshot!
+            tso[c.seq0 - 1u] = 0;
+            if (nseqs == 2u) tso[T - 1u] = 1;
+
+            DevBuf din, dwq, dwk, dwv, dcu, dsin, dtso, dst0, dst1, dq0, dk0, dv0, dq1, dk1, dv1;
+            PROP_OK(din.upload(dev, st, in_h));
+            PROP_OK(dwq.upload(dev, st, wq_h));
+            PROP_OK(dwk.upload(dev, st, wk_h));
+            PROP_OK(dwv.upload(dev, st, wv_h));
+            PROP_OK(dcu.upload(dev, st, cu));
+            PROP_OK(dsin.upload(dev, st, sin));
+            PROP_OK(dtso.upload(dev, st, tso));
+            PROP_OK(dst0.upload(dev, st, st_h));
+            PROP_OK(dst1.upload(dev, st, st_h));
+            PROP_OK(dq0.alloc(dev, uint64_t(T) * c.qd * 2u));
+            PROP_OK(dk0.alloc(dev, uint64_t(T) * c.kd * 2u));
+            PROP_OK(dv0.alloc(dev, uint64_t(T) * c.vd * 2u));
+            PROP_OK(dq1.alloc(dev, uint64_t(T) * c.qd * 2u));
+            PROP_OK(dk1.alloc(dev, uint64_t(T) * c.kd * 2u));
+            PROP_OK(dv1.alloc(dev, uint64_t(T) * c.vd * 2u));
+
+            nc_set_gdp_w10_opt_override_for_test(0);
+            const Status s0 = launch_gdp_conv1d_silu_split(st, din.view(), dwq.view(), dwk.view(), dwv.view(),
+                                                           dq0.view(), dk0.view(), dv0.view(),
+                                                           SlotStateView{dst0.view(), rec_b}, dcu.view(), dsin.view(),
+                                                           dtso.view(), T, nseqs, c.qd, c.kd, c.vd, 4u);
+            nc_set_gdp_w10_opt_override_for_test(1);
+            const Status s1 = launch_gdp_conv1d_silu_split(st, din.view(), dwq.view(), dwk.view(), dwv.view(),
+                                                           dq1.view(), dk1.view(), dv1.view(),
+                                                           SlotStateView{dst1.view(), rec_b}, dcu.view(), dsin.view(),
+                                                           dtso.view(), T, nseqs, c.qd, c.kd, c.vd, 4u);
+            nc_set_gdp_w10_opt_override_for_test(-1);
+            PROP_OK(s0);
+            PROP_OK(s1);
+
+            std::vector<uint16_t> hq0, hk0, hv0, hs0, hq1, hk1, hv1, hs1;
+            PROP_OK(dq0.download(st, &hq0, size_t(T) * c.qd));
+            PROP_OK(dk0.download(st, &hk0, size_t(T) * c.kd));
+            PROP_OK(dv0.download(st, &hv0, size_t(T) * c.vd));
+            PROP_OK(dst0.download(st, &hs0, st_h.size()));
+            PROP_OK(dq1.download(st, &hq1, size_t(T) * c.qd));
+            PROP_OK(dk1.download(st, &hk1, size_t(T) * c.kd));
+            PROP_OK(dv1.download(st, &hv1, size_t(T) * c.vd));
+            PROP_OK(dst1.download(st, &hs1, st_h.size()));
+            if (hq0 != hq1 || hk0 != hk1 || hv0 != hv1 || hs0 != hs1) {
+                if (why != nullptr) *why = "conv_parallel_vec8 not 0-bit identical to scalar parallel";
+                return false;
+            }
+            return true;
+        },
+        [](const ConvCase& c) {
+            return "T=" + std::to_string(c.seq0 + c.seq1) + " C=" + std::to_string(c.qd + c.kd + c.vd);
+        });
+
+    // Also verify WY rollback (W10_GDP_OPT=0) and V-split nh in {12 (4-split), 24 (2-split)} pass exact oracle.
+    bool ok_wy = true;
+    for (int mode = 0; mode < 2 && ok_wy; ++mode) {
+        nc_set_gdp_w10_opt_override_for_test(mode);
+        const std::vector<GdpCase> cases = {
+            {{64u}, 12u, 3u, true, false, true, -2.0f, 1.0f, -2.5f, -0.5f, 9101u + uint64_t(mode)},
+            {{96u}, 24u, 3u, true, false, true, -2.0f, 1.0f, -2.5f, -0.5f, 9201u + uint64_t(mode)},
+        };
+        for (const auto& gc : cases) {
+            std::string why;
+            if (!run_gdp_compare(dev, st, gc, &why)) {
+                std::fprintf(stderr, "[UNIT FAIL] W10 GDP WY mode=%d nh=%u: %s\n", mode, gc.num_heads, why.c_str());
+                ok_wy = false;
+                break;
+            }
+        }
+    }
+    nc_set_gdp_w10_opt_override_for_test(-1);
+    return ok_conv && ok_wy;
+}
+
+// =====================================================================================================================
+// Wave 10 Property 6: Tensor Core BF16 m16n8k16 DSA Indexer Scoring (`nc_dsa_idx_scores_mma`) vs Exact Scalar
+// =====================================================================================================================
+bool prop_dsa_idx_scores_mma(CudaDevice& dev, CudaStream& st, const Config& cfg) {
+    struct IdxCase {
+        uint32_t T         = 80u;
+        uint32_t kv_len    = 192u;
+        uint32_t page_tok  = 32u;
+        uint32_t topk      = 32u;
+        uint32_t num_slots = 2u;
+        bool     fp8       = false;
+        bool     bad_pages = false;
+        uint64_t seed      = 1u;
+    };
+    return stator::prop::check<IdxCase>(
+        "nc_w10_dsa_idx_scores_mma_eq_scalar", cfg,
+        [](Rng& r) {
+            static const std::vector<uint32_t> kPtok = {16u, 32u, 64u};
+            IdxCase                            c;
+            c.T         = static_cast<uint32_t>(r.range(64u, 144u));
+            c.kv_len    = static_cast<uint32_t>(r.range(96u, 320u));
+            c.page_tok  = r.pick(kPtok);
+            c.topk      = static_cast<uint32_t>(r.range(16u, 64u));
+            c.num_slots = static_cast<uint32_t>(r.range(1u, 3u));
+            c.fp8       = r.chance(1, 2);
+            c.bad_pages = r.chance(1, 3);
+            c.seed      = r.next_u64();
+            return c;
+        },
+        [&](const IdxCase& c, std::string* why) -> bool {
+            constexpr uint32_t H = 4u;
+            constexpr uint32_t D = 128u;
+            Rng                rng(c.seed);
+            const uint32_t     maxp      = (c.kv_len + c.page_tok - 1u) / c.page_tok;
+            const uint32_t     num_pages = c.num_slots * maxp + 2u;
+            const uint32_t     stride    = std::max<uint32_t>(c.kv_len, c.topk);
+
+            const auto q_h = rand_bf16(rng, size_t(c.T) * H * D, -1.0f, 1.0f);
+            const auto w_h = rand_bf16(rng, size_t(c.T) * H, 0.1f, 1.5f);
+            std::vector<int32_t> pt(size_t(c.num_slots) * maxp, -1);
+            for (uint32_t sl = 0u; sl < c.num_slots; ++sl) {
+                for (uint32_t p = 0u; p < maxp; ++p) {
+                    if (c.bad_pages && ((sl + p) % 5u == 3u)) {
+                        pt[size_t(sl) * maxp + p] = -1;
+                    } else {
+                        pt[size_t(sl) * maxp + p] = static_cast<int32_t>((sl * maxp + p + 1u) % num_pages);
+                    }
+                }
+            }
+            std::vector<int32_t> tslot(c.T), tpos(c.T);
+            for (uint32_t t = 0u; t < c.T; ++t) {
+                if (t % 29u == 7u) {
+                    tslot[t] = -1;
+                    tpos[t]  = -1;
+                } else {
+                    tslot[t] = static_cast<int32_t>((t * c.num_slots) / c.T);
+                    tpos[t]  = static_cast<int32_t>(rng.below(c.kv_len));
+                }
+            }
+
+            const size_t kv_rows = size_t(num_pages) * c.page_tok;
+            DevBuf       dq, dw, dik, diks, dpt, dts, dtp, dsc_ref, dsc_mma, dtk_ref, dtk_mma;
+            PROP_OK(dq.upload(dev, st, q_h));
+            PROP_OK(dw.upload(dev, st, w_h));
+            PROP_OK(dpt.upload(dev, st, pt));
+            PROP_OK(dts.upload(dev, st, tslot));
+            PROP_OK(dtp.upload(dev, st, tpos));
+            if (c.fp8) {
+                std::vector<uint8_t> ik8(kv_rows * D);
+                std::vector<float>   sc(kv_rows);
+                for (size_t i = 0; i < ik8.size(); ++i) {
+                    static constexpr uint8_t kPool[8] = {0x00u, 0x30u, 0x38u, 0x40u, 0x80u, 0xB0u, 0xB8u, 0xC0u};
+                    ik8[i]                            = kPool[rng.below(8u)];
+                }
+                for (size_t i = 0; i < sc.size(); ++i) sc[i] = unif(rng, 0.01f, 0.5f);
+                PROP_OK(dik.upload(dev, st, ik8));
+                PROP_OK(diks.upload(dev, st, sc));
+            } else {
+                const auto ik16 = rand_bf16(rng, kv_rows * D, -1.0f, 1.0f);
+                PROP_OK(dik.upload(dev, st, ik16));
+            }
+            const uint64_t sc_bytes = uint64_t(c.T) * stride * 4u;
+            const uint64_t tk_bytes = uint64_t(c.T) * c.topk * 4u;
+            PROP_OK(dsc_ref.alloc_fill(dev, st, sc_bytes, 0x00));
+            PROP_OK(dsc_mma.alloc_fill(dev, st, sc_bytes, 0x00));
+            PROP_OK(dtk_ref.alloc_fill(dev, st, tk_bytes, 0xFF));
+            PROP_OK(dtk_mma.alloc_fill(dev, st, tk_bytes, 0xFF));
+
+            const float ws = 1.0f / std::sqrt(float(H * D));
+            PROP_OK(nc_dsa_indexer_topk(st, dq.view(), dw.view(), dik.view(), dpt.view(), dts.view(), dtp.view(),
+                                        dsc_ref.view(), stride, dtk_ref.view(), c.T, maxp, c.page_tok, H, D, c.topk, ws,
+                                        c.fp8 ? diks.view() : BufferView{}, /*allow_mma=*/false));
+            nc_set_dsa_idx_mma_override_for_test(1);
+            const Status sm = nc_dsa_indexer_topk(st, dq.view(), dw.view(), dik.view(), dpt.view(), dts.view(),
+                                                  dtp.view(), dsc_mma.view(), stride, dtk_mma.view(), c.T, maxp,
+                                                  c.page_tok, H, D, c.topk, ws, c.fp8 ? diks.view() : BufferView{},
+                                                  /*allow_mma=*/true);
+            nc_set_dsa_idx_mma_override_for_test(-1);
+            PROP_OK(sm);
+
+            std::vector<float> h_ref, h_mma;
+            PROP_OK(dsc_ref.download(st, &h_ref, size_t(c.T) * stride));
+            PROP_OK(dsc_mma.download(st, &h_mma, size_t(c.T) * stride));
+
+            double num = 0.0, den = 0.0;
+            for (uint32_t t = 0u; t < c.T; ++t) {
+                if (tslot[t] < 0 || tpos[t] < 0) continue;
+                const uint32_t L = std::min<uint32_t>(static_cast<uint32_t>(tpos[t]) + 1u, stride);
+                if (L <= c.topk) continue;
+                for (uint32_t j = 0u; j < L; ++j) {
+                    const float r = h_ref[size_t(t) * stride + j];
+                    const float g = h_mma[size_t(t) * stride + j];
+                    if (std::isinf(r) && r < 0.0f) {
+                        if (!(std::isinf(g) && g < 0.0f)) {
+                            if (why != nullptr) *why = "invalid page did not produce -inf";
+                            return false;
+                        }
+                        continue;
+                    }
+                    if (!std::isfinite(g)) {
+                        if (why != nullptr) *why = "non-finite MMA indexer score";
+                        return false;
+                    }
+                    const double d = double(g) - double(r);
+                    num += d * d;
+                    den += double(r) * double(r);
+                }
+            }
+            const double rel_l2 = (den > 0.0) ? std::sqrt(num / den) : std::sqrt(num);
+            if (rel_l2 >= 2e-3) {
+                if (why != nullptr) *why = "MMA indexer score rel_l2=" + std::to_string(rel_l2);
+                return false;
+            }
+            return true;
+        },
+        [](const IdxCase& c) {
+            return "T=" + std::to_string(c.T) + " kv=" + std::to_string(c.kv_len) +
+                   " fp8=" + std::to_string(c.fp8 ? 1 : 0) + " slots=" + std::to_string(c.num_slots);
         });
 }
 
@@ -1145,5 +1419,7 @@ int main(int argc, char** argv) {
     ok      = prop_dsa_mqa_long_ctx(*dev, *st, cfg) && ok;
     ok      = prop_gdp_householder_wy(*dev, *st, cfg) && ok;
     ok      = prop_moe_grouped_mxf8f4(*dev, *st, cfg) && ok;
+    ok      = prop_w10_gdp_conv_and_wy_vsplit(*dev, *st, cfg) && ok;
+    ok      = prop_dsa_idx_scores_mma(*dev, *st, cfg) && ok;
     return ok ? 0 : 1;
 }

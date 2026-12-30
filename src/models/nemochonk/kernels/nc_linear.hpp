@@ -54,6 +54,12 @@ Status launch_nc_int4_quantize_g32(CudaStream& stream, BufferView w_bf16, Buffer
 Status launch_nc_int4_dequant_bf16(CudaStream& stream, BufferView q_int4, BufferView meta_u32, BufferView out_bf16,
                                    uint32_t rows, uint32_t cols);
 
+// Wave 10: Direct INT4-g32 -> per-row OCP E4M3FN (`out_fp8 [rows, cols]` U8, 16 B aligned) + F32 row scale
+// (`out_scale_f32 [rows]`, 4 B aligned) for cuBLASLt FP8 trunk prefill (half the DRAM traffic of BF16 dequant).
+// cols % 32 == 0; q_int4 / out_fp8 16 B aligned, meta_u32 / out_scale_f32 4 B aligned.
+Status launch_nc_int4_dequant_fp8(CudaStream& stream, BufferView q_int4, BufferView meta_u32, BufferView out_fp8,
+                                  BufferView out_scale_f32, uint32_t rows, uint32_t cols);
+
 // ============================================================================
 // 1c. Load-time symmetric 2-bit quantization & MTP draft lm_head screener
 // ============================================================================

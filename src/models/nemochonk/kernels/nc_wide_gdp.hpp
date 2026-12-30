@@ -188,4 +188,9 @@ Status launch_gdp_gated_rmsnorm(CudaStream& stream, BufferView x_bf16, BufferVie
                                 BufferView out_bf16, uint32_t num_tokens, uint32_t num_heads, uint32_t head_dim,
                                 float eps);
 
+// Wave 10 GDP prefill optimization toggle (default ON; `STATOR_NO_NC_W10_GDP_OPT=1` disables vectorized `uint4`
+// `conv_parallel`, BF16-MMA `wy_prep`, and V-row-split `wy_scan`; test override: -1 = env, 0 = off, 1 = on).
+bool nc_gdp_w10_opt_enabled() noexcept;
+void nc_set_gdp_w10_opt_override_for_test(int mode) noexcept;
+
 } // namespace stator::nemochonk

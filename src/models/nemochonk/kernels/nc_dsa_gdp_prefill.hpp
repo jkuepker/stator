@@ -111,4 +111,23 @@ Status nc_gdp_householder_prefill_wy(CudaStream& stream, BufferView q_bf16, Buff
                                      uint32_t num_seqs, uint32_t num_heads, uint32_t num_householder, uint32_t dk,
                                      uint32_t dv, float l2_eps);
 
+// =====================================================================================================================
+// 3. Wave 10: Tensor Core BF16 m16n8k16 DSA Lightning Indexer Scoring (`nc_dsa_idx_scores_mma`)
+//    Tiles 16 query tokens x 64 key positions per CTA (16x less `idx_k_slab` DRAM traffic at 4K/16K+).
+//    Rollback: `STATOR_NO_NC_W10_IDX_MMA=1` (test override: -1 = env, 0 = off, 1 = on).
+// =====================================================================================================================
+inline constexpr bool nc_dsa_idx_scores_mma_supported(uint32_t idx_n_heads, uint32_t idx_head_dim) noexcept {
+    return idx_n_heads == 4u && idx_head_dim == 128u;
+}
+
+bool nc_dsa_idx_mma_enabled() noexcept;
+void nc_set_dsa_idx_mma_override_for_test(int mode) noexcept;
+
+Status nc_dsa_idx_scores_mma(CudaStream& stream, BufferView q_idx_bf16, BufferView w_idx_bf16, BufferView idx_k_slab,
+                             BufferView page_table_i32, BufferView tok_slot_i32, BufferView tok_pos_i32,
+                             BufferView scores_scratch_f32, uint32_t scores_stride, uint32_t num_tokens,
+                             uint32_t max_pages_per_slot, uint32_t page_tokens, uint32_t idx_n_heads,
+                             uint32_t idx_head_dim, uint32_t topk, float weights_scale,
+                             BufferView idx_k_scale_f32 = {});
+
 } // namespace stator::nemochonk

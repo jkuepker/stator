@@ -25,6 +25,7 @@ Status NcStateConfig::validate() const {
         return serr("invalid DSA geometry");
     }
     if (spec_records_per_slot > kNcMtpMaxDepth) return serr("spec_records_per_slot > 3");
+    if (snap_records > 4u) return serr("snap_records > 4");
     return Status::Ok();
 }
 
@@ -230,6 +231,11 @@ int32_t NcStatePool::spec_record(uint32_t slot, uint32_t j) const noexcept {
     return slots_[slot].spec_recs[j];
 }
 
+int32_t NcStatePool::snap_record(uint32_t j) const noexcept {
+    if (j >= cfg_.snap_records) return -1;
+    return static_cast<int32_t>(cfg_.num_slots * (1u + cfg_.spec_records_per_slot) + j);
+}
+
 void NcStatePool::commit_tokens(uint32_t slot, uint32_t new_len) noexcept {
     if (slot >= cfg_.num_slots) return;
     slots_[slot].seq_len     = new_len;
@@ -267,12 +273,26 @@ Status NcStatePool::export_prefix(uint32_t slot, uint32_t prefix_tokens, CudaStr
     if (slot >= cfg_.num_slots || !slots_[slot].active || !slots_[slot].state_valid) {
         return serr("export_prefix: slot inactive or state invalid");
     }
+    if (slots_[slot].seq_len != prefix_tokens) {
+        return serr("export_prefix: slot seq_len must match prefix_tokens for recurrent state snapshot");
+    }
+    return export_prefix_from_record(slot, prefix_tokens, slots_[slot].cur_record, stream, out);
+}
+
+Status NcStatePool::export_prefix_from_record(uint32_t slot, uint32_t prefix_tokens, int32_t gdp_record,
+                                              CudaStream& stream, std::span<uint8_t> out) const {
+    if (slot >= cfg_.num_slots || !slots_[slot].active || !slots_[slot].state_valid) {
+        return serr("export_prefix: slot inactive or state invalid");
+    }
     if (prefix_tokens == 0u || (prefix_tokens % cfg_.page_tokens) != 0u) {
         return serr("export_prefix: prefix_tokens must be a positive multiple of page_tokens");
     }
+    if (gdp_record < 0 || static_cast<uint32_t>(gdp_record) >= cfg_.total_records()) {
+        return serr("export_prefix: gdp_record out of range");
+    }
     const SlotHost& s = slots_[slot];
-    if (s.seq_len != prefix_tokens) {
-        return serr("export_prefix: slot seq_len must match prefix_tokens for recurrent state snapshot");
+    if (s.seq_len < prefix_tokens) {
+        return serr("export_prefix: slot seq_len smaller than prefix_tokens");
     }
     const uint32_t n_pages = prefix_tokens / cfg_.page_tokens;
     if (cfg_.num_dsa_layers > 0u && s.pages.size() < n_pages) {
@@ -285,7 +305,7 @@ Status NcStatePool::export_prefix(uint32_t slot, uint32_t prefix_tokens, CudaStr
     uint64_t       off       = 0u;
     const uint64_t gdp_s_len = cfg_.gdp_state_record_bytes();
     const uint64_t gdp_c_len = cfg_.gdp_conv_record_bytes();
-    const uint32_t cur       = static_cast<uint32_t>(s.cur_record);
+    const uint32_t cur       = static_cast<uint32_t>(gdp_record);
 
     if (gdp_s_len > 0u) {
         Status st = stream.copy_d2h_async(dst + off, gdp_state_.view(uint64_t(cur) * gdp_s_len, gdp_s_len), gdp_s_len);

@@ -375,6 +375,7 @@ void test_state_pool_prefix_snapshot_and_recurrent_cache() {
         sc.page_tokens           = 16u;
         sc.num_pages             = 32u;
         sc.spec_records_per_slot = 3u;
+        sc.snap_records          = 2u;
         sc.kv_fp8                = (fp8_mode == 1);
         sc.num_gdp_layers        = 3u;
         sc.gdp_heads_local       = 2u;
@@ -419,6 +420,16 @@ void test_state_pool_prefix_snapshot_and_recurrent_cache() {
             CHECK(pool->prefix_snapshot_bytes(prefix_tokens + 1u) == 0u);
             pool->commit_tokens(s_src, prefix_tokens + 1u);
             CHECK(!pool->export_prefix(s_src, prefix_tokens, *stream, exported_src).ok());
+
+            // Wave 10: mid-chunk `export_prefix_from_record` allows prefix_tokens < seq_len from a shared snap_record!
+            const int32_t srec = pool->snap_record(0u);
+            CHECK(srec >= 0 && pool->snap_record(1u) == srec + 1 && pool->snap_record(2u) == -1);
+            std::vector<uint8_t> exported_mid(snap_bytes, 0u);
+            CHECK(pool->export_prefix_from_record(s_src, prefix_tokens, pool->current_record(s_src), *stream,
+                                                  exported_mid)
+                      .ok());
+            CHECK(exported_mid == expected);
+            CHECK(!pool->export_prefix_from_record(s_src, prefix_tokens, -1, *stream, exported_mid).ok());
 
             CHECK(pool->acquire_any_slot(&s_dst).ok() && s_dst != s_src);
             pool->accept_spec(s_dst, sc.page_tokens, 3u);  // move s_dst cur_record to spec_recs[1]

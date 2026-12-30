@@ -13,6 +13,7 @@
 //   * `STACK:0 LOCAL:0` across every kernel (all local register arrays indexed strictly by compile-time unrolled indices).
 
 #include "nc_dsa_moe.hpp"
+#include "nc_dsa_gdp_prefill.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -2194,7 +2195,7 @@ Status nc_dsa_indexer_topk(CudaStream& stream, BufferView q_idx_bf16, BufferView
                            BufferView scores_scratch_f32, uint32_t scores_stride, BufferView out_topk_pos_i32,
                            uint32_t num_tokens, uint32_t max_pages_per_slot, uint32_t page_tokens,
                            uint32_t idx_n_heads, uint32_t idx_head_dim, uint32_t topk, float weights_scale,
-                           BufferView idx_k_scale_f32) {
+                           BufferView idx_k_scale_f32, bool allow_mma) {
     constexpr const char* fn  = "nc_dsa_indexer_topk";
     const bool            fp8 = idx_k_scale_f32.valid();
     if (num_tokens == 0u) return Status::Ok();
@@ -2225,25 +2226,34 @@ Status nc_dsa_indexer_topk(CudaStream& stream, BufferView q_idx_bf16, BufferView
         return nc_bad(fn, "alignment (idx_k_slab 16 B BF16 / 8 B FP8, I32/F32 4 B) required");
     }
     const cudaStream_t st = nc_stream(stream);
-    const dim3         grid(num_tokens, static_cast<uint32_t>(jtiles));
-    const auto*        qp = q_idx_bf16.dev_ptr<const uint16_t>();
-    const auto*        wp = w_idx_bf16.dev_ptr<const uint16_t>();
-    const auto*        sc = fp8 ? idx_k_scale_f32.dev_ptr<const float>() : nullptr;
-    const auto*        pt = page_table_i32.dev_ptr<const int32_t>();
     const auto*        ts = tok_slot_i32.dev_ptr<const int32_t>();
     const auto*        tp = tok_pos_i32.dev_ptr<const int32_t>();
-    auto*              so = scores_scratch_f32.dev_ptr<float>();
-    if (fp8) {
-        nc_dsa_idx_scores_kernel<true><<<grid, dim3(kIdxThreads), 0, st>>>(
-            qp, wp, idx_k_slab.dev_ptr<const void>(), sc, pt, ts, tp, so, scores_stride, max_pages_per_slot,
-            page_tokens, idx_n_heads, idx_head_dim, topk, weights_scale, num_pages, num_slots);
+    if (allow_mma && num_tokens >= 64u && nc_dsa_idx_scores_mma_supported(idx_n_heads, idx_head_dim) &&
+        nc_dsa_idx_mma_enabled()) {
+        const Status sm = nc_dsa_idx_scores_mma(stream, q_idx_bf16, w_idx_bf16, idx_k_slab, page_table_i32,
+                                                tok_slot_i32, tok_pos_i32, scores_scratch_f32, scores_stride,
+                                                num_tokens, max_pages_per_slot, page_tokens, idx_n_heads, idx_head_dim,
+                                                topk, weights_scale, idx_k_scale_f32);
+        if (!sm.ok()) return sm;
     } else {
-        nc_dsa_idx_scores_kernel<false><<<grid, dim3(kIdxThreads), 0, st>>>(
-            qp, wp, idx_k_slab.dev_ptr<const void>(), sc, pt, ts, tp, so, scores_stride, max_pages_per_slot,
-            page_tokens, idx_n_heads, idx_head_dim, topk, weights_scale, num_pages, num_slots);
+        const dim3  grid(num_tokens, static_cast<uint32_t>(jtiles));
+        const auto* qp = q_idx_bf16.dev_ptr<const uint16_t>();
+        const auto* wp = w_idx_bf16.dev_ptr<const uint16_t>();
+        const auto* sc = fp8 ? idx_k_scale_f32.dev_ptr<const float>() : nullptr;
+        const auto* pt = page_table_i32.dev_ptr<const int32_t>();
+        auto*       so = scores_scratch_f32.dev_ptr<float>();
+        if (fp8) {
+            nc_dsa_idx_scores_kernel<true><<<grid, dim3(kIdxThreads), 0, st>>>(
+                qp, wp, idx_k_slab.dev_ptr<const void>(), sc, pt, ts, tp, so, scores_stride, max_pages_per_slot,
+                page_tokens, idx_n_heads, idx_head_dim, topk, weights_scale, num_pages, num_slots);
+        } else {
+            nc_dsa_idx_scores_kernel<false><<<grid, dim3(kIdxThreads), 0, st>>>(
+                qp, wp, idx_k_slab.dev_ptr<const void>(), sc, pt, ts, tp, so, scores_stride, max_pages_per_slot,
+                page_tokens, idx_n_heads, idx_head_dim, topk, weights_scale, num_pages, num_slots);
+        }
+        const Status s = nc_cuda(cudaGetLastError(), "nc_dsa_indexer_topk(scores)");
+        if (!s.ok()) return s;
     }
-    const Status s = nc_cuda(cudaGetLastError(), "nc_dsa_indexer_topk(scores)");
-    if (!s.ok()) return s;
     nc_dsa_idx_select_kernel<<<dim3(num_tokens), dim3(kSelThreads), 0, st>>>(
         scores_scratch_f32.dev_ptr<const float>(), ts, tp, out_topk_pos_i32.dev_ptr<int32_t>(), scores_stride, topk,
         num_slots);

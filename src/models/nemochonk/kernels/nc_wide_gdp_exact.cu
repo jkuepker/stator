@@ -22,9 +22,12 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 #include <string>
 
@@ -672,6 +675,92 @@ __global__ void nc_gdp_conv_parallel(const uint16_t* __restrict__ in,
     }
 }
 
+__device__ __forceinline__ uint32_t conv_step_pair(uint2 w_a, uint2 w_b, uint32_t h0, uint32_t h1, uint32_t h2,
+                                                   uint32_t xr) {
+    ConvW wa{bf2f(static_cast<uint16_t>(w_a.x & 0xFFFFu)), bf2f(static_cast<uint16_t>(w_a.x >> 16)),
+             bf2f(static_cast<uint16_t>(w_a.y & 0xFFFFu)), bf2f(static_cast<uint16_t>(w_a.y >> 16))};
+    ConvW wb{bf2f(static_cast<uint16_t>(w_b.x & 0xFFFFu)), bf2f(static_cast<uint16_t>(w_b.x >> 16)),
+             bf2f(static_cast<uint16_t>(w_b.y & 0xFFFFu)), bf2f(static_cast<uint16_t>(w_b.y >> 16))};
+    const uint32_t y0 = conv_step(wa, static_cast<uint16_t>(h0 & 0xFFFFu), static_cast<uint16_t>(h1 & 0xFFFFu),
+                                  static_cast<uint16_t>(h2 & 0xFFFFu), static_cast<uint16_t>(xr & 0xFFFFu));
+    const uint32_t y1 = conv_step(wb, static_cast<uint16_t>(h0 >> 16), static_cast<uint16_t>(h1 >> 16),
+                                  static_cast<uint16_t>(h2 >> 16), static_cast<uint16_t>(xr >> 16));
+    return y0 | (y1 << 16);
+}
+
+// Wave 10 Pass 1 (T >= 64, 16 B aligned dims % 8 == 0): 8 channels / thread with coalesced uint4 loads & stores
+// and hoisted destination pointer (0-bit identical to nc_gdp_conv_parallel; STACK:0 LOCAL:0).
+__launch_bounds__(256)
+__global__ void nc_gdp_conv_parallel_vec8(const uint4* __restrict__ in, const uint2* __restrict__ wq,
+                                          const uint2* __restrict__ wk, const uint2* __restrict__ wv,
+                                          const ConvOut out, const uint4* __restrict__ state, uint64_t rec_v8,
+                                          const int32_t* __restrict__ cu_seqlens, uint32_t num_seqs,
+                                          const int32_t* __restrict__ seq_in, uint32_t qd8, uint32_t kd8,
+                                          uint32_t C8) {
+    const uint32_t c8 = blockIdx.x * 256u + threadIdx.x;
+    if (c8 >= C8) return;
+    int32_t s = 0, t0 = 0, c0 = 0, c1 = 0;
+    if (!locate_conv_chunk(cu_seqlens, num_seqs, blockIdx.y, s, t0, c0, c1)) return;
+
+    uint4 h0 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 h1 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 h2 = make_uint4(0u, 0u, 0u, 0u);
+    if (c0 == t0) {
+        const int32_t rin = seq_in[s];
+        if (rin >= 0) {
+            const uint4* sp = state + uint64_t(rin) * rec_v8;
+            h0              = __ldg(sp + c8);
+            h1              = __ldg(sp + C8 + c8);
+            h2              = __ldg(sp + 2u * C8 + c8);
+        }
+    } else {
+        h0 = __ldg(in + uint64_t(c0 - 3) * C8 + c8);
+        h1 = __ldg(in + uint64_t(c0 - 2) * C8 + c8);
+        h2 = __ldg(in + uint64_t(c0 - 1) * C8 + c8);
+    }
+
+    const uint2* wp = (c8 < qd8) ? (wq + uint64_t(c8) * 8u)
+                                 : ((c8 < qd8 + kd8) ? (wk + uint64_t(c8 - qd8) * 8u)
+                                                     : (wv + uint64_t(c8 - qd8 - kd8) * 8u));
+    const uint2  w0 = __ldg(wp + 0u);
+    const uint2  w1 = __ldg(wp + 1u);
+    const uint2  w2 = __ldg(wp + 2u);
+    const uint2  w3 = __ldg(wp + 3u);
+    const uint2  w4 = __ldg(wp + 4u);
+    const uint2  w5 = __ldg(wp + 5u);
+    const uint2  w6 = __ldg(wp + 6u);
+    const uint2  w7 = __ldg(wp + 7u);
+
+    uint4*   dst_base   = nullptr;
+    uint64_t dst_stride = 0u;
+    if (out.split == 0u) {
+        dst_base   = reinterpret_cast<uint4*>(out.q) + c8;
+        dst_stride = C8;
+    } else if (c8 < qd8) {
+        dst_base   = reinterpret_cast<uint4*>(out.q) + c8;
+        dst_stride = qd8;
+    } else if (c8 < qd8 + kd8) {
+        dst_base   = reinterpret_cast<uint4*>(out.k) + (c8 - qd8);
+        dst_stride = kd8;
+    } else {
+        dst_base   = reinterpret_cast<uint4*>(out.v) + (c8 - qd8 - kd8);
+        dst_stride = out.vd >> 3;
+    }
+
+    for (int32_t t = c0; t < c1; ++t) {
+        const uint4 xr = __ldg(in + uint64_t(t) * C8 + c8);
+        uint4       yo;
+        yo.x                                = conv_step_pair(w0, w1, h0.x, h1.x, h2.x, xr.x);
+        yo.y                                = conv_step_pair(w2, w3, h0.y, h1.y, h2.y, xr.y);
+        yo.z                                = conv_step_pair(w4, w5, h0.z, h1.z, h2.z, xr.z);
+        yo.w                                = conv_step_pair(w6, w7, h0.w, h1.w, h2.w, xr.w);
+        dst_base[uint64_t(t) * dst_stride]  = yo;
+        h0                                  = h1;
+        h1                                  = h2;
+        h2                                  = xr;
+    }
+}
+
 // Pass 2 (T >= 64): persist trailing 3 raw inputs for every tok_out[t] >= 0. Lanes with c >= C stay in the loop
 // to participate in __ballot_sync(kFullMask, ...) while skipping memory traffic.
 __launch_bounds__(256)
@@ -955,9 +1044,28 @@ Status gdp_conv_impl(CudaStream& stream, BufferView in_qkv_bf16, BufferView w_q_
     const uint64_t max_chunks = (uint64_t(num_tokens) + kConvChunk - 1u) / kConvChunk + num_seqs;
     if (num_tokens >= 64u && max_chunks <= kMaxGridY) {
         const uint32_t gy = static_cast<uint32_t>(max_chunks);
+        const bool out_al16 =
+            ((reinterpret_cast<uintptr_t>(out.q) & 15u) == 0u) &&
+            (out.split == 0u || (((reinterpret_cast<uintptr_t>(out.k) & 15u) == 0u) &&
+                                 ((reinterpret_cast<uintptr_t>(out.v) & 15u) == 0u)));
+        const bool use_vec8 = nc_gdp_w10_opt_enabled() && ((C & 7u) == 0u) && ((q_dim & 7u) == 0u) &&
+                              ((k_dim & 7u) == 0u) && ((v_dim & 7u) == 0u) && ((in_qkv_bf16.dev_addr & 15u) == 0u) &&
+                              out_al16 && ((conv_state.base.dev_addr & 15u) == 0u) &&
+                              ((conv_state.stride_bytes & 15u) == 0u) && ((w_q_bf16.dev_addr & 7u) == 0u) &&
+                              ((w_k_bf16.dev_addr & 7u) == 0u) && ((w_v_bf16.dev_addr & 7u) == 0u);
         // Pass 1 never writes state; pass 2 (stream-ordered after it) is the only state writer.
-        nc_gdp_conv_parallel<<<dim3(gc, gy), dim3(256), 0, st>>>(
-            ip, wq, wk, wv, out, static_cast<const uint16_t*>(stp), rec, cu, num_seqs, sin, q_dim, k_dim, C);
+        if (use_vec8) {
+            const uint32_t C8  = C >> 3;
+            const uint32_t gc8 = (C8 + 255u) / 256u;
+            nc_gdp_conv_parallel_vec8<<<dim3(gc8, gy), dim3(256), 0, st>>>(
+                reinterpret_cast<const uint4*>(ip), reinterpret_cast<const uint2*>(wq),
+                reinterpret_cast<const uint2*>(wk), reinterpret_cast<const uint2*>(wv), out,
+                reinterpret_cast<const uint4*>(stp), conv_state.stride_bytes / 16u, cu, num_seqs, sin, q_dim >> 3,
+                k_dim >> 3, C8);
+        } else {
+            nc_gdp_conv_parallel<<<dim3(gc, gy), dim3(256), 0, st>>>(
+                ip, wq, wk, wv, out, static_cast<const uint16_t*>(stp), rec, cu, num_seqs, sin, q_dim, k_dim, C);
+        }
         s = cuda_err(cudaGetLastError(), "launch_gdp_conv1d_silu(parallel)");
         if (!s.ok()) return s;
         nc_gdp_conv_state_update<<<dim3(gc, num_seqs), dim3(256), 0, st>>>(ip, stp, rec, cu, sin, tot, C);
@@ -967,7 +1075,27 @@ Status gdp_conv_impl(CudaStream& stream, BufferView in_qkv_bf16, BufferView w_q_
     return cuda_err(cudaGetLastError(), "launch_gdp_conv1d_silu");
 }
 
+std::atomic<int> g_nc_gdp_w10_opt_override{-1};
+
+bool nc_gdp_w10_opt_env() noexcept {
+    static const bool on = []() {
+        const char* e = std::getenv("STATOR_NO_NC_W10_GDP_OPT");
+        return !(e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0);
+    }();
+    return on;
+}
+
 } // namespace
+
+bool nc_gdp_w10_opt_enabled() noexcept {
+    const int ov = g_nc_gdp_w10_opt_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    return nc_gdp_w10_opt_env();
+}
+
+void nc_set_gdp_w10_opt_override_for_test(int mode) noexcept {
+    g_nc_gdp_w10_opt_override.store(mode < 0 ? -1 : (mode != 0 ? 1 : 0), std::memory_order_relaxed);
+}
 
 // =====================================================================================================================
 // 1. Wide residual launchers

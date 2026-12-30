@@ -62,13 +62,28 @@ inline constexpr uint64_t nc_mxfp4_moe_grouped_max_tiles(uint64_t pairs, uint32_
 }
 
 // Exact workspace of `nc_mxfp4_moe_forward_grouped`, every region 256 B aligned:
-//   inter BF16 [P, n_inter] | part BF16 [P, k_in] | sorted U32 [P] | pair_pos U32 [P] |
-//   cnt U32 [E] | offs U32 [E + 1] | scal U32 [4] | tiles uint2 [max_tiles]
+//   BF16 path: inter BF16 [P, n_inter] | part BF16 [P, k_in] | sorted U32 [P] | pair_pos U32 [P] |
+//              cnt U32 [E] | offs U32 [E + 1] | scal U32 [4] | tiles uint2 [max_tiles]
+//   Wave 10 E4M3+UE8M0 path (reuses the first region):
+//              inter_e4m3 U8 [P, n_inter] | inter_ue8m0 U8 [P, n_inter/32] | x_e4m3 U8 [T, k_in] |
+//              x_ue8m0 U8 [T, k_in/32]
+// Sized to max(bf16_inter, e4m3_inter_plus_x) so toggling `STATOR_NO_NC_W10_MOE_E4M3_INTER=1` needs no realloc.
+inline constexpr uint64_t nc_mxfp4_moe_grouped_e4m3_inter_bytes(uint32_t num_tokens, uint32_t topk,
+                                                                uint32_t n_inter_local, uint32_t k_in) noexcept {
+    const uint64_t T = uint64_t(num_tokens);
+    const uint64_t P = T * topk;
+    return nc_moe_align256(P * n_inter_local) + nc_moe_align256(P * (n_inter_local / 32u)) +
+           nc_moe_align256(T * k_in) + nc_moe_align256(T * (k_in / 32u));
+}
+
 inline constexpr uint64_t nc_mxfp4_moe_grouped_workspace_bytes(uint32_t num_tokens, uint32_t topk,
                                                                uint32_t n_inter_local, uint32_t k_in,
                                                                uint32_t num_experts) noexcept {
-    const uint64_t P = uint64_t(num_tokens) * topk;
-    return nc_moe_align256(P * n_inter_local * 2u) + nc_moe_align256(P * k_in * 2u) + 2u * nc_moe_align256(P * 4u) +
+    const uint64_t P         = uint64_t(num_tokens) * topk;
+    const uint64_t bf16_blk  = nc_moe_align256(P * n_inter_local * 2u);
+    const uint64_t e4m3_blk  = nc_mxfp4_moe_grouped_e4m3_inter_bytes(num_tokens, topk, n_inter_local, k_in);
+    const uint64_t inter_blk = (bf16_blk >= e4m3_blk) ? bf16_blk : e4m3_blk;
+    return inter_blk + nc_moe_align256(P * k_in * 2u) + 2u * nc_moe_align256(P * 4u) +
            nc_moe_align256(uint64_t(num_experts) * 4u) + nc_moe_align256((uint64_t(num_experts) + 1u) * 4u) +
            nc_moe_align256(16u) + nc_moe_align256(nc_mxfp4_moe_grouped_max_tiles(P, num_experts) * 8u);
 }
@@ -117,6 +132,10 @@ void nc_set_moe_dedup_override_for_test(int mode) noexcept;
 bool nc_moe_mxf8f4_enabled() noexcept;
 void nc_set_moe_mxf8f4_override_for_test(int mode) noexcept;
 bool nc_moe_mxf8f4_device_supported() noexcept;
+// Wave 10: pre-quantized E4M3+UE8M0 `moe_z` + Stage-1 direct E4M3+UE8M0 `inter` output (default ON when mxf8f4 is
+// active; rollback `STATOR_NO_NC_W10_MOE_E4M3_INTER=1` restores BF16 `inter` + on-the-fly quantization).
+bool nc_moe_e4m3_inter_enabled() noexcept;
+void nc_set_moe_e4m3_inter_override_for_test(int mode) noexcept;
 bool nc_moe_sparse_w2_enabled() noexcept;
 void nc_set_moe_sparse_w2_override_for_test(int mode) noexcept;
 // Opt-in 4-wide activation-group skip inside Stage-2 W2 (default OFF; 32-wide skip stays default ON; both 0-bit
@@ -221,7 +240,7 @@ Status nc_dsa_indexer_topk(CudaStream& stream, BufferView q_idx_bf16, BufferView
                            BufferView scores_scratch_f32, uint32_t scores_stride, BufferView out_topk_pos_i32,
                            uint32_t num_tokens, uint32_t max_pages_per_slot, uint32_t page_tokens,
                            uint32_t idx_n_heads, uint32_t idx_head_dim, uint32_t topk, float weights_scale,
-                           BufferView idx_k_scale_f32 = {});
+                           BufferView idx_k_scale_f32 = {}, bool allow_mma = false);
 
 // Sparse / dense BF16 MQA (NoPE). q_bf16 [T, num_q_heads_local * kv_head_dim] BF16.
 // Exact dense over `[0, tok_pos[t]]` if `!topk_pos_i32.valid()` or `tok_pos[t] + 1 <= topk`; else sparse gather of

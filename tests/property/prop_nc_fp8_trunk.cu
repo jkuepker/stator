@@ -14,6 +14,7 @@
 
 #include "models/nemochonk/kernels/nc_dsa_moe.hpp"
 #include "models/nemochonk/kernels/nc_fp8_trunk_mma.hpp"
+#include "models/nemochonk/kernels/nc_gemm_lt.hpp"
 #include "models/nemochonk/kernels/nc_linear.hpp"
 
 #include "stator/cuda_ctx.hpp"
@@ -446,6 +447,126 @@ bool run_nan_row(CudaDevice& dev, CudaStream& st) {
     return true;
 }
 
+// Wave 10: Randomized property test for `launch_nc_int4_dequant_fp8` (both K <= 4096 single-pass register path and
+// K > 4096 multi-group path) + `nc_fp8_gemm_lt` (OUTER_VEC_32F cuBLASLt FP8 trunk prefill, strided ldc >= N).
+bool run_wave10_cublas_fp8_trunk_prop(CudaDevice& dev, CudaStream& st, uint64_t seed, uint32_t M, uint32_t N,
+                                      uint32_t K, uint32_t ldc) {
+    Rng                   rng(seed);
+    std::vector<uint16_t> hx(size_t(M) * K), hw(size_t(N) * K);
+    for (auto& v : hx) v = f2bf(unif(rng, -1.5f, 1.5f));
+    for (auto& v : hw) v = f2bf(unif(rng, -1.2f, 1.2f));
+    // Force row 0 to all-zero to test zero-scale stability.
+    if (N >= 16u) {
+        for (uint32_t k = 0u; k < K; ++k) hw[k] = 0u;
+    }
+
+    Dev dx, dw_bf, dw_q4, dw_meta, dw_bf_deq, dw_fp8, dw_sc, dx_fp8, dx_sc, dout_fp8, dout_bf, dlt_ws;
+    const uint64_t ng = (uint64_t(N) * K) / kNcInt4GroupSize;
+    if (!dx.upload(dev, st, hx) || !dw_bf.upload(dev, st, hw) || !dw_q4.alloc(dev, uint64_t(N) * K / 2u) ||
+        !dw_meta.alloc(dev, ng * 4u) || !dw_bf_deq.alloc(dev, uint64_t(N) * K * 2u) ||
+        !dw_fp8.alloc(dev, uint64_t(N) * K) || !dw_sc.alloc(dev, uint64_t(N) * 4u) ||
+        !dx_fp8.alloc(dev, uint64_t(M) * K) || !dx_sc.alloc(dev, uint64_t(M) * 4u) ||
+        !dout_fp8.alloc(dev, uint64_t(M) * ldc * 2u) || !dout_bf.alloc(dev, uint64_t(M) * ldc * 2u) ||
+        !dlt_ws.alloc(dev, 8ull << 20)) {
+        return false;
+    }
+
+    if (!launch_nc_int4_quantize_g32(st, dw_bf.view(), dw_q4.view(), dw_meta.view(), N, K).ok() ||
+        !launch_nc_int4_dequant_bf16(st, dw_q4.view(), dw_meta.view(), dw_bf_deq.view(), N, K).ok() ||
+        !launch_nc_int4_dequant_fp8(st, dw_q4.view(), dw_meta.view(), dw_fp8.view(), dw_sc.view(), N, K).ok() ||
+        !launch_nc_fp8_quantize_rows(st, dx.view(), dx_fp8.view(), dx_sc.view(), M, K).ok()) {
+        return false;
+    }
+
+    // 1. Verify `launch_nc_int4_dequant_fp8` against `launch_nc_int4_dequant_bf16` + `launch_nc_fp8_quantize_rows`!
+    Dev dw_fp8_ref, dw_sc_ref;
+    if (!dw_fp8_ref.alloc(dev, uint64_t(N) * K) || !dw_sc_ref.alloc(dev, uint64_t(N) * 4u) ||
+        !launch_nc_fp8_quantize_rows(st, dw_bf_deq.view(), dw_fp8_ref.view(), dw_sc_ref.view(), N, K).ok()) {
+        return false;
+    }
+    std::vector<uint8_t> hq_got(size_t(N) * K), hq_ref(size_t(N) * K);
+    std::vector<float>   hs_got(N), hs_ref(N);
+    if (!st.copy_d2h_async(hq_got.data(), dw_fp8.view(), hq_got.size()).ok() ||
+        !st.copy_d2h_async(hq_ref.data(), dw_fp8_ref.view(), hq_ref.size()).ok() ||
+        !st.copy_d2h_async(hs_got.data(), dw_sc.view(), hs_got.size() * 4u).ok() ||
+        !st.copy_d2h_async(hs_ref.data(), dw_sc_ref.view(), hs_ref.size() * 4u).ok() || !st.synchronize().ok()) {
+        return false;
+    }
+    double deq_num = 0.0, deq_den = 0.0;
+    for (uint32_t r = 0u; r < N; ++r) {
+        if (!std::isfinite(hs_got[r])) return false;
+        if (r == 0u && N >= 16u && hs_got[r] != 0.0f) return false;
+        for (uint32_t k = 0u; k < K; ++k) {
+            const double vg = double(e4m3_decode(hq_got[size_t(r) * K + k])) * double(hs_got[r]);
+            const double vr = double(e4m3_decode(hq_ref[size_t(r) * K + k])) * double(hs_ref[r]);
+            const double d  = vg - vr;
+            deq_num += d * d;
+            deq_den += vr * vr;
+        }
+    }
+    const double deq_rel = (deq_den > 0.0) ? std::sqrt(deq_num / deq_den) : std::sqrt(deq_num);
+    // `nc_int4_dequant_fp8` computes exact FP32 `(q - zp) * scale * inv_row` -> E4M3 (no BF16 double-rounding),
+    // which can flip ~15% of E4M3 boundary ties vs `dequant_bf16 -> fp8_quantize_rows` (~1.1-1.5% rel_l2).
+    if (deq_rel >= 2.5e-2) {
+        std::fprintf(stderr, "FAIL launch_nc_int4_dequant_fp8 rel_l2=%.6f (N=%u K=%u)\n", deq_rel, N, K);
+        return false;
+    }
+
+    // 2. Verify `nc_fp8_gemm_lt` (OUTER_VEC_32F) vs `nc_bf16_gemm_lt` when cuBLASLt >= 12.9 supports it.
+    NcGemmLtArgs bf_a{};
+    bf_a.a_bf16    = dx.view();
+    bf_a.b_bf16    = dw_bf_deq.view();
+    bf_a.c_out     = dout_bf.view();
+    bf_a.workspace = dlt_ws.view();
+    bf_a.m         = M;
+    bf_a.n         = N;
+    bf_a.k         = K;
+    bf_a.ldc       = ldc;
+    if (!nc_bf16_gemm_lt(dev, st, bf_a).ok()) return false;
+
+    NcFp8GemmLtArgs fp8_a{};
+    fp8_a.a_fp8       = dx_fp8.view();
+    fp8_a.a_scale_f32 = dx_sc.view();
+    fp8_a.b_fp8       = dw_fp8.view();
+    fp8_a.b_scale_f32 = dw_sc.view();
+    fp8_a.c_out       = dout_fp8.view();
+    fp8_a.workspace   = dlt_ws.view();
+    fp8_a.m           = M;
+    fp8_a.n           = N;
+    fp8_a.k           = K;
+    fp8_a.ldc         = ldc;
+    const Status sf   = nc_fp8_gemm_lt(dev, st, fp8_a);
+    if (sf.code == ErrorCode::Unsupported) return true; // toolkit < 12.9 or shape unsupported
+    if (!sf.ok()) {
+        std::fprintf(stderr, "FAIL nc_fp8_gemm_lt: %s\n", sf.message.c_str());
+        return false;
+    }
+
+    std::vector<uint16_t> y_bf(size_t(M) * ldc), y_fp8(size_t(M) * ldc);
+    if (!st.copy_d2h_async(y_bf.data(), dout_bf.view(), y_bf.size() * 2u).ok() ||
+        !st.copy_d2h_async(y_fp8.data(), dout_fp8.view(), y_fp8.size() * 2u).ok() || !st.synchronize().ok()) {
+        return false;
+    }
+    double num = 0.0, den = 0.0;
+    for (uint32_t m = 0u; m < M; ++m) {
+        for (uint32_t n = 0u; n < N; ++n) {
+            const float g = bf2f(y_fp8[size_t(m) * ldc + n]);
+            const float r = bf2f(y_bf[size_t(m) * ldc + n]);
+            if (!std::isfinite(g)) return false;
+            if (n == 0u && N >= 16u && g != 0.0f) return false;
+            const double d = double(g) - double(r);
+            num += d * d;
+            den += double(r) * double(r);
+        }
+    }
+    const double rel = (den > 0.0) ? std::sqrt(num / den) : std::sqrt(num);
+    if (rel >= 6e-2) {
+        std::fprintf(stderr, "FAIL nc_fp8_gemm_lt vs bf16 rel_l2=%.6f (M=%u N=%u K=%u ldc=%u)\n", rel, M, N, K, ldc);
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -491,6 +612,21 @@ int main(int argc, char** argv) {
         if (!run_wave9_gemv_props(*dev, *st, rng.next_u64())) {
             std::fprintf(stderr, "FAIL wave9_gemv trial=%u base_seed=%llu\n", t,
                          static_cast<unsigned long long>(cfg.seed));
+            ok = false;
+        }
+    }
+    // Wave 10: Test INT4->FP8 dequant + cuBLASLt FP8 trunk GEMM across K <= 4096 (register path) and K = 6144
+    // (multi-group L1 path), plus strided ldc > N.
+    const uint32_t w10_ms[] = {32u, 128u, 256u};
+    const uint32_t w10_ns[] = {64u, 128u, 256u};
+    const uint32_t w10_ks[] = {256u, 1024u, 6144u};
+    for (uint32_t i = 0u; i < 6u; ++i) {
+        const uint32_t M   = w10_ms[i % 3u];
+        const uint32_t N   = w10_ns[(i / 2u) % 3u];
+        const uint32_t K   = w10_ks[i % 3u];
+        const uint32_t ldc = (i & 1u) ? (N + 64u) : N;
+        if (!run_wave10_cublas_fp8_trunk_prop(*dev, *st, rng.next_u64(), M, N, K, ldc)) {
+            std::fprintf(stderr, "FAIL wave10 cuBLASLt FP8 trunk case=%u M=%u N=%u K=%u ldc=%u\n", i, M, N, K, ldc);
             ok = false;
         }
     }

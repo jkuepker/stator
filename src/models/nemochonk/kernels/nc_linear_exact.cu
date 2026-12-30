@@ -360,6 +360,153 @@ __global__ void nc_int4_dequant_bf16(const uint4* __restrict__ q, const uint32_t
     }
 }
 
+__device__ __forceinline__ void nc_int4_u32_minmax(uint32_t w, uint32_t& lo, uint32_t& hi) {
+#pragma unroll
+    for (uint32_t s = 0u; s < 32u; s += 4u) {
+        const uint32_t v = (w >> s) & 0xFu;
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+    }
+}
+
+__device__ __forceinline__ uint2 nc_int4_u32_to_fp8x8(uint32_t word, float zp_f, float eff_s) {
+    const float f0 = __fmul_rn(__fsub_rn(static_cast<float>((word >> 0) & 0xFu), zp_f), eff_s);
+    const float f1 = __fmul_rn(__fsub_rn(static_cast<float>((word >> 4) & 0xFu), zp_f), eff_s);
+    const float f2 = __fmul_rn(__fsub_rn(static_cast<float>((word >> 8) & 0xFu), zp_f), eff_s);
+    const float f3 = __fmul_rn(__fsub_rn(static_cast<float>((word >> 12) & 0xFu), zp_f), eff_s);
+    const float f4 = __fmul_rn(__fsub_rn(static_cast<float>((word >> 16) & 0xFu), zp_f), eff_s);
+    const float f5 = __fmul_rn(__fsub_rn(static_cast<float>((word >> 20) & 0xFu), zp_f), eff_s);
+    const float f6 = __fmul_rn(__fsub_rn(static_cast<float>((word >> 24) & 0xFu), zp_f), eff_s);
+    const float f7 = __fmul_rn(__fsub_rn(static_cast<float>((word >> 28) & 0xFu), zp_f), eff_s);
+    return make_uint2(nc_pack_fp8x4(f0, f1, f2, f3), nc_pack_fp8x4(f4, f5, f6, f7));
+}
+
+// Wave 10: One 128-thread CTA per output row; for cols <= 4096 (ng <= 128) holds each group's (uint4, meta) in 5
+// registers across the block amax reduction -> single global read of q_int4/meta, coalesced 32 B E4M3 writes.
+constexpr uint32_t kInt4Fp8Threads = 128u;
+constexpr uint32_t kInt4Fp8Warps   = kInt4Fp8Threads / kWarp;
+
+__launch_bounds__(kInt4Fp8Threads, 4)
+__global__ void nc_int4_dequant_fp8(const uint4* __restrict__ q, const uint32_t* __restrict__ meta,
+                                    uint4* __restrict__ out_fp8, float* __restrict__ out_scale, uint32_t ng) {
+    __shared__ float s_max[kInt4Fp8Warps];
+    __shared__ int   s_bad[kInt4Fp8Warps];
+
+    const uint32_t row  = blockIdx.x;
+    const uint32_t tid  = threadIdx.x;
+    const uint64_t r0   = uint64_t(row) * ng;
+    const uint4*   qr   = q + r0;
+    const uint32_t* mr  = meta + r0;
+    uint4*         outr = out_fp8 + r0 * 2u;
+
+    float amax = 0.0f;
+    int   bad  = 0;
+
+    uint4    u0 = make_uint4(0u, 0u, 0u, 0u);
+    uint32_t m0 = 0u;
+    if (ng <= kInt4Fp8Threads) {
+        if (tid < ng) {
+            u0                = qr[tid];
+            m0                = mr[tid];
+            const float scale = __uint_as_float((m0 & 0xFFFFu) << 16);
+            if (!isfinite(scale)) {
+                bad = 1;
+            } else if (scale != 0.0f) {
+                uint32_t lo = 15u, hi = 0u;
+                nc_int4_u32_minmax(u0.x, lo, hi);
+                nc_int4_u32_minmax(u0.y, lo, hi);
+                nc_int4_u32_minmax(u0.z, lo, hi);
+                nc_int4_u32_minmax(u0.w, lo, hi);
+                const uint32_t zp   = (m0 >> 16) & 0xFu;
+                const uint32_t d_hi = (hi > zp) ? (hi - zp) : (zp - hi);
+                const uint32_t d_lo = (lo > zp) ? (lo - zp) : (zp - lo);
+                const uint32_t dmax = (d_hi > d_lo) ? d_hi : d_lo;
+                amax                = fmaxf(amax, __fmul_rn(static_cast<float>(dmax), fabsf(scale)));
+            }
+        }
+    } else {
+        for (uint32_t g = tid; g < ng; g += kInt4Fp8Threads) {
+            const uint4    u     = qr[g];
+            const uint32_t m     = mr[g];
+            const float    scale = __uint_as_float((m & 0xFFFFu) << 16);
+            if (!isfinite(scale)) {
+                bad = 1;
+            } else if (scale != 0.0f) {
+                uint32_t lo = 15u, hi = 0u;
+                nc_int4_u32_minmax(u.x, lo, hi);
+                nc_int4_u32_minmax(u.y, lo, hi);
+                nc_int4_u32_minmax(u.z, lo, hi);
+                nc_int4_u32_minmax(u.w, lo, hi);
+                const uint32_t zp   = (m >> 16) & 0xFu;
+                const uint32_t d_hi = (hi > zp) ? (hi - zp) : (zp - hi);
+                const uint32_t d_lo = (lo > zp) ? (lo - zp) : (zp - lo);
+                const uint32_t dmax = (d_hi > d_lo) ? d_hi : d_lo;
+                amax                = fmaxf(amax, __fmul_rn(static_cast<float>(dmax), fabsf(scale)));
+            }
+        }
+    }
+
+#pragma unroll
+    for (uint32_t off = 16u; off >= 1u; off >>= 1u) {
+        amax = fmaxf(amax, nc_xor_f(amax, off));
+        bad |= __shfl_xor_sync(kFullMask, bad, off);
+    }
+    if (nc_lane() == 0u) {
+        s_max[tid >> 5] = amax;
+        s_bad[tid >> 5] = bad;
+    }
+    __syncthreads();
+    amax = s_max[0];
+    bad  = s_bad[0];
+#pragma unroll
+    for (uint32_t w = 1u; w < kInt4Fp8Warps; ++w) {
+        amax = fmaxf(amax, s_max[w]);
+        bad |= s_bad[w];
+    }
+
+    const bool  ok      = (bad == 0) && (amax > 0.0f) && (amax <= 3.4028234663852886e38f);
+    const float inv_row = ok ? __fdiv_rn(448.0f, amax) : 0.0f;
+    if (tid == 0u) out_scale[row] = ok ? __fdiv_rn(amax, 448.0f) : 0.0f;
+
+    if (ng <= kInt4Fp8Threads) {
+        if (tid < ng) {
+            if (!ok) {
+                outr[2u * tid + 0u] = make_uint4(0u, 0u, 0u, 0u);
+                outr[2u * tid + 1u] = make_uint4(0u, 0u, 0u, 0u);
+            } else {
+                const float scale = __uint_as_float((m0 & 0xFFFFu) << 16);
+                const float zp_f  = static_cast<float>((m0 >> 16) & 0xFu);
+                const float eff_s = __fmul_rn(scale, inv_row);
+                const uint2 a     = nc_int4_u32_to_fp8x8(u0.x, zp_f, eff_s);
+                const uint2 b     = nc_int4_u32_to_fp8x8(u0.y, zp_f, eff_s);
+                const uint2 c     = nc_int4_u32_to_fp8x8(u0.z, zp_f, eff_s);
+                const uint2 d     = nc_int4_u32_to_fp8x8(u0.w, zp_f, eff_s);
+                outr[2u * tid + 0u] = make_uint4(a.x, a.y, b.x, b.y);
+                outr[2u * tid + 1u] = make_uint4(c.x, c.y, d.x, d.y);
+            }
+        }
+    } else {
+        for (uint32_t g = tid; g < ng; g += kInt4Fp8Threads) {
+            if (!ok) {
+                outr[2u * g + 0u] = make_uint4(0u, 0u, 0u, 0u);
+                outr[2u * g + 1u] = make_uint4(0u, 0u, 0u, 0u);
+            } else {
+                const uint4    u     = qr[g];
+                const uint32_t m     = mr[g];
+                const float    scale = __uint_as_float((m & 0xFFFFu) << 16);
+                const float    zp_f  = static_cast<float>((m >> 16) & 0xFu);
+                const float    eff_s = __fmul_rn(scale, inv_row);
+                const uint2    a     = nc_int4_u32_to_fp8x8(u.x, zp_f, eff_s);
+                const uint2    b     = nc_int4_u32_to_fp8x8(u.y, zp_f, eff_s);
+                const uint2    c     = nc_int4_u32_to_fp8x8(u.z, zp_f, eff_s);
+                const uint2    d     = nc_int4_u32_to_fp8x8(u.w, zp_f, eff_s);
+                outr[2u * g + 0u]    = make_uint4(a.x, a.y, b.x, b.y);
+                outr[2u * g + 1u]    = make_uint4(c.x, c.y, d.x, d.y);
+            }
+        }
+    }
+}
+
 // =====================================================================================================================
 // 2. Grouped multi-segment decode GEMV (M <= 16, 0-bit rows-exact).
 //    Block = 8 warps of ONE segment. A row is owned by a group of L = seg.lpr lanes (L in {8, 16, 32}, a function
@@ -2623,6 +2770,28 @@ Status launch_nc_int4_dequant_bf16(CudaStream& stream, BufferView q_int4, Buffer
     const uint32_t gx = static_cast<uint32_t>(std::min<uint64_t>((groups + kQThreads - 1u) / kQThreads, 16384u));
     nc_int4_dequant_bf16<<<dim3(gx), dim3(kQThreads), 0, nc_stream(stream)>>>(
         q_int4.dev_ptr<const uint4>(), meta_u32.dev_ptr<const uint32_t>(), out_bf16.dev_ptr<uint4>(), groups);
+    return nc_cuda(cudaGetLastError(), fn);
+}
+
+Status launch_nc_int4_dequant_fp8(CudaStream& stream, BufferView q_int4, BufferView meta_u32, BufferView out_fp8,
+                                  BufferView out_scale_f32, uint32_t rows, uint32_t cols) {
+    constexpr const char* fn = "launch_nc_int4_dequant_fp8";
+    if (rows == 0u || cols == 0u) return Status::Ok();
+    if (cols % kNcInt4GroupSize != 0u) return nc_bad(fn, "cols must be a multiple of 32");
+    if (rows > kMaxGridX) return nc_bad(fn, "rows too large");
+    const uint64_t n      = uint64_t(rows) * cols;
+    const uint64_t groups = n / kNcInt4GroupSize;
+    if (!nc_holds(q_int4, n / 2u) || !nc_holds(meta_u32, groups * 4u) || !nc_holds(out_fp8, n) ||
+        !nc_holds(out_scale_f32, uint64_t(rows) * 4u)) {
+        return nc_bad(fn, "views too small");
+    }
+    if (!nc_aligned(q_int4, 16u) || !nc_aligned(out_fp8, 16u) || !nc_aligned(meta_u32, 4u) ||
+        !nc_aligned(out_scale_f32, 4u)) {
+        return nc_bad(fn, "alignment (q / out_fp8 16 B, meta / out_scale 4 B) required");
+    }
+    nc_int4_dequant_fp8<<<dim3(rows), dim3(kInt4Fp8Threads), 0, nc_stream(stream)>>>(
+        q_int4.dev_ptr<const uint4>(), meta_u32.dev_ptr<const uint32_t>(), out_fp8.dev_ptr<uint4>(),
+        out_scale_f32.dev_ptr<float>(), cols / kNcInt4GroupSize);
     return nc_cuda(cudaGetLastError(), fn);
 }
 

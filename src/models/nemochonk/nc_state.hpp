@@ -25,6 +25,7 @@ struct NcStateConfig {
     uint32_t num_pages             = 0;  // > 0: explicit physical pages
     uint64_t kv_budget_bytes       = 0;  // > 0 when num_pages == 0
     uint32_t spec_records_per_slot = 0;  // mtp_depth (0 when MTP off; 1..3 when MTP on)
+    uint32_t snap_records          = 0;  // shared mid-chunk prefix snapshot records (0..2; avoids splitting 4K chunks)
     bool     kv_fp8                = false;
 
     // Geometry (TP-local for GDP, replicated for DSA MQA)
@@ -41,7 +42,7 @@ struct NcStateConfig {
 
     uint32_t max_pages_per_slot() const noexcept { return (max_model_len + page_tokens - 1u) / page_tokens; }
     uint32_t conv_history() const noexcept { return gdp_conv_kernel > 0u ? gdp_conv_kernel - 1u : 0u; }
-    uint32_t total_records() const noexcept { return num_slots * (1u + spec_records_per_slot); }
+    uint32_t total_records() const noexcept { return num_slots * (1u + spec_records_per_slot) + snap_records; }
 
     uint64_t gdp_state_layer_bytes() const noexcept {
         return nc_align256(uint64_t(gdp_heads_local) * kGdpVHeadDim * kGdpQkHeadDim * 4u);
@@ -128,6 +129,7 @@ public:
     int32_t state_in_record(uint32_t slot) const noexcept;
     int32_t current_record(uint32_t slot) const noexcept;
     int32_t spec_record(uint32_t slot, uint32_t j) const noexcept;
+    int32_t snap_record(uint32_t j) const noexcept;
     void    commit_tokens(uint32_t slot, uint32_t new_len) noexcept;
     void    truncate(uint32_t slot, uint32_t new_len) noexcept;
     void    accept_spec(uint32_t slot, uint32_t new_len, uint32_t accepted_rows) noexcept;
@@ -135,6 +137,8 @@ public:
     // Page-aligned prefix snapshot export / import (GDP recurrent state + GDP conv history + paged DSA KV/IK slabs)
     uint64_t prefix_snapshot_bytes(uint32_t prefix_tokens) const noexcept;
     Status   export_prefix(uint32_t slot, uint32_t prefix_tokens, CudaStream& stream, std::span<uint8_t> out) const;
+    Status   export_prefix_from_record(uint32_t slot, uint32_t prefix_tokens, int32_t gdp_record, CudaStream& stream,
+                                       std::span<uint8_t> out) const;
     Status   import_prefix(uint32_t slot, uint32_t prefix_tokens, CudaStream& stream, std::span<const uint8_t> data);
 
     // Kernel views
