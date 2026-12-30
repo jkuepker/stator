@@ -8,6 +8,7 @@
 #include "nc_config.hpp"
 #include "nc_constants.hpp"
 #include "nc_policy.hpp"
+#include "nc_sampled_verify.hpp"
 #include "nc_state.hpp"
 #include "nc_weights.hpp"
 
@@ -407,7 +408,8 @@ uint32_t stride_bucket(uint32_t max_ctx, uint32_t max_stride, uint16_t* out_buck
     return s;
 }
 
-int32_t sample_host_row(const float* logits, uint32_t V, const SamplingParams& sp, uint64_t* rng_state) {
+int32_t sample_host_row(const float* logits, uint32_t V, const SamplingParams& sp, bool keyed, uint64_t* rng_state,
+                        uint64_t pos, NcDistScratch& scratch) {
     // Greedy (temperature <= 0): exact FP32 argmax (lowest id on ties), honoring optional logit_bias.
     if (sp.temperature <= 0.0f) {
         std::vector<float> buf;
@@ -431,12 +433,9 @@ int32_t sample_host_row(const float* logits, uint32_t V, const SamplingParams& s
         return best_id;
     }
 
-    // T > 0: delegate directly to armature's canonical target distribution & sampler so single-token decode and
-    // speculative rejection sampling (`spec_reject_step`) share the exact same stationary distribution.
-    const armature::cache::SparseDist dist =
-        armature::cache::build_target_dist(std::span<const float>(logits, V), sp, /*zero_top_p_keeps_one=*/true);
-    const int32_t sampled = armature::cache::sample_dist(dist, rng_state);
-    return sampled >= 0 ? sampled : 0;
+    // T > 0: armature's canonical target distribution, so single-token decode and speculative verification share
+    // the exact same stationary distribution. `pos` keys the draw under STATOR_SPEC_GUMBEL_KEYED.
+    return nc_sample_target(std::span<const float>(logits, V), sp, keyed, rng_state, pos, scratch);
 }
 
 bool is_stop_token(int32_t tok, const SamplingParams& sp) noexcept {
@@ -477,6 +476,8 @@ struct NemoChonkEngine::Impl {
     uint32_t         tp_size       = 1;
     NcTrunkQuantMode trunk_quant   = NcTrunkQuantMode::E32;
     bool             graphs_on          = false;
+    bool             gumbel_keyed_on    = false;  // STATOR_SPEC_GUMBEL_KEYED (default off)
+    NcDistScratch    dist_scratch;                // T > 0 host sampling buffers (guarded by exec_mu)
     bool             mtp_graph_on       = false;
     bool             fuse_ar            = true;
     bool             use_moe_mma        = true;
@@ -2012,13 +2013,12 @@ struct NemoChonkEngine::Impl {
 
     // Run MTP catch-up on `M` rows and optionally draw up to `draft_k` T > 0 speculative proposals gated by
     // `armature::cache::SampledWindow(SampledWindowConfig::nemochonk())`, recording each proposal's draft
-    // distribution `q` on rank 0 (`out_q_dists`) for `spec_reject_step`.
+    // distribution `q` on rank 0 (`out_law`) for `spec_reject_step` (Gumbel-keyed drafts record none).
     Status run_mtp_sampled_step(uint32_t slot, uint32_t pos0, const int32_t* toks, uint32_t M, uint32_t draft_k,
                                 const SamplingParams* sp, armature::cache::SampledWindow* win, uint64_t* rng_state,
-                                std::vector<int32_t>* out_drafts,
-                                std::vector<armature::cache::SparseDist>* out_q_dists) {
+                                std::vector<int32_t>* out_drafts, NcDraftLaw* out_law) {
         if (out_drafts) out_drafts->clear();
-        if (out_q_dists) out_q_dists->clear();
+        if (out_law) out_law->begin(gumbel_keyed_on);
         if (!mtp_on || M == 0u) return Status::Ok();
 
         const uint32_t D        = mc.dim;
@@ -2068,7 +2068,8 @@ struct NemoChonkEngine::Impl {
             return Status::Ok();
         }
 
-        const bool leader_side = (!tp || tp_leader()) && sp != nullptr && win != nullptr && rng_state != nullptr;
+        const bool leader_side = (!tp || tp_leader()) && sp != nullptr && win != nullptr &&
+                                 rng_state != nullptr && out_law != nullptr;
         SamplingParams draft_sp{};
         bool           zero_top_p = true;
         if (leader_side) {
@@ -2086,25 +2087,20 @@ struct NemoChonkEngine::Impl {
                                 V_loc, /*out_f32=*/true, /*force_exact=*/true, /*is_lm_head=*/true));
             NCE_TRY(gather_logits_host(1u, leader_side ? &draft_logits : nullptr));
 
-            int32_t                     step_wire[2] = {0, 0};  // [0] = keep_drawing, [1] = draft_tok
-            armature::cache::SparseDist q_dist;
+            int32_t step_wire[2] = {0, 0};  // [0] = keep_drawing, [1] = draft_tok
             if (leader_side) {
                 const std::span<const float> lspan(draft_logits.data(), mc.vocab_size);
                 const double                 conf = armature::cache::untempered_max_prob(lspan);
                 if (win->draw(conf)) {
-                    q_dist = armature::cache::build_target_dist(lspan, draft_sp, zero_top_p);
-                    int32_t gid = armature::cache::sample_dist(q_dist, rng_state);
-                    if (gid < 0) gid = 0;
-                    if (q_dist.empty()) q_dist = armature::cache::SparseDist::deterministic(gid);
                     step_wire[0] = 1;
-                    step_wire[1] = gid;
+                    step_wire[1] = nc_propose_draft(lspan, draft_sp, zero_top_p, rng_state,
+                                                    uint64_t(last_pos) + d + 2u, dist_scratch, *out_law);
                 }
             }
             if (tp) NCE_TRY(comm->broadcast_bytes(step_wire, sizeof(step_wire)));
             if (step_wire[0] == 0) break;
 
             if (out_drafts) out_drafts->push_back(step_wire[1]);
-            if (out_q_dists && leader_side) out_q_dists->push_back(std::move(q_dist));
 
             if (d + 1u < k_eff) {
                 NCE_TRY(stream->copy_d2d_async(h_final_buf.view(0u, uint64_t(D) * 2u), last_h, uint64_t(D) * 2u));
@@ -2254,7 +2250,8 @@ struct NemoChonkEngine::Impl {
                     if ((!tp || tp_leader()) && sp != nullptr && rng_state != nullptr) {
                         make_think_guard(prompt_toks, P, *sp, std::min<uint32_t>(sp->max_tokens, cfg.max_model_len - P))
                             .apply(full_logits);
-                        first_tok = sample_host_row(full_logits.data(), mc.vocab_size, *sp, rng_state);
+                        first_tok = sample_host_row(full_logits.data(), mc.vocab_size, *sp, gumbel_keyed_on, rng_state,
+                                                    P, dist_scratch);
                     }
                     if (tp) NCE_TRY(comm->broadcast_bytes(&first_tok, sizeof(first_tok)));
                 }
@@ -2325,7 +2322,7 @@ struct NemoChonkEngine::Impl {
     }
 
     // Core synchronous execution of one request (called by worker on rank 0 and follower on rank 1).
-    Status execute_request(const GenerationRequest& req, const TokenCallback& cb) {
+    Status execute_request(const GenerationRequest& req, const TokenCallback& cb, uint64_t request_seed) {
         if (profile_on) reset_prof();
         const auto t_start = Clock::now();
         if (req.prompt_tokens.empty()) {
@@ -2364,7 +2361,7 @@ struct NemoChonkEngine::Impl {
         const bool     use_sampled_mtp = mtp_on && !is_greedy && sampled_mtp_on && (mtp_depth > 0u);
         const bool     use_mtp         = use_greedy_mtp || use_sampled_mtp;
         const bool     use_morph       = morph_active_for_slot(slot);
-        uint64_t       rng_state = req.sampling.has_seed ? req.sampling.seed : (0x9E3779B97F4A7C15ULL ^ req.request_id);
+        uint64_t       rng_state = request_seed;
 
         morph_admit_slot(slot, std::span<const int32_t>(req.prompt_tokens.data(), P), &req.sampling);
         std::vector<int32_t> all_tokens;
@@ -2437,7 +2434,7 @@ struct NemoChonkEngine::Impl {
 
         // Prepare initial drafts after the last prefill chunk (MorphSpecDrafter when enabled, else ContextCopyDrafter)
         std::vector<int32_t>                     drafts;
-        std::vector<armature::cache::SparseDist> draft_q_dists;
+        NcDraftLaw                               draft_law;
         armature::cache::SampledWindow           sampled_win(make_nc_sampled_window_cfg(mtp_depth));
         const bool                               use_cc = use_greedy_mtp && !use_morph && context_copy_on;
         std::unique_ptr<armature::SuffixAutomaton> cc_drafter;
@@ -2492,7 +2489,7 @@ struct NemoChonkEngine::Impl {
                 for (uint32_t i = 0; i + 1u < last_chunk_len; ++i) mtp_toks[i] = req.prompt_tokens[last_pos0 + i + 1u];
                 mtp_toks[last_chunk_len - 1u] = first_tok;
                 NCE_TRY(run_mtp_sampled_step(slot, last_pos0, mtp_toks.data(), last_chunk_len, k_want, &req.sampling,
-                                             &sampled_win, &rng_state, &drafts, &draft_q_dists));
+                                             &sampled_win, &rng_state, &drafts, &draft_law));
             }
         }
 
@@ -2611,30 +2608,16 @@ struct NemoChonkEngine::Impl {
                         const bool   zero_top_p = sampled_win.config().zero_top_p_keeps_one;
                         uint32_t     matched    = 0;
                         NcThinkGuard row_guard  = think_guard;
-                        for (uint32_t j = 0; j < K; ++j) {
-                            const std::span<float> row_j(full_logits.data() + uint64_t(j) * mc.vocab_size,
-                                                         mc.vocab_size);
-                            row_guard.apply(row_j);
-                            const armature::cache::SparseDist p_j =
-                                armature::cache::build_target_dist(row_j, req.sampling, zero_top_p);
-                            int32_t    out_tok  = 0;
-                            const bool accepted = armature::cache::spec_reject_step(p_j, draft_q_dists[j], drafts[j],
-                                                                                    &rng_state, &out_tok);
-                            vw.emitted[j] = out_tok;
-                            row_guard.observe(out_tok);
-                            if (!accepted) break;
-                            ++matched;
-                        }
-                        if (matched == K) {
-                            const std::span<float> row_k(full_logits.data() + uint64_t(K) * mc.vocab_size,
-                                                         mc.vocab_size);
-                            row_guard.apply(row_k);
-                            const armature::cache::SparseDist p_k =
-                                armature::cache::build_target_dist(row_k, req.sampling, zero_top_p);
-                            int32_t bonus = armature::cache::sample_dist(p_k, &rng_state);
-                            if (bonus < 0) bonus = 0;
-                            vw.emitted[K] = bonus;
-                        }
+                        matched = nc_verify_sampled(
+                            std::span<const int32_t>(drafts.data(), K), draft_law, req.sampling, zero_top_p,
+                            gumbel_keyed_on, &rng_state, uint64_t(cur_pos) + 1u, dist_scratch, vw.emitted,
+                            [&](uint32_t j) {
+                                const std::span<float> row_j(full_logits.data() + uint64_t(j) * mc.vocab_size,
+                                                             mc.vocab_size);
+                                row_guard.apply(row_j);
+                                return std::span<const float>(row_j);
+                            },
+                            [&](int32_t tok) { row_guard.observe(tok); });
                         vw.matched = matched;
                     }
                     if (tp) NCE_TRY(comm->broadcast_bytes(&vw, sizeof(vw)));
@@ -2668,7 +2651,7 @@ struct NemoChonkEngine::Impl {
                     cur_tok = vw.emitted[accepted_rows - 1u];
                     const uint32_t k_want = std::min<uint32_t>(mtp_depth, max_new - generated);
                     NCE_TRY(run_mtp_sampled_step(slot, mtp_pos0, vw.emitted, accepted_rows, k_want, &req.sampling,
-                                                 &sampled_win, &rng_state, &drafts, &draft_q_dists));
+                                                 &sampled_win, &rng_state, &drafts, &draft_law));
                     continue;
                 }
             }
@@ -2687,7 +2670,8 @@ struct NemoChonkEngine::Impl {
                 NCE_TRY(gather_logits_host(1u, &full_logits));
                 if (!tp || tp_leader()) {
                     think_guard.apply(full_logits);
-                    next_tok = sample_host_row(full_logits.data(), mc.vocab_size, req.sampling, &rng_state);
+                    next_tok = sample_host_row(full_logits.data(), mc.vocab_size, req.sampling, gumbel_keyed_on,
+                                               &rng_state, uint64_t(cur_pos) + 1u, dist_scratch);
                 }
                 if (tp) NCE_TRY(comm->broadcast_bytes(&next_tok, sizeof(next_tok)));
             }
@@ -2705,7 +2689,7 @@ struct NemoChonkEngine::Impl {
             if (use_sampled_mtp && cur_pos < cfg.max_model_len) {
                 const uint32_t k_want = std::min<uint32_t>(mtp_depth, max_new - generated);
                 NCE_TRY(run_mtp_sampled_step(slot, cur_pos - 1u, &next_tok, 1u, k_want, &req.sampling, &sampled_win,
-                                             &rng_state, &drafts, &draft_q_dists));
+                                             &rng_state, &drafts, &draft_law));
             } else if (use_greedy_spec && use_morph && cur_pos < cfg.max_model_len) {
                 const uint32_t k_want = mtp_draft_k(mtp_ema, std::min<uint32_t>(mtp_depth, max_new - generated));
                 const uint32_t k_cap =
@@ -2880,7 +2864,7 @@ struct NemoChonkEngine::Impl {
                         if (opts.keep_logits) out->first_logits.assign(lrow, lrow + V);
                         SamplingParams g{};
                         uint64_t       dummy_rng = 0;
-                        first_tok = sample_host_row(lrow, V, g, &dummy_rng);
+                        first_tok = sample_host_row(lrow, V, g, /*keyed=*/false, &dummy_rng, 0u, dist_scratch);  // T = 0
                     }
                 }
                 if (last && tp) NCE_TRY(comm->broadcast_bytes(&first_tok, sizeof(first_tok)));
@@ -3084,7 +3068,7 @@ struct NemoChonkEngine::Impl {
     Status cb_prefill_slot(uint32_t slot, const int32_t* prompt_toks, uint32_t P, uint32_t max_new, bool is_greedy,
                            bool use_mtp, const SamplingParams* sp, armature::cache::SampledWindow* sampled_win,
                            uint64_t* rng_state, int32_t* out_first_tok, std::vector<int32_t>* out_drafts,
-                           std::vector<armature::cache::SparseDist>* out_q_dists) {
+                           NcDraftLaw* out_law) {
         int32_t  first_tok      = 0;
         uint32_t last_pos0      = 0;
         uint32_t last_chunk_len = P;
@@ -3093,7 +3077,7 @@ struct NemoChonkEngine::Impl {
 
         if (out_first_tok) *out_first_tok = first_tok;
         if (out_drafts) out_drafts->clear();
-        if (out_q_dists) out_q_dists->clear();
+        if (out_law) out_law->clear();
 
         if (use_mtp && max_new > 1u) {
             std::vector<int32_t> mtp_toks(last_chunk_len);
@@ -3104,7 +3088,7 @@ struct NemoChonkEngine::Impl {
                 NCE_TRY(run_mtp_step(slot, last_pos0, mtp_toks.data(), last_chunk_len, k_want, out_drafts));
             } else {
                 NCE_TRY(run_mtp_sampled_step(slot, last_pos0, mtp_toks.data(), last_chunk_len, k_want, sp, sampled_win,
-                                             rng_state, out_drafts, out_q_dists));
+                                             rng_state, out_drafts, out_law));
             }
         }
         return Status::Ok();
@@ -3256,7 +3240,8 @@ struct NemoChonkEngine::Impl {
                                              std::min<uint32_t>(sps[i]->max_tokens, cfg.max_model_len - lens[i]))
                                 .apply(std::span<float>(full_logits.data() + uint64_t(r) * mc.vocab_size, mc.vocab_size));
                             toks_fin[r] = sample_host_row(full_logits.data() + uint64_t(r) * mc.vocab_size,
-                                                          mc.vocab_size, *sps[i], &rng_states[i]);
+                                                          mc.vocab_size, *sps[i], gumbel_keyed_on, &rng_states[i],
+                                                          lens[i], dist_scratch);
                         }
                     }
                     if (tp) NCE_TRY(comm->broadcast_bytes(toks_fin.data(), uint64_t(n_fin) * 4u));
@@ -3321,7 +3306,7 @@ struct NemoChonkEngine::Impl {
                         std::memcpy(req.sampling.stop_token_ids.data(), payload.data() + off, sw.n_stops * 4u);
                     }
                     if (sw.pad[0] != 0u) req.sampling.logit_bias.emplace_back(-1, 0.0f);
-                    const Status st_f = execute_request(req, nullptr);
+                    const Status st_f = execute_request(req, nullptr, sw.seed);
                     if (!st_f.ok()) {
                         std::fprintf(stderr, "[nemochonk rank %u] follower execute_request error: %s\n",
                                      tp_rank, st_f.message.c_str());
@@ -3505,7 +3490,7 @@ struct NemoChonkEngine::Impl {
                 NcThinkGuard                                        think_guard{};
                 armature::cache::MtpAcceptanceEma                   mtp_ema{};
                 std::vector<int32_t>                                drafts;
-                std::vector<armature::cache::SparseDist>            draft_q_dists;
+                NcDraftLaw                                          draft_law;
                 armature::cache::SampledWindow                      sampled_win{armature::cache::SampledWindowConfig::nemochonk()};
                 Clock::time_point                                   t_first{};
                 RequestMetrics                                      rmet{};
@@ -3580,7 +3565,7 @@ struct NemoChonkEngine::Impl {
                         cb_mtp_defer.reset();
                         for (auto& s : active) {
                             s.drafts.clear();
-                            s.draft_q_dists.clear();
+                            s.draft_law.clear();
                             s.mtp_kv_valid        = false;
                             s.cc_last_proposed    = 0u;
                             s.morph_last_proposed = 0u;
@@ -3628,8 +3613,7 @@ struct NemoChonkEngine::Impl {
                             e.max_new   = std::min<uint32_t>(item.req.sampling.max_tokens, cfg.max_model_len - e.P);
                             e.is_greedy = (item.req.sampling.temperature <= 0.0f) &&
                                           item.req.sampling.logit_bias.empty() && !think_guarded(item.req.sampling);
-                            e.rng_state = item.req.sampling.has_seed ? item.req.sampling.seed
-                                                                     : (0x9E3779B97F4A7C15ULL ^ item.req.request_id);
+                            e.rng_state = armature::resolve_request_seed(item.req.sampling, item.req.request_id);
                             e.slot      = slot;
                             e.t_start   = t_start;
                             e.item      = std::move(item);
@@ -3787,9 +3771,7 @@ struct NemoChonkEngine::Impl {
                                                            (mtp_depth > 0u) && (max_new > 1u);
                         const bool     admit_mtp         = admit_greedy_mtp || admit_sampled_mtp;
                         const bool     use_morph         = morph_active_for_slot(slot);
-                        uint64_t rng_state = item.req.sampling.has_seed
-                                                 ? item.req.sampling.seed
-                                                 : (0x9E3779B97F4A7C15ULL ^ item.req.request_id);
+                        uint64_t rng_state = armature::resolve_request_seed(item.req.sampling, item.req.request_id);
 
                         morph_admit_slot(slot, std::span<const int32_t>(item.req.prompt_tokens.data(), P),
                                          &item.req.sampling);
@@ -3814,7 +3796,7 @@ struct NemoChonkEngine::Impl {
                         int32_t                                  first_tok           = 0;
                         uint32_t                                 morph_last_proposed = 0u;
                         std::vector<int32_t>                     drafts;
-                        std::vector<armature::cache::SparseDist> draft_q_dists;
+                        NcDraftLaw                               draft_law;
                         armature::cache::SampledWindow           sampled_win(make_nc_sampled_window_cfg(mtp_depth));
                         Status                                   st_pf               = Status::Ok();
                         bool                                     ingested_first_tok  = false;
@@ -3858,7 +3840,7 @@ struct NemoChonkEngine::Impl {
                         } else {
                             st_pf = cb_prefill_slot(slot, item.req.prompt_tokens.data(), P, max_new, is_greedy,
                                                     admit_mtp, &item.req.sampling, &sampled_win, &rng_state,
-                                                    &first_tok, &drafts, &draft_q_dists);
+                                                    &first_tok, &drafts, &draft_law);
                         }
                         if (!st_pf.ok()) {
                             cb_mtp_defer.reset();
@@ -3916,7 +3898,7 @@ struct NemoChonkEngine::Impl {
                         seq.mtp_kv_valid        = admit_mtp;
                         seq.morph_last_proposed = morph_last_proposed;
                         seq.drafts              = std::move(drafts);
-                        seq.draft_q_dists       = std::move(draft_q_dists);
+                        seq.draft_law           = std::move(draft_law);
                         seq.sampled_win         = std::move(sampled_win);
                         seq.t_first             = t_first;
                         seq.think_guard = make_think_guard(seq.req.prompt_tokens.data(), P, seq.req.sampling, max_new);
@@ -4184,30 +4166,16 @@ struct NemoChonkEngine::Impl {
                         const bool   zero_top_p = s.sampled_win.config().zero_top_p_keeps_one;
                         uint32_t     matched    = 0;
                         NcThinkGuard row_guard  = s.think_guard;
-                        for (uint32_t j = 0; j < K; ++j) {
-                            const std::span<float> row_j(full_logits.data() + uint64_t(j) * mc.vocab_size,
-                                                         mc.vocab_size);
-                            row_guard.apply(row_j);
-                            const armature::cache::SparseDist p_j =
-                                armature::cache::build_target_dist(row_j, s.req.sampling, zero_top_p);
-                            int32_t    out_tok  = 0;
-                            const bool accepted = armature::cache::spec_reject_step(
-                                p_j, s.draft_q_dists[j], s.drafts[j], &s.rng_state, &out_tok);
-                            vw.emitted[j] = out_tok;
-                            row_guard.observe(out_tok);
-                            if (!accepted) break;
-                            ++matched;
-                        }
-                        if (matched == K) {
-                            const std::span<float> row_k(full_logits.data() + uint64_t(K) * mc.vocab_size,
-                                                         mc.vocab_size);
-                            row_guard.apply(row_k);
-                            const armature::cache::SparseDist p_k =
-                                armature::cache::build_target_dist(row_k, s.req.sampling, zero_top_p);
-                            int32_t bonus = armature::cache::sample_dist(p_k, &s.rng_state);
-                            if (bonus < 0) bonus = 0;
-                            vw.emitted[K] = bonus;
-                        }
+                        matched = nc_verify_sampled(
+                            std::span<const int32_t>(s.drafts.data(), K), s.draft_law, s.req.sampling, zero_top_p,
+                            gumbel_keyed_on, &s.rng_state, uint64_t(s.pos) + 1u, dist_scratch, vw.emitted,
+                            [&](uint32_t j) {
+                                const std::span<float> row_j(full_logits.data() + uint64_t(j) * mc.vocab_size,
+                                                             mc.vocab_size);
+                                row_guard.apply(row_j);
+                                return std::span<const float>(row_j);
+                            },
+                            [&](int32_t tok) { row_guard.observe(tok); });
                         vw.matched = matched;
                         {
                             std::lock_guard<std::mutex> lk(mu);
@@ -4218,7 +4186,8 @@ struct NemoChonkEngine::Impl {
                         vw.matched = 0u;
                         s.think_guard.apply(full_logits);  // one row when K == 0
                         vw.emitted[0] = sample_host_row(full_logits.data(), mc.vocab_size, s.req.sampling,
-                                                        &s.rng_state);
+                                                        gumbel_keyed_on, &s.rng_state, uint64_t(s.pos) + 1u,
+                                                        dist_scratch);
                     }
 
                     const uint32_t accepted_rows = 1u + vw.matched;
@@ -4253,7 +4222,7 @@ struct NemoChonkEngine::Impl {
                     if (vw.next_k > 0u) {
                         const Status st_m = run_mtp_sampled_step(s.slot, mtp_pos0, vw.emitted, accepted_rows, vw.next_k,
                                                                  &s.req.sampling, &s.sampled_win, &s.rng_state,
-                                                                 &s.drafts, &s.draft_q_dists);
+                                                                 &s.drafts, &s.draft_law);
                         if (!st_m.ok()) {
                             if (s.cb) {
                                 TokenStreamEvent ev{};
@@ -4306,8 +4275,9 @@ struct NemoChonkEngine::Impl {
                             active[i].think_guard.apply(
                                 std::span<float>(full_logits.data() + uint64_t(i) * mc.vocab_size, mc.vocab_size));
                             next_toks[i] = sample_host_row(full_logits.data() + uint64_t(i) * mc.vocab_size,
-                                                           mc.vocab_size, active[i].req.sampling,
-                                                           &active[i].rng_state);
+                                                           mc.vocab_size, active[i].req.sampling, gumbel_keyed_on,
+                                                           &active[i].rng_state, uint64_t(active[i].pos) + 1u,
+                                                           dist_scratch);
                         }
                     }
                 }
@@ -4385,6 +4355,7 @@ struct NemoChonkEngine::Impl {
             }
             {
                 std::lock_guard<std::mutex> ex(exec_mu);
+                const uint64_t request_seed = armature::resolve_request_seed(item.req.sampling, item.req.request_id);
                 if (tp_leader()) {
                     TpSubmitWire sw{};
                     sw.request_id  = item.req.request_id;
@@ -4395,7 +4366,7 @@ struct NemoChonkEngine::Impl {
                     sw.top_p       = item.req.sampling.top_p;
                     sw.top_k       = item.req.sampling.top_k;
                     sw.min_p       = item.req.sampling.min_p;
-                    sw.seed        = item.req.sampling.seed;
+                    sw.seed        = request_seed;  // resolved once on rank 0
                     sw.has_seed    = item.req.sampling.has_seed ? 1u : 0u;
                     sw.ignore_eos  = item.req.sampling.ignore_eos ? 1u : 0u;
                     // pad[0] tells rank 1 the request is not device-greedy (logit_bias or think guard).
@@ -4413,7 +4384,7 @@ struct NemoChonkEngine::Impl {
                     (void)comm->broadcast_bytes(&h, sizeof(h));
                     (void)comm->broadcast_bytes(payload.data(), payload.size());
                 }
-                const Status st = execute_request(item.req, item.cb);
+                const Status st = execute_request(item.req, item.cb, request_seed);
                 if (!st.ok()) {
                     std::fprintf(stderr, "[nemochonk rank %u] execute_request error: %s\n",
                                  tp_rank, st.message.c_str());
@@ -4538,6 +4509,7 @@ Status NemoChonkEngine::create(const EngineConfig& cfg_in, const BundleInfo& inf
     I.cont_batch_on      = !env_flag("STATOR_NO_NC_CONT_BATCH");
     I.sampled_mtp_on     = I.cfg.spec.sampled_spec && !env_flag("STATOR_NO_NC_SAMPLED_MTP");
     I.profile_on         = env_flag("STATOR_NC_PROFILE");
+    I.gumbel_keyed_on    = env_flag("STATOR_SPEC_GUMBEL_KEYED");
     if (I.cfg.spec.mode == SpecMode::Mtp) {
         if (!I.w->has_mtp()) {
             return Status::Err(ErrorCode::Unsupported, "nemochonk: --spec mtp requested but bundle has no MTP weights");
@@ -4593,7 +4565,8 @@ Status NemoChonkEngine::create(const EngineConfig& cfg_in, const BundleInfo& inf
             (I.w10_moe_e4m3_inter_on ? 2u : 0u) |
             (I.w10_cublas_fp8_trunk_on ? 4u : 0u) |
             (I.w10_gdp_opt_on ? 8u : 0u) |
-            (I.w10_idx_mma_on ? 16u : 0u);
+            (I.w10_idx_mma_on ? 16u : 0u) |
+            (I.gumbel_keyed_on ? 32u : 0u);
         const uint32_t my_sig[9] = {
             kNcFamilyConfigVersion, static_cast<uint32_t>(ModelFamily::NemoChonk), I.mc.dim, I.mc.vocab_size,
             I.mc.n_layers, I.mtp_depth, flag_bits, I.cfg.max_model_len, flag_bits_hi,

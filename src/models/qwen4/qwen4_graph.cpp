@@ -47,7 +47,6 @@
 #include <initializer_list>
 #include <limits>
 #include <mutex>
-#include <random>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -645,7 +644,7 @@ bool tp2_graphs_disabled() noexcept { return qw4_env_flag_set("STATOR_NO_V23_TP2
 // stop ids, logit_bias (id, value) pairs. Plain memcpy of a padding-free POD header.
 struct TpReqHeader {
     uint64_t request_id;
-    uint64_t seed;      // Active::seed (resolved on rank 0: has_seed ? seed : random)
+    uint64_t seed;      // Active::seed (resolved on rank 0: armature::resolve_request_seed)
     uint64_t sp_seed;   // SamplingParams::seed
     float    temperature, top_p, min_p;
     int32_t  top_k;
@@ -5992,8 +5991,7 @@ struct Qwen4Engine::Impl {
         a.prompt_len = P;
         a.m.prompt_tokens = P;
         a.shortlist_guard.reset(draft_shortlist_size(), V, kDraftShortlistTailRows);
-        a.seed = a.req.sampling.has_seed ? a.req.sampling.seed
-                                         : (uint64_t(std::random_device{}()) << 32) ^ a.req.request_id;
+        a.seed = armature::resolve_request_seed(a.req.sampling, a.req.request_id);
         {
             std::lock_guard<std::mutex> lk(state_mu);
             metrics.requests_running += 1;

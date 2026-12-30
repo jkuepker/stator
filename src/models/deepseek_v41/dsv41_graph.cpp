@@ -54,7 +54,6 @@
 #include <deque>
 #include <limits>
 #include <mutex>
-#include <random>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -2925,8 +2924,7 @@ struct DeepSeekV41Engine::Impl {
                 a.req = std::move(pd.req);
                 a.cb = std::move(pd.cb);
                 a.seq_id = next_seq_id++;
-                a.seed = a.req.sampling.has_seed ? a.req.sampling.seed
-                                                 : (uint64_t(std::random_device{}()) << 32) ^ a.req.request_id;
+                a.seed = armature::resolve_request_seed(a.req.sampling, a.req.request_id);
                 if (cancel_flag_set(a)) {
                     a.t0 = Clock::now();
                     a.done = false;
