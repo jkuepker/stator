@@ -1079,8 +1079,10 @@ std::atomic<int> g_nc_gdp_w10_opt_override{-1};
 
 bool nc_gdp_w10_opt_env() noexcept {
     static const bool on = []() {
-        const char* e = std::getenv("STATOR_NO_NC_W10_GDP_OPT");
-        return !(e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0);
+        const char* off = std::getenv("STATOR_NO_NC_W10_GDP_OPT");
+        if (off != nullptr && off[0] != '\0' && std::strcmp(off, "0") != 0) return false;
+        const char* e = std::getenv("STATOR_NC_W10_GDP_OPT");
+        return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
     }();
     return on;
 }
