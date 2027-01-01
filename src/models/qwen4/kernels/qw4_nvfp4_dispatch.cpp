@@ -1108,7 +1108,10 @@ uint64_t nvfp4_group_ws_bytes(uint32_t rows, uint32_t top_k, uint32_t n_experts)
 bool nvfp4_moe_mma(const Qwen4Kernels& k, CudaStream& s, const Nvfp4MoeLayerArgs& a, const BufferView& group_ws,
                    Status* err) {
     reset(err);
-    if (!mma_enabled() || a.rows < kMmaMinRows) {
+    const uint32_t min_rows = a.mma_min_rows < kMmaMinRowsB4 ? kMmaMinRowsB4
+                              : a.mma_min_rows > kMmaMinRows ? kMmaMinRows
+                                                             : a.mma_min_rows;
+    if (!mma_enabled() || a.rows < min_rows) {
         return false;
     }
     const Nvfp4ExpertWeights& ew = a.experts;
