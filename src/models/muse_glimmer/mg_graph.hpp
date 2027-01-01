@@ -75,6 +75,7 @@ struct MgDebugResult {
     uint64_t             spec_drafts       = 0;  // use_spec: verify passes with >= 1 draft token
     uint64_t             spec_draft_tokens = 0;  // use_spec: draft tokens proposed
     uint64_t             spec_accepted     = 0;  // use_spec: draft tokens accepted
+    uint32_t             cached_tokens     = 0;  // prefix-cache tokens restored before prefill
 };
 
 struct MgEngineReport {
@@ -85,6 +86,7 @@ struct MgEngineReport {
     uint64_t scratch_bytes  = 0;
     uint32_t max_pass_rows  = 0;
     bool     dflash_on      = false;
+    bool     prefix_cache_on = false;
     bool     cuda_graphs_on = false;
     uint64_t graph_captures = 0;
     uint64_t graph_launches = 0;

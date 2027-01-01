@@ -1576,6 +1576,171 @@ void test_gpu(const std::string& path, const MgConfig& c, const RefModel& ref) {
                         CHECK(o_strip.size() == 1u && o_nostrip.size() == 1u && o_strip[0].size() == 8u &&
                               o_strip[0] == o_nostrip[0]);
                     }
+
+                    // ---- 8f: Round 4 prefix cache (RAM + SSD, cached_tokens > 0, 0-bit parity, rollback) ------------
+                    {
+                        const fs::path ssd_dir = fs::path(path).parent_path() / "mg_prefix_ssd";
+                        std::error_code ec_ssd;
+                        fs::remove_all(ssd_dir, ec_ssd);
+                        fs::create_directories(ssd_dir, ec_ssd);
+
+                        // Prompt length 300 crosses kv_page_tokens=256 (1 whole page + 43 partial rows -> M=299).
+                        const std::vector<int32_t> p300 = make_prompt(300u, 811u, V);
+                        std::vector<int32_t>       p316 = p300;
+                        const std::vector<int32_t> tail = make_prompt(16u, 919u, V);
+                        p316.insert(p316.end(), tail.begin(), tail.end());
+
+                        for (bool use_spec : {false, true}) {
+                            // 1. Cold reference with prefix cache disabled (--no-prefix-cache).
+                            EngineConfig nc  = engine_cfg(path, false, true);
+                            nc.max_model_len = 1024;
+                            nc.prefill_chunk = 512;
+                            nc.max_num_seqs  = 2;
+                            nc.enable_prefix_cache = false;
+                            if (use_spec) {
+                                nc.spec.mode              = SpecMode::DFlash;
+                                nc.spec.dflash_model_path = df_dir.string();
+                                nc.spec.max_draft_k       = 15;
+                            }
+                            std::vector<std::vector<int32_t>> ref_o300, ref_o316;
+                            std::vector<RequestMetrics>       ref_m300, ref_m316;
+                            std::vector<double>               f0, w0;
+                            {
+                                std::unique_ptr<MuseGlimmerEngine> e_nc;
+                                CHECK_OK(open_engine(nc, &e_nc));
+                                if (e_nc) {
+                                    CHECK(!e_nc->report().prefix_cache_on);
+                                    CHECK(!e_nc->server_info().ssd_cache_on);
+                                    CHECK_OK(e_nc->start());
+                                    CHECK(run_serve_batch(*e_nc, {p300}, 12u, &ref_o300, &ref_m300, &f0, &w0));
+                                    CHECK(run_serve_batch(*e_nc, {p316}, 12u, &ref_o316, &ref_m316, &f0, &w0));
+                                    CHECK(ref_m300.size() == 1u && ref_m300[0].cached_tokens == 0u);
+                                    CHECK(ref_m316.size() == 1u && ref_m316[0].cached_tokens == 0u);
+                                    CHECK(e_nc->metrics_snapshot().spec_enabled == use_spec);
+                                    e_nc->stop();
+                                }
+                            }
+
+                            // 2. Prefix cache enabled (RAM + SSD tier): miss -> RAM hit (exact & extended) -> 0-bit match.
+                            const fs::path tier_dir = ssd_dir / (use_spec ? "spec" : "nospec");
+                            fs::create_directories(tier_dir, ec_ssd);
+                            EngineConfig pc         = nc;
+                            pc.enable_prefix_cache  = true;
+                            pc.ram_cache_max_bytes  = 256ULL << 20;
+                            pc.ssd_cache_dir        = tier_dir.string();
+                            pc.ssd_cache_max_bytes  = 512ULL << 20;
+                            {
+                                std::unique_ptr<MuseGlimmerEngine> e_pc;
+                                CHECK_OK(open_engine(pc, &e_pc));
+                                if (e_pc) {
+                                    CHECK(e_pc->report().prefix_cache_on);
+                                    CHECK(e_pc->server_info().ssd_cache_on);
+                                    CHECK_OK(e_pc->start());
+
+                                    std::vector<std::vector<int32_t>> o1, o2, o3;
+                                    std::vector<RequestMetrics>       m1, m2, m3;
+                                    CHECK(run_serve_batch(*e_pc, {p300}, 12u, &o1, &m1, &f0, &w0));
+                                    CHECK(m1.size() == 1u && m1[0].cached_tokens == 0u);
+                                    CHECK(o1 == ref_o300);
+
+                                    // Exact repeat prompt: hits M = 299 tokens (leaving 1 anchor token for fresh logits).
+                                    CHECK(run_serve_batch(*e_pc, {p300}, 12u, &o2, &m2, &f0, &w0));
+                                    CHECK(m2.size() == 1u && m2[0].cached_tokens == 299u);
+                                    CHECK(o2 == ref_o300);
+
+                                    // Extended prompt: hits M = 299 tokens, prefills remaining 16 rows.
+                                    CHECK(run_serve_batch(*e_pc, {p316}, 12u, &o3, &m3, &f0, &w0));
+                                    CHECK(m3.size() == 1u && m3[0].cached_tokens == 299u);
+                                    CHECK(o3.size() == 1u && o3[0].size() == 12u);
+
+                                    const PrometheusSnapshot pm = e_pc->metrics_snapshot();
+                                    CHECK(pm.prefix_cache_queries_tot == 300u + 300u + 316u);
+                                    CHECK(pm.prefix_cache_hits_total == 299u + 299u);
+                                    CHECK(pm.spec_enabled == use_spec);
+                                    e_pc->stop();
+                                }
+                            }
+
+                            // 3. Cold restart reading back from SSD tier -> ssd_cache_hits_total >= 1 & 0-bit match.
+                            {
+                                std::unique_ptr<MuseGlimmerEngine> e_ssd;
+                                CHECK_OK(open_engine(pc, &e_ssd));
+                                if (e_ssd) {
+                                    CHECK_OK(e_ssd->start());
+                                    std::vector<std::vector<int32_t>> o_ssd;
+                                    std::vector<RequestMetrics>       m_ssd;
+                                    CHECK(run_serve_batch(*e_ssd, {p300}, 12u, &o_ssd, &m_ssd, &f0, &w0));
+                                    CHECK(m_ssd.size() == 1u && m_ssd[0].cached_tokens == 299u);
+                                    CHECK(o_ssd == ref_o300);
+                                    const PrometheusSnapshot pm = e_ssd->metrics_snapshot();
+                                    CHECK(pm.ssd_cache_hits_total >= 1u);
+                                    CHECK(pm.prefix_cache_hits_total == 299u);
+                                    e_ssd->stop();
+                                }
+                            }
+                        }
+
+                        // 3b. strict_rows_exact=true extended prompt (p300 -> p316) MUST be 0-bit identical to cold!
+                        {
+                            EngineConfig sc        = engine_cfg(path, true, true);
+                            sc.max_model_len       = 1024;
+                            sc.prefill_chunk       = 512;
+                            sc.max_num_seqs        = 1;
+                            sc.enable_prefix_cache = false;
+                            std::vector<std::vector<int32_t>> ref_strict_o316, warm_strict_o300, warm_strict_o316;
+                            std::vector<RequestMetrics>       ms0, ms1, ms2;
+                            std::vector<double>               f0, w0;
+                            {
+                                std::unique_ptr<MuseGlimmerEngine> es_nc;
+                                CHECK_OK(open_engine(sc, &es_nc));
+                                if (es_nc) {
+                                    CHECK_OK(es_nc->start());
+                                    CHECK(run_serve_batch(*es_nc, {p316}, 12u, &ref_strict_o316, &ms0, &f0, &w0));
+                                    es_nc->stop();
+                                }
+                            }
+                            sc.enable_prefix_cache = true;
+                            sc.ram_cache_max_bytes = 256ULL << 20;
+                            {
+                                std::unique_ptr<MuseGlimmerEngine> es_pc;
+                                CHECK_OK(open_engine(sc, &es_pc));
+                                if (es_pc) {
+                                    CHECK_OK(es_pc->start());
+                                    CHECK(run_serve_batch(*es_pc, {p300}, 12u, &warm_strict_o300, &ms1, &f0, &w0));
+                                    CHECK(run_serve_batch(*es_pc, {p316}, 12u, &warm_strict_o316, &ms2, &f0, &w0));
+                                    CHECK(ms2.size() == 1u && ms2[0].cached_tokens == 299u);
+                                    CHECK(warm_strict_o316 == ref_strict_o316);
+                                    es_pc->stop();
+                                }
+                            }
+                        }
+
+                        // 4. Rollback STATOR_NO_MG_PREFIX_CACHE=1 disables prefix cache cleanly.
+                        {
+                            W12ScopedEnv e_no_pc(kMgNoPrefixCacheEnv, "1");
+                            EngineConfig pc        = engine_cfg(path, false, true);
+                            pc.max_model_len       = 1024;
+                            pc.prefill_chunk       = 512;
+                            pc.enable_prefix_cache = true;
+                            pc.ram_cache_max_bytes = 256ULL << 20;
+                            pc.ssd_cache_dir       = ssd_dir.string();
+                            std::unique_ptr<MuseGlimmerEngine> e_rb;
+                            CHECK_OK(open_engine(pc, &e_rb));
+                            if (e_rb) {
+                                CHECK(!e_rb->report().prefix_cache_on);
+                                CHECK(!e_rb->server_info().ssd_cache_on);
+                                CHECK_OK(e_rb->start());
+                                std::vector<std::vector<int32_t>> o1, o2;
+                                std::vector<RequestMetrics>       m1, m2;
+                                std::vector<double>               f0, w0;
+                                CHECK(run_serve_batch(*e_rb, {p300}, 8u, &o1, &m1, &f0, &w0));
+                                CHECK(run_serve_batch(*e_rb, {p300}, 8u, &o2, &m2, &f0, &w0));
+                                CHECK(m2.size() == 1u && m2[0].cached_tokens == 0u);
+                                e_rb->stop();
+                            }
+                        }
+                        fs::remove_all(ssd_dir, ec_ssd);
+                    }
                 }
             }
         } else {

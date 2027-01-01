@@ -595,6 +595,11 @@ public:
     Status   truncate_slot(uint32_t slot, uint32_t new_kv_len);
     // Declare positions [kv_len, pos) never needed (long-prompt prefill: only the last window rows are ingested).
     Status   skip_to(uint32_t slot, uint32_t pos);
+    // Prefix-cache snapshot export/import of a slot's drafter KV ring window [prompt_len - w, prompt_len),
+    // w = min(prompt_len, sliding_window), linearized oldest -> newest.
+    uint64_t slot_snapshot_bytes(uint32_t prompt_len) const noexcept;
+    Status   export_slot_kv(CudaStream& stream, uint32_t slot, uint32_t prompt_len, void* dst, uint64_t dst_bytes) const;
+    Status   import_slot_kv(CudaStream& stream, uint32_t slot, uint32_t prompt_len, const void* src, uint64_t src_bytes);
     // Ingest target tap rows [tap_row0, tap_row0 + n) of MgDFlashTarget::taps as positions [pos0, pos0 + n).
     // Requires pos0 <= slot_kv_len(slot); afterwards kv_len = pos0 + n.
     Status   ingest(CudaStream& stream, uint32_t slot, uint32_t pos0, uint32_t n, uint32_t tap_row0 = 0);

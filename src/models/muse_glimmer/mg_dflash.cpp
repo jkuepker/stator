@@ -2303,6 +2303,79 @@ Status MgDFlashDrafter::skip_to(uint32_t slot, uint32_t pos) {
     return Status::Ok();
 }
 
+uint64_t MgDFlashDrafter::slot_snapshot_bytes(uint32_t prompt_len) const noexcept {
+    const Impl&    m = *impl_;
+    const uint32_t w = std::min(prompt_len, m.cfg.sliding_window);
+    return uint64_t(m.cfg.num_layers) * 2u * uint64_t(w) * uint64_t(m.KVl) * 2u;
+}
+
+Status MgDFlashDrafter::export_slot_kv(CudaStream& stream, uint32_t slot, uint32_t prompt_len, void* dst,
+                                       uint64_t dst_bytes) const {
+    const Impl& m = *impl_;
+    if (slot >= m.slots.size()) return bad("export_slot_kv: slot out of range");
+    const uint32_t w    = std::min(prompt_len, m.cfg.sliding_window);
+    const uint64_t want = slot_snapshot_bytes(prompt_len);
+    if (w == 0u || want == 0u) return Status::Ok();
+    if (dst == nullptr || dst_bytes < want) return bad("export_slot_kv: destination buffer too small");
+    const mg_df_detail::SlotKv& sk        = m.slots[slot];
+    const uint32_t              first_pos = prompt_len - w;
+    if (sk.kv_len < prompt_len || sk.lo > first_pos) {
+        return bad("export_slot_kv: drafter window not resident for prompt_len");
+    }
+    const uint64_t rb    = uint64_t(m.KVl) * 2u;
+    const uint32_t s0    = mg_df_detail::ring_slot(first_pos, kMgDfRingCap);
+    const uint32_t first = std::min(w, kMgDfRingCap - s0);
+    auto*          q     = static_cast<uint8_t*>(dst);
+    for (uint32_t l = 0u; l < m.cfg.num_layers; ++l) {
+        for (uint32_t kv = 0u; kv < 2u; ++kv) {
+            const uint64_t base = uint64_t(slot) * m.slot_bytes + (uint64_t(l) * 2u + kv) * m.plane_bytes;
+            MDF_TRY(stream.copy_d2h_async(q, m.kv_slab.view(base + uint64_t(s0) * rb, uint64_t(first) * rb),
+                                          uint64_t(first) * rb));
+            if (w > first) {
+                MDF_TRY(stream.copy_d2h_async(q + uint64_t(first) * rb,
+                                              m.kv_slab.view(base, uint64_t(w - first) * rb),
+                                              uint64_t(w - first) * rb));
+            }
+            q += uint64_t(w) * rb;
+        }
+    }
+    return stream.synchronize();
+}
+
+Status MgDFlashDrafter::import_slot_kv(CudaStream& stream, uint32_t slot, uint32_t prompt_len, const void* src,
+                                       uint64_t src_bytes) {
+    Impl& m = *impl_;
+    if (slot >= m.slots.size()) return bad("import_slot_kv: slot out of range");
+    const uint32_t w    = std::min(prompt_len, m.cfg.sliding_window);
+    const uint64_t want = slot_snapshot_bytes(prompt_len);
+    if (w == 0u || want == 0u) {
+        m.slots[slot].kv_len = prompt_len;
+        m.slots[slot].lo     = prompt_len;
+        return Status::Ok();
+    }
+    if (src == nullptr || src_bytes < want) return bad("import_slot_kv: source buffer too small");
+    const uint64_t rb    = uint64_t(m.KVl) * 2u;
+    const uint32_t s0    = mg_df_detail::ring_slot(prompt_len - w, kMgDfRingCap);
+    const uint32_t first = std::min(w, kMgDfRingCap - s0);
+    const auto*    q     = static_cast<const uint8_t*>(src);
+    for (uint32_t l = 0u; l < m.cfg.num_layers; ++l) {
+        for (uint32_t kv = 0u; kv < 2u; ++kv) {
+            const uint64_t base = uint64_t(slot) * m.slot_bytes + (uint64_t(l) * 2u + kv) * m.plane_bytes;
+            MDF_TRY(stream.copy_h2d_async(m.kv_slab.view(base + uint64_t(s0) * rb, uint64_t(first) * rb), q,
+                                          uint64_t(first) * rb));
+            if (w > first) {
+                MDF_TRY(stream.copy_h2d_async(m.kv_slab.view(base, uint64_t(w - first) * rb),
+                                              q + uint64_t(first) * rb, uint64_t(w - first) * rb));
+            }
+            q += uint64_t(w) * rb;
+        }
+    }
+    MDF_TRY(stream.synchronize());
+    m.slots[slot].kv_len = prompt_len;
+    m.slots[slot].lo     = prompt_len - w;
+    return Status::Ok();
+}
+
 Status MgDFlashDrafter::ingest(CudaStream& stream, uint32_t slot, uint32_t pos0, uint32_t n, uint32_t tap_row0) {
     Impl& m = *impl_;
     if (slot >= m.slots.size()) return bad("ingest: slot out of range");

@@ -178,6 +178,7 @@
 #include "stator/kernels.hpp"
 
 #include "armature/morph_spec.hpp"
+#include "armature/recurrent_cache.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -787,9 +788,12 @@ struct MuseGlimmerEngine::Impl {
     std::unique_ptr<MgDFlashDrafter>   df;    // DFlash-2 drafter (SpecMode::DFlash); destroyed before comm / stream / dev
     PrefillOverlap                     ovl;   // prefill_overlap / commit_overlap aux stream + events; destroyed before df /
                                               // comm / stream / dev
-    std::unique_ptr<MgSwaRingPool>     rings;
+    std::unique_ptr<MgSwaRingPool>        rings;
     std::vector<std::unique_ptr<MgSlotState>> slots;
-    std::vector<uint8_t>               slot_busy;
+    std::vector<uint8_t>                  slot_busy;
+    std::unique_ptr<MgStateCodec>         codec;
+    armature::cache::RecurrentPrefixCache prefix_cache;
+    bool                                  prefix_cache_on = false;
 
     bool     tp = false;
     uint32_t W = 1, rank = 0;
@@ -860,10 +864,10 @@ struct MuseGlimmerEngine::Impl {
     bool                r2_batch_draft             = false;  // w12_batch_tree && !STATOR_NO_MG_R2_BATCH_DRAFT
     bool                r2_multi_graft             = false;  // r1_morph && !STATOR_NO_MG_R2_MULTI_GRAFT
     bool                r2_tail128                 = false;  // !STATOR_NO_MG_R1_TAIL_ABSORB && !STATOR_NO_MG_R2_TAIL128
-    // Round 3 routing (latched ONCE in create(); cross-checked by tp_check_peer word 11; default ON, kill switches):
+    // Round 3 routing (latched ONCE in create(); cross-checked by tp_check_peer word 11):
     bool                r3_reg_norm_quant          = false;  // prefill_fused_quant && !strict && !STATOR_NO_MG_R3_REG_NORM_QUANT
-    bool                r3_l2_strip                = false;  // w12_fused_gate_up_bm128 && !strict && !STATOR_NO_MG_R3_L2_STRIP
-    bool                r3_morph_curve             = false;  // r1_morph && !STATOR_NO_MG_R3_MORPH_CURVE
+    bool                r3_l2_strip                = false;  // w12_fused_gate_up_bm128 && !strict && STATOR_MG_R3_L2_STRIP && !NO_
+    bool                r3_morph_curve             = false;  // r1_morph && STATOR_MG_R3_MORPH_CURVE && !STATOR_NO_MG_R3_MORPH_CURVE
     MgAdaptiveBudgetCfg adap_budget_cfg{};                   // STATOR_MG_G13_R16_MS / STATOR_MG_G13_R32_MS (defaults 49/54)
     // Wave G5b routing (latched ONCE in create(); cross-checked by tp_check_peer word 9 bits 23 / 24):
     bool     comb31_v2           = false;  // tree_verify && mg_comb31_v2_latched() (=> MgTreeBuildOptions::comb31_v2)
@@ -967,9 +971,11 @@ struct MuseGlimmerEngine::Impl {
         bool                 decoding = false;
         uint32_t             prefill_done = 0;
         uint32_t             prefill_end = 0;  // prompt_len - 1 (default) or prompt_len (prefill_first_tok)
+        uint32_t             cached_tokens = 0;
         uint32_t             chunk = 0;
         bool                 exact_prefill = false;
         bool                 prefill_first_tok = false;
+        bool                 allow_prefix_cache = true;
         bool                 done = false;
         bool                 cancel_latched = false;
         bool                 events = true;
@@ -2762,13 +2768,170 @@ struct MuseGlimmerEngine::Impl {
         return std::min(by_tokens, by_ctx);
     }
 
-    void set_status(uint32_t slot, bool busy, uint32_t prompt, uint32_t decoded) {
+    void set_status(uint32_t slot, bool busy, uint32_t prompt, uint32_t decoded, uint32_t cached = 0u) {
         if (slot >= status.size()) return;
         std::lock_guard<std::mutex> lk(state_mu);
         status[slot].is_processing = busy;
         status[slot].prompt_tokens = prompt;
-        status[slot].cached_tokens = 0;
+        status[slot].cached_tokens = cached;
         status[slot].decoded_tokens = decoded;
+    }
+
+    // =================================================================================================================
+    // Prefix cache (RecurrentPrefixCache + MgStateCodec + whole full-attention KV pages + optional DFlash-2 KV ring)
+    // =================================================================================================================
+    static constexpr uint64_t align_up_snap(uint64_t v) noexcept {
+        return (v + kMgSnapshotAlign - 1u) / kMgSnapshotAlign * kMgSnapshotAlign;
+    }
+
+    static FullLayerKVViews codec_pool_views(void* ctx, const SequenceKVState&, uint32_t layer) {
+        const auto* self = static_cast<const Impl*>(ctx);
+        FullLayerKVViews v{};
+        if (layer < self->mc.num_full_layers && self->kv_plane_bytes > 0u) {
+            v.kv_cache_k = self->kv_pool.view((uint64_t(layer) * 2u + 0u) * self->kv_plane_bytes, self->kv_plane_bytes);
+            v.kv_cache_v = self->kv_pool.view((uint64_t(layer) * 2u + 1u) * self->kv_plane_bytes, self->kv_plane_bytes);
+        }
+        return v;
+    }
+
+    SequenceKVState make_seq_kv(uint32_t slot, uint32_t seq_len) const {
+        SequenceKVState kv{};
+        kv.seq_len  = seq_len;
+        kv.kv_dtype = KVDtype::BF16;
+        kv.family   = slots[slot].get();
+        kv.full_page_ids.resize(max_blocks);
+        for (uint32_t b = 0u; b < max_blocks; ++b) {
+            kv.full_page_ids[b] = static_cast<int32_t>(slot * max_blocks + b);
+        }
+        return kv;
+    }
+
+    // Looks up the longest cached prefix <= min(prompt_len - 1, prefill_end) (leaving >= 1 tail token so logits and
+    // DFlash taps are 100% fresh and 0-bit identical to cold prefill), restores via MgStateCodec + whole full-attention
+    // pages + optional DFlash-2 KV ring, and updates cached_tokens + Prometheus metrics.
+    void lookup_and_restore_prefix(Active& a) {
+        if (!prefix_cache_on || !codec || !a.allow_prefix_cache || a.prompt_len < 2u || a.prefill_end == 0u) return;
+        {
+            std::lock_guard<std::mutex> lk(state_mu);
+            metrics.prefix_cache_queries_tot += a.prompt_len;
+        }
+        const uint32_t max_match = std::min<uint32_t>(a.prompt_len - 1u, a.prefill_end);
+        armature::cache::RecurrentPrefixMatch match;
+        const Status lst =
+            prefix_cache.lookup_longest(std::span<const int32_t>(a.toks.data(), a.prompt_len), max_match, &match);
+        if (!lst.ok() || match.matched_tokens == 0u || match.matched_tokens > max_match) return;
+
+        const uint32_t M = static_cast<uint32_t>(match.matched_tokens);
+        const MgStateCodec::Layout L = MgStateCodec::compute_layout(mc, pt, M);
+        const uint64_t row_bytes = uint64_t(Hkvl) * head_dim * 2u;
+        const uint64_t full_pages_bytes = uint64_t(mc.num_full_layers) * 2u * uint64_t(L.base) * row_bytes;
+        const uint64_t full_pages_aligned = align_up_snap(full_pages_bytes);
+        const uint64_t want_df_bytes = df ? df->slot_snapshot_bytes(M) : 0u;
+        const uint64_t df_aligned = align_up_snap(want_df_bytes);
+        const uint64_t want_total = L.total + full_pages_aligned + df_aligned;
+
+        if (match.meta.user_meta[0] != uint64_t(M) || match.meta.user_meta[1] != L.total ||
+            match.meta.user_meta[2] != full_pages_bytes || match.meta.user_meta[3] != want_df_bytes ||
+            match.payload_bytes != want_total || match.payload == nullptr) {
+            return;
+        }
+
+        RecurrentStateSnapshot snap;
+        Status rst = cache::AlignedBuffer::allocate(L.total, &snap.payload);
+        if (rst.ok()) {
+            std::memcpy(snap.payload.ptr, match.payload.get(), static_cast<size_t>(L.total));
+            MgStateCodec::describe_snapshot(L, M, &snap);
+            SequenceKVState kv = make_seq_kv(a.slot, M);
+            rst = codec->restore(kv, *stream, snap, M);
+        }
+        if (rst.ok() && full_pages_bytes > 0u) {
+            const uint8_t* src = match.payload.get() + L.total;
+            const uint64_t slot_off = uint64_t(a.slot) * max_blocks * pt * row_bytes;
+            const uint64_t copy_len = uint64_t(L.base) * row_bytes;
+            for (uint32_t f = 0u; f < mc.num_full_layers && rst.ok(); ++f) {
+                for (uint32_t kvi = 0u; kvi < 2u && rst.ok(); ++kvi) {
+                    const uint64_t plane_off = (uint64_t(f) * 2u + kvi) * kv_plane_bytes;
+                    rst = stream->copy_h2d_async(kv_pool.view(plane_off + slot_off, copy_len), src, copy_len);
+                    src += copy_len;
+                }
+            }
+            if (rst.ok()) rst = stream->synchronize();
+        }
+        if (rst.ok() && want_df_bytes > 0u) {
+            const uint8_t* df_src = match.payload.get() + L.total + full_pages_aligned;
+            rst = df->import_slot_kv(*stream, a.slot, M, df_src, want_df_bytes);
+        } else if (rst.ok() && df != nullptr) {
+            rst = df->skip_to(a.slot, M);
+        }
+        if (!rst.ok()) {
+            slots[a.slot]->reset();
+            if (df) df->reset_slot(a.slot);
+            return;
+        }
+
+        a.prefill_done    = M;
+        a.cached_tokens   = M;
+        a.m.cached_tokens = M;
+        if (match.from_ssd) {
+            a.m.ssd_load_ms    = match.ssd_secs * 1000.0;
+            a.m.ssd_read_bytes = match.ssd_bytes;
+        }
+        std::lock_guard<std::mutex> lk(state_mu);
+        metrics.prefix_cache_hits_total += M;
+        if (match.from_ssd) {
+            metrics.ssd_cache_hits_total     += 1u;
+            metrics.ssd_cache_read_bytes_tot += match.ssd_bytes;
+            metrics.ssd_cache_read_secs_tot  += match.ssd_secs;
+        }
+    }
+
+    // Captures a prompt-boundary snapshot at `snap_len` tokens (after prefill has committed [0, snap_len)).
+    void capture_prefix_snapshot(const Active& a, uint32_t snap_len) {
+        if (!prefix_cache_on || !codec || !a.allow_prefix_cache || snap_len == 0u || snap_len > a.prompt_len) return;
+        const std::span<const int32_t> pfx(a.toks.data(), snap_len);
+        if (prefix_cache.contains(pfx)) return;
+        if (slots[a.slot]->cursor.seq_len < snap_len) return;
+
+        const MgStateCodec::Layout L = MgStateCodec::compute_layout(mc, pt, snap_len);
+        const uint64_t row_bytes = uint64_t(Hkvl) * head_dim * 2u;
+        const uint64_t full_pages_bytes = uint64_t(mc.num_full_layers) * 2u * uint64_t(L.base) * row_bytes;
+        const uint64_t full_pages_aligned = align_up_snap(full_pages_bytes);
+        const uint64_t df_bytes = (df && df->slot_kv_len(a.slot) >= snap_len) ? df->slot_snapshot_bytes(snap_len) : 0u;
+        if (df != nullptr && df_bytes == 0u && snap_len > 0u && df->slot_snapshot_bytes(snap_len) > 0u) return;
+        const uint64_t df_aligned = align_up_snap(df_bytes);
+        const uint64_t total_bytes = L.total + full_pages_aligned + df_aligned;
+
+        const SequenceKVState kv = make_seq_kv(a.slot, snap_len);
+        RecurrentStateSnapshot snap;
+        if (!codec->capture(kv, *stream, snap_len, &snap).ok()) return;
+        if (snap.payload.size != L.total || snap.payload.ptr == nullptr) return;
+
+        std::vector<uint8_t> buf(static_cast<size_t>(total_bytes), 0u);
+        std::memcpy(buf.data(), snap.payload.ptr, static_cast<size_t>(L.total));
+
+        if (full_pages_bytes > 0u) {
+            uint8_t* dst = buf.data() + L.total;
+            const uint64_t slot_off = uint64_t(a.slot) * max_blocks * pt * row_bytes;
+            const uint64_t copy_len = uint64_t(L.base) * row_bytes;
+            for (uint32_t f = 0u; f < mc.num_full_layers; ++f) {
+                for (uint32_t kvi = 0u; kvi < 2u; ++kvi) {
+                    const uint64_t plane_off = (uint64_t(f) * 2u + kvi) * kv_plane_bytes;
+                    if (!stream->copy_d2h_async(dst, kv_pool.view(plane_off + slot_off, copy_len), copy_len).ok()) {
+                        return;
+                    }
+                    dst += copy_len;
+                }
+            }
+            if (!stream->synchronize().ok()) return;
+        }
+        if (df_bytes > 0u) {
+            if (!df->export_slot_kv(*stream, a.slot, snap_len, buf.data() + L.total + full_pages_aligned, df_bytes).ok()) {
+                return;
+            }
+        }
+        armature::cache::RecurrentEntryMeta meta{};
+        meta.user_meta = {uint64_t(snap_len), L.total, full_pages_bytes, df_bytes};
+        (void)prefix_cache.put(pfx, buf, meta, /*pinned=*/false);
     }
 
     // =================================================================================================================
@@ -3067,7 +3230,7 @@ struct MuseGlimmerEngine::Impl {
             std::lock_guard<std::mutex> lk(state_mu);
             metrics.generation_tokens_total += 1u;
         }
-        set_status(a.slot, true, a.prompt_len, a.gen);
+        set_status(a.slot, true, a.prompt_len, a.gen, a.cached_tokens);
         FinishReason fr = FinishReason::None;
         if (is_stop(a, tok)) {
             fr = FinishReason::Stop;
@@ -3115,10 +3278,12 @@ struct MuseGlimmerEngine::Impl {
         a.prefill_first_tok = w12_prefill_first_tok;
         a.prefill_end = a.prefill_first_tok ? a.prompt_len : (a.prompt_len - 1u);
         a.prefill_done = 0;
+        a.cached_tokens = 0;
         if (a.chunk == 0u) a.chunk = chunk_rows;
         a.exact_prefill = a.exact_prefill || cfg.strict_rows_exact;
         a.decoding = false;
-        set_status(slot, true, a.prompt_len, 0);
+        lookup_and_restore_prefix(a);
+        set_status(slot, true, a.prompt_len, 0, a.cached_tokens);
         active.push_back(std::move(a));
         return true;
     }
@@ -3173,7 +3338,10 @@ struct MuseGlimmerEngine::Impl {
             st.cursor.advance(n);
             a.prefill_done += n;
             if (a.prefill_done < a.prefill_end) return Status::Ok();
-            morph_sync(a);  // host-only n-gram ingest of the prompt while the last chunk runs on the GPU
+        }
+        morph_sync(a);  // host-only n-gram ingest of the prompt (including full prefix-cache hits)
+        if (a.prefill_end > a.cached_tokens && a.prefill_end > 0u) {
+            capture_prefix_snapshot(a, a.prefill_end);
         }
         if (a.prefill_first_tok && last_n > 0u) {
             if (a.req.sampling.max_tokens == 0u) {
@@ -3952,8 +4120,10 @@ struct MuseGlimmerEngine::Impl {
         a.seq_id = 0x40000000u | (next_seq_id++ & 0x3FFFFFFFu);
         a.chunk = o.token_by_token != 0u ? 1u : (o.prefill_chunk > 0u ? std::min(o.prefill_chunk, chunk_rows) : chunk_rows);
         a.exact_prefill = o.token_by_token != 0u;
+        a.allow_prefix_cache = (o.verify_rows == 0u && o.token_by_token == 0u);
         if (!admit_begin(std::move(a))) return Status::Err(ErrorCode::Busy, "muse_glimmer debug: no free slot");
         Active& r = active.back();
+        out->cached_tokens = r.cached_tokens;
         MgSlotState& st = *slots[r.slot];
         Status s = Status::Ok();
         if (o.verify_rows > 0u) {
@@ -5313,11 +5483,11 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
     //   STATOR_NO_MG_R2_MULTI_GRAFT=1 : revert multi-branch MorphGraft comb grafting to Round 1's single graft
     I.r2_batch_draft = I.w12_batch_tree && !env_flag(kMgNoR2BatchDraftEnv);
     I.r2_multi_graft = I.r1_morph && !env_flag(kMgNoR2MultiGraftEnv);
-    // Round 3 (reg_norm_quant + morph_curve + busy_chunk=1024 default ON; L2_STRIP opt-in default OFF per #21575):
+    // Round 3 (reg_norm_quant + busy_chunk=1024 default ON; L2_STRIP #21575 & MORPH_CURVE #21577 opt-in default OFF):
     I.r3_reg_norm_quant = I.prefill_fused_quant && !I.cfg.strict_rows_exact && !env_flag(kMgNoR3RegNormQuantEnv);
     I.r3_l2_strip       = I.w12_fused_gate_up_bm128 && !I.cfg.strict_rows_exact &&
                           env_flag(kMgR3L2StripEnv) && !env_flag(kMgNoR3L2StripEnv);
-    I.r3_morph_curve    = I.r1_morph && !env_flag(kMgNoR3MorphCurveEnv);
+    I.r3_morph_curve    = I.r1_morph && env_flag(kMgR3MorphCurveEnv) && !env_flag(kMgNoR3MorphCurveEnv);
 
     // Scratch + pinned metadata FIRST so the KV auto-budget below sees the memory the engine already holds.
     MGE_TRY(I.init_scratch());
@@ -5404,6 +5574,55 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
         buf.append(reinterpret_cast<const char*>(I.w->model_fp().data()), I.w->model_fp().size());
         buf.append(mc.json_sha);
         I.build_fp = format::blake3_hash(buf.data(), buf.size());
+    }
+    // Prefix cache (TP=1): MgStateCodec + whole full-attention KV pages + optional DFlash-2 KV ring backed by
+    // armature::cache::RecurrentPrefixCache (RAM LRU + optional O_DIRECT SSD tier). Rollback: STATOR_NO_MG_PREFIX_CACHE=1.
+    {
+        const bool has_cache_tier =
+            (I.cfg.ram_cache_max_bytes > 0u) || (!I.cfg.ssd_cache_dir.empty() && I.cfg.ssd_cache_max_bytes > 0u);
+        const bool want_prefix_cache =
+            I.cfg.enable_prefix_cache && !I.tp && !env_flag(kMgNoPrefixCacheEnv) && has_cache_tier;
+        if (want_prefix_cache) {
+            I.codec = std::make_unique<MgStateCodec>(mc, I.pt);
+            I.codec->set_pool_views(&Impl::codec_pool_views, &I);
+
+            format::Blake3Hasher fh;
+            fh.update(I.build_fp.data(), I.build_fp.size());
+            fh.update(I.w->model_fp().data(), I.w->model_fp().size());
+            const uint32_t numerics_flags =
+                (I.cfg.strict_rows_exact ? 1u : 0u) | (I.w4a16_mma ? 2u : 0u) | (I.mxf4_prefill ? 4u : 0u) |
+                ((I.mxf4_terms & 3u) << 3) | (I.g12_prefill_attn_fast ? 32u : 0u) |
+                (I.r3_reg_norm_quant ? 64u : 0u) | (I.df_on ? 128u : 0u);
+            const uint32_t layout_words[12] = {
+                uint32_t(kMgCodecLayoutVersion),
+                static_cast<uint32_t>(I.cfg.kv_dtype),
+                I.pt,
+                I.win,
+                I.cap,
+                I.mc.num_swa_layers,
+                I.mc.num_full_layers,
+                I.Hkvl,
+                head_dim,
+                I.cfg.tp_size,
+                I.cfg.tp_rank,
+                numerics_flags,
+            };
+            fh.update(layout_words, sizeof(layout_words));
+            if (I.df) {
+                const uint32_t df_words[5] = {I.df->config().num_layers, I.df->config().sliding_window,
+                                              I.df->config().num_kv_heads, I.df->config().head_dim, I.df_T};
+                fh.update(df_words, sizeof(df_words));
+            }
+            armature::cache::RecurrentPrefixCacheConfig rcfg{};
+            rcfg.ram_max_bytes       = I.cfg.ram_cache_max_bytes;
+            rcfg.ssd_dir             = I.cfg.ssd_cache_dir;
+            rcfg.ssd_max_bytes       = I.cfg.ssd_cache_dir.empty() ? 0u : I.cfg.ssd_cache_max_bytes;
+            rcfg.max_pinned_fraction = 0.50;
+            rcfg.family              = "muse_glimmer";
+            rcfg.build_fp            = fh.finalize();
+            MGE_TRY(I.prefix_cache.open(rcfg));
+            I.prefix_cache_on = I.prefix_cache.is_open();
+        }
     }
     I.status.resize(nslots);
     for (uint32_t i = 0; i < nslots; ++i) {
@@ -5602,7 +5821,7 @@ ServerInfo MuseGlimmerEngine::server_info() const {
     s.busy_chunk = I.busy_chunk_rows;
     s.spec_max_k = I.df_on ? I.df_k : 0u;
     s.tp_size = I.cfg.tp_size;
-    s.ssd_cache_on = false;
+    s.ssd_cache_on = I.prefix_cache_on && !I.cfg.ssd_cache_dir.empty();
     s.cuda_graphs_on = I.graphs_on;
     return s;
 }
@@ -5634,6 +5853,7 @@ MgEngineReport MuseGlimmerEngine::report() const noexcept {
     r.scratch_bytes = I.scratch_bytes;
     r.max_pass_rows = I.chunk_rows;
     r.dflash_on = I.df_on;
+    r.prefix_cache_on = I.prefix_cache_on;
     r.spec_k = I.df_on ? I.df_k : 0u;
     if (I.df) {
         r.dflash_bytes            = I.df->device_bytes();

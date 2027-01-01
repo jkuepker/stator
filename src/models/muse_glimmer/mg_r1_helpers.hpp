@@ -39,10 +39,13 @@ inline constexpr const char* kMgNoR2Tail128Env       = "STATOR_NO_MG_R2_TAIL128"
 // Round 3 flags & constants (latched once at engine init).
 // L2_STRIP is opt-in default OFF: STATOR_MG_PROFILE (#21575) proved 8x 512-row strips re-read W_gate+W_up (+55 ms)
 // outweighing the -23 ms win from reg_norm_quant. Keep STATOR_MG_R3_L2_STRIP=1 for opt-in testing.
+// MORPH_CURVE is opt-in default OFF per spark1 #21577 empirical A/B; keep STATOR_MG_R3_MORPH_CURVE=1 for opt-in.
 inline constexpr const char* kMgNoR3RegNormQuantEnv  = "STATOR_NO_MG_R3_REG_NORM_QUANT";
 inline constexpr const char* kMgR3L2StripEnv         = "STATOR_MG_R3_L2_STRIP";
 inline constexpr const char* kMgNoR3L2StripEnv       = "STATOR_NO_MG_R3_L2_STRIP";
+inline constexpr const char* kMgR3MorphCurveEnv      = "STATOR_MG_R3_MORPH_CURVE";
 inline constexpr const char* kMgNoR3MorphCurveEnv    = "STATOR_NO_MG_R3_MORPH_CURVE";
+inline constexpr const char* kMgNoPrefixCacheEnv     = "STATOR_NO_MG_PREFIX_CACHE";
 inline constexpr uint32_t    kMgR3L2StripRows        = 512;  // 512 x 19968 x 2 B = 19.5 MiB < 24 MiB GB10 L2
 
 // ---- 2. tail-chunk absorption -----------------------------------------------------------------------------------------
