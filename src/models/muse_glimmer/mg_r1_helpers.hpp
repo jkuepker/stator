@@ -79,6 +79,9 @@ constexpr uint32_t mg_prefill_step_absorb(uint32_t step_chunk, uint32_t req_chun
 // Round 3: 1024 matches kBM * kGroupM = 128 * 8 = 1024 L2 super-group so 1K prompts complete in 1 pass and 4K c=4
 // avoids tiny-chunk overhead while keeping inter-decode chunk stalls <= 320 ms.
 inline constexpr uint32_t kMgR2DefaultBusyChunk = 1024;
+// Campaign 2 Round 2: bursts are drained at the full chunk (mg_c2r2_helpers.hpp), so busy_chunk only paces true late
+// arrivals and EngineConfig::busy_chunk is honoured as configured (2048 when unset).
+inline constexpr uint32_t kMgC2R2DefaultBusyChunk = 2048;
 
 // Pure constexpr unsigned decimal parser clamped to [lo, hi]; nullptr / "" / malformed => dflt.
 constexpr uint32_t mg_r2_parse_u32_clamped(const char* s, uint32_t lo, uint32_t hi, uint32_t dflt) noexcept {
@@ -107,16 +110,18 @@ constexpr uint32_t mg_r2_parse_u32_clamped(const char* s, uint32_t lo, uint32_t 
 //   * else => min(kMgR2DefaultBusyChunk (1024), cfg_busy_chunk) clamped to [min_chunk, chunk_rows].
 //     Note: EngineConfig::busy_chunk defaults to 2048 (indistinguishable from unset), so values > 1024 are capped
 //     to the Round 3 1024-row default unless overridden explicitly via STATOR_MG_R2_BUSY_CHUNK.
+//   * honor_cfg (C2R2, off under STATOR_NO_MG_C2R2_BURST_DRAIN=1) => cfg_busy_chunk (2048 when 0), same final clamp.
 constexpr uint32_t mg_resolve_busy_chunk(uint32_t chunk_rows, uint32_t cfg_busy_chunk, const char* env_busy,
                                          bool disabled, bool strict_exact,
-                                         uint32_t min_chunk = kMaxVerifyRows) noexcept {
+                                         uint32_t min_chunk = kMaxVerifyRows, bool honor_cfg = false) noexcept {
     if (strict_exact || disabled || chunk_rows <= min_chunk) return chunk_rows;
-    const uint32_t dflt = kMgR2DefaultBusyChunk < chunk_rows ? kMgR2DefaultBusyChunk : chunk_rows;
+    const uint32_t base = honor_cfg ? kMgC2R2DefaultBusyChunk : kMgR2DefaultBusyChunk;
+    const uint32_t dflt = base < chunk_rows ? base : chunk_rows;
     if (env_busy != nullptr && env_busy[0] != '\0') {
         return mg_r2_parse_u32_clamped(env_busy, min_chunk, chunk_rows, dflt);
     }
-    uint32_t target = kMgR2DefaultBusyChunk;
-    if (cfg_busy_chunk > 0u && cfg_busy_chunk < target) target = cfg_busy_chunk;
+    uint32_t target = base;
+    if (cfg_busy_chunk > 0u && (honor_cfg || cfg_busy_chunk < target)) target = cfg_busy_chunk;
     if (target < min_chunk) target = min_chunk;
     if (target > chunk_rows) target = chunk_rows;
     return target;

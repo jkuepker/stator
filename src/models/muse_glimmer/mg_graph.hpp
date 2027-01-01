@@ -103,6 +103,8 @@ struct MgEngineReport {
     uint64_t r2_busy_chunk_prefills = 0;         // Round 2 prefill passes throttled by busy_chunk
     uint64_t r2_busy_chunk_batched_prefills = 0; // Round 2 throttled prefill passes taking the >16-row batched path
     uint64_t r2_tail128_absorbs = 0;             // Round 2 prefill passes absorbing a 65..128-row prompt tail
+    uint64_t c2r2_burst_drain_prefills = 0;      // C2R2 full-chunk prefill passes run while burst peers were decoding
+    uint64_t c2r2_async_commits = 0;             // C2R2 batch tree commits overlapped on the aux stream
     uint32_t spec_k         = 0;  // DFlash-2 max draft length (1..15; 0 when off)
     uint64_t dflash_bytes   = 0;  // drafter device bytes (weights + KV rings + workspace)
     uint64_t dflash_graph_captures = 0;

@@ -10,9 +10,11 @@
 //      (memcmp) for every R containing it, SWA + paged, split on / off, gated / ungated, all hist values above;
 //      repeat run bitwise
 //   3. guards (Unsupported shapes / alignment, InvalidArgument like the exact launchers) + resource audit
-//      (4 kernels, localSizeBytes == 0)
+//      (8 kernels, localSizeBytes == 0)
 //   4. GB10 microbench (informational): ms per call, exact vs MMA, hist 128 / 512 / 2048 / 8192 x R 1 / 16 / 31 / 64
 //      (16 q / 1 kv heads = TP=2 rank, split-KV on)
+//   5. Campaign 2 Round 2 multi-slot launches (rollback STATOR_NO_MG_C2R2_BATCH_Z=1): one batched call == one solo call
+//      per slot, memcmp, for 1 .. 4 slots with different histories, trees, rings / block tables and padding
 //
 // Exit code: 0 = pass, 1 = failure, 77 = no CUDA device.
 
@@ -457,6 +459,102 @@ void guard_tests() {
 }
 
 // =====================================================================================================================
+// 5. Multi-slot launch == per-slot solo launches
+// =====================================================================================================================
+void batch_case(bool paged, uint32_t n_slots, uint32_t rows, uint32_t kh, bool split, bool gated, uint64_t seed) {
+    Rng              r(seed);
+    constexpr size_t kHd  = mgk::kMgHeadDim;
+    const uint32_t   qh   = kh * mgk::kMgTreeMmaGroup, cap = 2048u, pt = 16u, blocks = 320u, pages = 4u * blocks;
+    const size_t     sq   = qh * kHd, sk = kh * kHd;
+    const size_t     nkv  = (paged ? size_t(pages) * pt : size_t(4u) * cap) * sk;
+    const size_t     all  = kMgTreeMaxNodes;
+    Managed<uint16_t>      q(all * sq), ks(all * sk), vs(all * sk), gate(all * sq), kk(nkv), vv(nkv), ref(all * sq),
+        got(all * sq);
+    Managed<int32_t>       table(size_t(4u) * blocks);
+    Managed<float>         part(mgk::mg_tree_attn_mma_partial_bytes(kMgTreeMaxNodes, qh) / 4u);
+    Managed<MgTreeMetaDev> meta(4);
+    if (!q.p || !ks.p || !vs.p || !gate.p || !kk.p || !vv.p || !ref.p || !got.p || !table.p || !part.p || !meta.p) {
+        report(false, "batch case alloc");
+        return;
+    }
+    fill_bf16(q.p, q.n, r, 2.0f);
+    fill_bf16(ks.p, ks.n, r, 1.0f);
+    fill_bf16(vs.p, vs.n, r, 1.0f);
+    fill_bf16(gate.p, gate.n, r, 4.0f);
+    fill_bf16(kk.p, kk.n, r, 1.0f);
+    fill_bf16(vv.p, vv.n, r, 1.0f);
+    std::memset(ref.p, 0x5A, ref.bytes());
+    std::memset(got.p, 0x5A, got.bytes());  // rows outside every slice must stay untouched
+    for (size_t i = 0; i < table.n; ++i) table.p[i] = r.below(40u) == 0u ? -1 : int32_t(r.below(pages));
+
+    constexpr int32_t       kHists[] = {0, 17, 128, 1023, 2048, 4095};
+    mg::MgBatchTreeSlotDesc d[mg::kMgBatchTreeZ];
+    for (uint32_t b = 0; b < n_slots; ++b) {
+        const Kind kind   = b % 3u == 0u ? Kind::Comb : (b % 3u == 1u ? Kind::Chain : Kind::Random);
+        meta.p[b]         = make_meta(kind, kHists[r.below(6u)], r);
+        meta.p[b].n_nodes = int32_t(1u + r.below(rows));  // padding rows behind the live ones
+        d[b].meta         = meta.p + b;
+        d[b].row_off      = uint64_t(n_slots - 1u - b) * rows;  // descending slices: z order != row order
+        d[b].k_ring       = paged ? nullptr : kk.p + size_t(b) * cap * sk;
+        d[b].v_ring       = paged ? nullptr : vv.p + size_t(b) * cap * sk;
+        d[b].block_table  = paged ? table.p + size_t(b) * blocks : nullptr;
+    }
+    float*          pp = split ? part.p : nullptr;
+    const uint64_t  pb = split ? part.bytes() : 0u;
+    const uint16_t* gt = gated ? gate.p : nullptr;
+    const float     sc = mgk::kMgSoftmaxScale;
+    mgk::MgPagedKv  kv{kk.p, vv.p, nullptr, nullptr, nullptr, pt, pages, blocks, KVDtype::BF16};
+    bool            ok = true;
+    for (uint32_t b = 0; ok && b < n_slots; ++b) {
+        const size_t    o  = d[b].row_off;
+        const uint16_t* gb = gated ? gate.p + o * sq : nullptr;
+        kv.block_table     = d[b].block_table;
+        const Status st =
+            paged ? mgk::mg_full_attn_tree_mma(nullptr, q.p + o * sq, ks.p + o * sk, vs.p + o * sk, kv, ref.p + o * sq,
+                                               pp, pb, rows, qh, kh, kHd, d[b].meta, sc, gb)
+                  : mgk::mg_swa_attn_tree_mma(nullptr, q.p + o * sq, ks.p + o * sk, vs.p + o * sk, d[b].k_ring,
+                                              d[b].v_ring, ref.p + o * sq, pp, pb, rows, qh, kh, kHd, cap, 2048u,
+                                              d[b].meta, sc, gb);
+        ok = st.ok() && dev_sync();
+    }
+    kv.block_table  = nullptr;
+    const Status st = paged ? mgk::mg_full_attn_tree_mma_batch(nullptr, q.p, ks.p, vs.p, kv, d, n_slots, got.p, pp, pb,
+                                                               rows, qh, kh, kHd, sc, gt)
+                            : mgk::mg_swa_attn_tree_mma_batch(nullptr, q.p, ks.p, vs.p, d, n_slots, got.p, pp, pb, rows,
+                                                              qh, kh, kHd, cap, 2048u, sc, gt);
+    if (!st.ok()) std::printf("  batch: %s\n", st.message.c_str());
+    ok = ok && st.ok() && dev_sync();
+    report(ok && std::memcmp(ref.p, got.p, ref.bytes()) == 0,
+           "%s batch of %u slots x %u rows (%u/%u heads, split %d, gate %d) == solo launches (memcmp)",
+           paged ? "full" : "SWA", n_slots, rows, qh, kh, split ? 1 : 0, gated ? 1 : 0);
+}
+
+void batch_guards() {
+    Managed<uint16_t>      b(size_t(64u) * 32u * 128u);
+    Managed<MgTreeMetaDev> meta(1);
+    mg::MgBatchTreeSlotDesc d[2];
+    for (uint32_t i = 0; i < 2u; ++i) d[i] = {meta.p, b.p + 8192, b.p + 16384, nullptr, uint64_t(i) * 4u};
+    const auto run = [&](const uint16_t* q, uint32_t n) {
+        return mgk::mg_swa_attn_tree_mma_batch(nullptr, q, b.p + 4096, b.p + 6144, d, n, b.p + 32768, nullptr, 0, 4, 16,
+                                               1, 128, 2048, 2048)
+            .code;
+    };
+    bool ok = run(nullptr, 2) == ErrorCode::InvalidArgument && run(b.p, 5) == ErrorCode::InvalidArgument &&
+              run(b.p, 0) == ErrorCode::Ok;
+    d[1].row_off = 3;  // overlaps slot 0
+    ok           = ok && run(b.p, 2) == ErrorCode::InvalidArgument;
+    d[1].row_off = 61;  // ends past row 64
+    ok           = ok && run(b.p, 2) == ErrorCode::InvalidArgument;
+    d[1].row_off = 4;
+    d[1].meta    = nullptr;
+    ok           = ok && run(b.p, 2) == ErrorCode::InvalidArgument;
+    d[1].meta    = meta.p;
+    d[1].k_ring  = b.p + 8193;  // misaligned ring of one slot
+    ok           = ok && run(b.p, 2) == ErrorCode::Unsupported;
+    report(ok, "batch guards: null base / slot meta, > 4 slots, overlapping / out-of-range slices, misaligned ring");
+}
+
+// =====================================================================================================================
 // 4. Microbench (informational)
 // =====================================================================================================================
 float time_ms(Fixture& f, bool mma, uint16_t* out, uint32_t rows, int iters) {
@@ -582,6 +680,16 @@ int main() {
     }
     rows_case(RowsCase{swa(300, 1, 7, 9), Kind::Comb, true, true}, seed++);
     rows_case(RowsCase{full(777, 2, 3, true, true), Kind::Chain, true, false}, seed++);
+
+    section("C2R2 multi-slot launch == solo launches (memcmp)");
+    constexpr uint32_t kShapes[][2] = {{1, 16}, {2, 32}, {3, 20}, {4, 16}, {4, 5}};  // n_slots, rows per slot
+    for (int paged = 0; paged < 2; ++paged) {
+        for (const auto& sh : kShapes) {
+            for (uint32_t m = 0; m < 4u; ++m)
+                batch_case(paged != 0, sh[0], sh[1], 1u + (m >> 1), (m & 1u) != 0u, m != 1u, seed++);
+        }
+    }
+    batch_guards();
 
     guard_tests();
     microbench();

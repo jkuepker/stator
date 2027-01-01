@@ -464,6 +464,73 @@ void gate_case(const GateCase& c, uint64_t seed) {
 }
 
 // =====================================================================================================================
+// 2b. Campaign 2 Round 2 multi-slot QK norm + RoPE and commits == per-slot solo calls (memcmp)
+// =====================================================================================================================
+void batch_case(uint32_t n_slots, uint32_t rows, uint32_t qh, uint32_t kh, bool rope, uint64_t seed) {
+    Rng            r(seed);
+    const uint32_t cap = 40u, pt = 8u, blocks = 16u, pages = 4u * blocks;  // small ring: the commits wrap
+    const size_t   sq = size_t(qh) * mgk::kMgHeadDim, sk = size_t(kh) * mgk::kMgHeadDim;
+    const size_t   all = kMgTreeMaxNodes, nring = size_t(4u) * cap * sk, npool = size_t(pages) * pt * sk;
+    Managed<uint16_t>      q0(all * sq), k0(all * sk), q1(all * sq), k1(all * sk);
+    Managed<uint16_t>      kr0(nring), vr0(nring), kr1(nring), vr1(nring), kp0(npool), vp0(npool), kp1(npool), vp1(npool);
+    Managed<int32_t>       table(size_t(4u) * blocks);
+    Managed<float>         inv(64);
+    Managed<MgTreeMetaDev> meta(4);
+    if (!q0.p || !k0.p || !q1.p || !k1.p || !kr0.p || !vr0.p || !kr1.p || !vr1.p || !kp0.p || !vp0.p || !kp1.p ||
+        !vp1.p || !table.p || !inv.p || !meta.p) {
+        report(false, "batch case alloc");
+        return;
+    }
+    fill_bf16(q0.p, q0.n, r, 3.0f);
+    fill_bf16(k0.p, k0.n, r, 3.0f);
+    std::memcpy(q1.p, q0.p, q0.bytes());
+    std::memcpy(k1.p, k0.p, k0.bytes());
+    mgk::mg_rope_inv_freq_host(mgk::kMgRopeTheta, mgk::kMgHeadDim, inv.p);
+    mgk::MgPagedKv            kv0{kp0.p, vp0.p, nullptr, nullptr, nullptr, pt, pages, blocks, KVDtype::BF16};
+    mgk::MgPagedKv            kv1{kp1.p, vp1.p, nullptr, nullptr, nullptr, pt, pages, blocks, KVDtype::BF16};
+    muse_glimmer::MgBatchTreeSlotDesc d[muse_glimmer::kMgBatchTreeZ];
+    for (uint32_t b = 0; b < n_slots; ++b) {
+        MgTreeMetaDev& m = meta.p[b];
+        m                = make_tree(r, int32_t(r.below(60u)), 1u + r.below(rows / 2u), 2u).meta;
+        m.n_nodes        = std::min(m.n_nodes, int32_t(rows));
+        m.n_commit       = b == 1u ? 0 : int32_t(r.below(uint32_t(m.n_nodes) + 1u));  // slot 1: finished, no commit
+        for (int32_t j = 0; j < m.n_commit; ++j) m.commit_nodes[j] = j;
+        for (uint32_t i = 0; i < blocks; ++i) table.p[b * blocks + i] = i == 5u ? -1 : int32_t(b * blocks + i);
+        d[b].meta        = &m;
+        d[b].row_off     = uint64_t(n_slots - 1u - b) * rows;
+        d[b].k_ring      = kr1.p + size_t(b) * cap * sk;
+        d[b].v_ring      = vr1.p + size_t(b) * cap * sk;
+        d[b].block_table = table.p + size_t(b) * blocks;
+    }
+    const float* iv = rope ? inv.p : nullptr;
+    bool         ok = true;
+    for (uint32_t b = 0; ok && b < n_slots; ++b) {
+        uint16_t* const qb = q0.p + d[b].row_off * sq;
+        uint16_t* const kb = k0.p + d[b].row_off * sk;
+        kv0.block_table    = d[b].block_table;
+        ok = mgk::mg_tree_qk_norm_rope_exact(nullptr, qb, kb, qb, kb, iv, rows, qh, kh, 128, d[b].meta, rope).ok() &&
+             mgk::mg_tree_kv_commit_swa_exact(nullptr, kb, kb, kr0.p + size_t(b) * cap * sk, vr0.p + size_t(b) * cap * sk,
+                                              rows, kh, 128, cap, d[b].meta)
+                 .ok() &&
+             mgk::mg_tree_kv_commit_paged_exact(nullptr, kb, kb, kv0, rows, kh, 128, d[b].meta).ok();
+    }
+    ok = ok &&
+         mgk::mg_tree_qk_norm_rope_exact_batch(nullptr, q1.p, k1.p, q1.p, k1.p, iv, d, n_slots, rows, qh, kh, 128, rope)
+             .ok() &&
+         mgk::mg_tree_kv_commit_swa_exact_batch(nullptr, k1.p, k1.p, d, n_slots, rows, kh, 128, cap).ok() &&
+         mgk::mg_tree_kv_commit_paged_exact_batch(nullptr, k1.p, k1.p, kv1, d, n_slots, rows, kh, 128).ok() && dev_sync();
+    const auto same = [](const Managed<uint16_t>& a, const Managed<uint16_t>& b) {
+        return std::memcmp(a.p, b.p, a.bytes()) == 0;
+    };
+    const bool qk = ok && same(q0, q1) && same(k0, k1), ring = ok && same(kr0, kr1) && same(vr0, vr1),
+               pool = ok && same(kp0, kp1) && same(vp0, vp1);
+    report(qk && ring && pool,
+           "batch of %u slots x %u rows (%u/%u heads, rope %d) == solo calls: qk_norm_rope %d, ring commit %d, paged "
+           "commit %d",
+           n_slots, rows, qh, kh, rope ? 1 : 0, qk ? 1 : 0, ring ? 1 : 0, pool ? 1 : 0);
+}
+
+// =====================================================================================================================
 // 3. Guards + audits
 // =====================================================================================================================
 void guard_tests() {
@@ -505,6 +572,10 @@ void guard_tests() {
     st = mgk::mg_tree_attn_kernel_attrs_for_test(&lb, &regs, &nk);
     report(st.ok() && lb == 0u && nk == 6u,
            "mg_tree_attn_kernel_attrs_for_test unchanged: %u kernels (want 6), max localSizeBytes %u (want 0)", nk, lb);
+    st = mgk::mg_tree_batch_kernel_attrs_for_test(&lb, &regs, &nk);
+    report(st.ok() && lb == 0u && nk == 3u,
+           "mg_tree_batch_kernel_attrs_for_test: %u kernels (want 3), max localSizeBytes %u (want 0), max regs %u", nk, lb,
+           regs);
 }
 
 } // namespace
@@ -567,6 +638,13 @@ int main() {
         {true, 511, 64u, 1, 16, false, 0u, 256u},     // crosses the 512 page boundary
     };
     for (const CombCase& c : cc) comb_attn_case(c, seed++);
+
+    section("C2R2 multi-slot launches == solo calls");
+    for (uint32_t i = 0; i < 12u; ++i) {
+        constexpr uint32_t kShapes[][2] = {{1, 16}, {2, 32}, {3, 20}, {4, 16}};  // n_slots, rows per slot
+        const auto&        sh           = kShapes[i % 4u];
+        batch_case(sh[0], sh[1], i < 8u ? 32u : 16u, i < 8u ? 2u : 1u, (i & 4u) == 0u, seed++);
+    }
 
     guard_tests();
 

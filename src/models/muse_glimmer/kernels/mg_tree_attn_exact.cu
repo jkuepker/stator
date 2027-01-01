@@ -349,12 +349,12 @@ __global__ void mg_tree_attn_combine_kernel(TreeArgs a) {
 // =====================================================================================================================
 // Single-launch tree QK norm + RoPE (== mg_exact.cu mg_qk_norm_rope_kernel with pos from the tree image)
 // =====================================================================================================================
-// grid (rows, q_heads + kv_heads), 64 threads: thread i owns the RoPE pair (i, i + 64) of one head.
-__global__ void mg_tree_qk_norm_rope_kernel(const uint16_t* q_in, const uint16_t* k_in, uint16_t* q_out,
-                                            uint16_t* k_out, const float* __restrict__ inv_freq, uint32_t rows,
-                                            uint32_t q_heads, uint32_t kv_heads,
-                                            const MgTreeMetaDev* __restrict__ meta, int apply_rope, float q_scale,
-                                            float k_scale, float eps) {
+// Row blockIdx.x, head blockIdx.y, 64 threads: thread i owns the RoPE pair (i, i + 64) of one head.
+__device__ __forceinline__ void qk_norm_rope_cta(const uint16_t* q_in, const uint16_t* k_in, uint16_t* q_out,
+                                                 uint16_t* k_out, const float* __restrict__ inv_freq, uint32_t rows,
+                                                 uint32_t q_heads, uint32_t kv_heads,
+                                                 const MgTreeMetaDev* __restrict__ meta, int apply_rope, float q_scale,
+                                                 float k_scale, float eps) {
     __shared__ float red[2];
     const uint32_t   r    = blockIdx.x;
     const uint32_t   hh   = blockIdx.y;
@@ -391,6 +391,37 @@ __global__ void mg_tree_qk_norm_rope_kernel(const uint16_t* q_in, const uint16_t
     dst[i + 64u] = f2bf(y1);
 }
 
+// grid (rows, q_heads + kv_heads).
+__global__ void mg_tree_qk_norm_rope_kernel(const uint16_t* q_in, const uint16_t* k_in, uint16_t* q_out,
+                                            uint16_t* k_out, const float* __restrict__ inv_freq, uint32_t rows,
+                                            uint32_t q_heads, uint32_t kv_heads,
+                                            const MgTreeMetaDev* __restrict__ meta, int apply_rope, float q_scale,
+                                            float k_scale, float eps) {
+    qk_norm_rope_cta(q_in, k_in, q_out, k_out, inv_freq, rows, q_heads, kv_heads, meta, apply_rope, q_scale, k_scale, eps);
+}
+
+// Slots of a multi-slot launch (blockIdx.z = slot index), by value in the kernel arguments.
+struct BatchSlots {
+    MgBatchTreeSlotDesc s[kMgBatchTreeZ];
+};
+BatchSlots batch_slots(const MgBatchTreeSlotDesc* slots, uint32_t n) {
+    BatchSlots b{};
+    for (uint32_t i = 0; i < n; ++i) b.s[i] = slots[i];
+    return b;
+}
+
+// grid (rows, q_heads + kv_heads, n_slots).
+__global__ void mg_tree_qk_norm_rope_batch_kernel(const uint16_t* q_in, const uint16_t* k_in, uint16_t* q_out,
+                                                  uint16_t* k_out, const float* __restrict__ inv_freq,
+                                                  const BatchSlots slots, uint32_t rows, uint32_t q_heads,
+                                                  uint32_t kv_heads, int apply_rope, float q_scale, float k_scale,
+                                                  float eps) {
+    const uint64_t row = slots.s[blockIdx.z].row_off;
+    const uint64_t qe  = row * q_heads * kMgHeadDim, ke = row * kv_heads * kMgHeadDim;
+    qk_norm_rope_cta(q_in + qe, k_in + ke, q_out + qe, k_out + ke, inv_freq, rows, q_heads, kv_heads,
+                     slots.s[blockIdx.z].meta, apply_rope, q_scale, k_scale, eps);
+}
+
 // =====================================================================================================================
 // Accepted-path commits
 // =====================================================================================================================
@@ -403,9 +434,9 @@ __device__ __forceinline__ void commit_counts(const MgTreeMetaDev* meta, uint32_
 }
 
 // SWA ring: grid-stride over (j, element) of the committed rows j in [max(0, n - ring_cap), n).
-__global__ void mg_tree_kv_commit_swa_kernel(const uint16_t* __restrict__ ks, const uint16_t* __restrict__ vs,
-                                             uint16_t* __restrict__ kr, uint16_t* __restrict__ vr, uint32_t rows,
-                                             uint32_t width, uint32_t ring_cap, const MgTreeMetaDev* __restrict__ meta) {
+__device__ __forceinline__ void commit_swa(const uint16_t* __restrict__ ks, const uint16_t* __restrict__ vs,
+                                           uint16_t* __restrict__ kr, uint16_t* __restrict__ vr, uint32_t rows,
+                                           uint32_t width, uint32_t ring_cap, const MgTreeMetaDev* __restrict__ meta) {
     const int32_t base = meta->hist_len;
     if (base < 0) return;
     int32_t n = 0, nn = 0;
@@ -423,11 +454,23 @@ __global__ void mg_tree_kv_commit_swa_kernel(const uint16_t* __restrict__ ks, co
         vr[slot * width + e] = vs[uint64_t(node) * width + e];
     }
 }
+__global__ void mg_tree_kv_commit_swa_kernel(const uint16_t* __restrict__ ks, const uint16_t* __restrict__ vs,
+                                             uint16_t* __restrict__ kr, uint16_t* __restrict__ vr, uint32_t rows,
+                                             uint32_t width, uint32_t ring_cap, const MgTreeMetaDev* __restrict__ meta) {
+    commit_swa(ks, vs, kr, vr, rows, width, ring_cap, meta);
+}
+__global__ void mg_tree_kv_commit_swa_batch_kernel(const uint16_t* __restrict__ ks, const uint16_t* __restrict__ vs,
+                                                   const BatchSlots slots, uint32_t rows, uint32_t width,
+                                                   uint32_t ring_cap) {
+    const uint64_t off = slots.s[blockIdx.z].row_off * width;
+    commit_swa(ks + off, vs + off, slots.s[blockIdx.z].k_ring, slots.s[blockIdx.z].v_ring, rows, width, ring_cap,
+               slots.s[blockIdx.z].meta);
+}
 
 // Paged pool: grid-stride over (j, element), position hist_len + j.
-__global__ void mg_tree_kv_commit_paged_kernel(const uint16_t* __restrict__ ks, const uint16_t* __restrict__ vs,
-                                               MgPagedKv kv, uint32_t rows, uint32_t width,
-                                               const MgTreeMetaDev* __restrict__ meta) {
+__device__ __forceinline__ void commit_paged(const uint16_t* __restrict__ ks, const uint16_t* __restrict__ vs,
+                                             const MgPagedKv& kv, uint32_t rows, uint32_t width,
+                                             const MgTreeMetaDev* __restrict__ meta) {
     const int32_t base = meta->hist_len;
     if (base < 0) return;
     int32_t n = 0, nn = 0;
@@ -446,6 +489,18 @@ __global__ void mg_tree_kv_commit_paged_kernel(const uint16_t* __restrict__ ks, 
         kp[o] = ks[uint64_t(node) * width + e];
         vp[o] = vs[uint64_t(node) * width + e];
     }
+}
+__global__ void mg_tree_kv_commit_paged_kernel(const uint16_t* __restrict__ ks, const uint16_t* __restrict__ vs,
+                                               MgPagedKv kv, uint32_t rows, uint32_t width,
+                                               const MgTreeMetaDev* __restrict__ meta) {
+    commit_paged(ks, vs, kv, rows, width, meta);
+}
+__global__ void mg_tree_kv_commit_paged_batch_kernel(const uint16_t* __restrict__ ks, const uint16_t* __restrict__ vs,
+                                                     MgPagedKv kv, const BatchSlots slots, uint32_t rows,
+                                                     uint32_t width) {
+    const uint64_t off = slots.s[blockIdx.z].row_off * width;
+    kv.block_table     = slots.s[blockIdx.z].block_table;
+    commit_paged(ks + off, vs + off, kv, rows, width, slots.s[blockIdx.z].meta);
 }
 
 // =====================================================================================================================
@@ -687,6 +742,97 @@ Status mg_tree_attn_ext_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_
     *max_local_bytes = mx_lb;
     *max_regs        = mx_regs;
     *num_kernels     = count;
+    return Status::Ok();
+}
+
+// =====================================================================================================================
+// Multi-slot launchers
+// =====================================================================================================================
+namespace {
+Status check_batch(const char* fn, const MgBatchTreeSlotDesc* slots, uint32_t n_slots, uint32_t rows, bool need_meta) {
+    if (!mg_batch_tree_slots_ok(slots, n_slots, rows)) return bad(fn, "bad slot slices");
+    for (uint32_t b = 0; b < n_slots; ++b) {
+        if (need_meta && slots[b].meta == nullptr) return bad(fn, "null slot meta");
+        if (!aligned(slots[b].meta, 8u)) return bad(fn, "slot meta must be 8-byte aligned");
+    }
+    return Status::Ok();
+}
+dim3 commit_grid(uint32_t rows, uint32_t width, uint32_t n_slots) {
+    return dim3(grid_1d(uint64_t(rows) * width, 256u), 1u, n_slots);
+}
+} // namespace
+
+Status mg_tree_qk_norm_rope_exact_batch(cudaStream_t stream, const uint16_t* q_in, const uint16_t* k_in,
+                                        uint16_t* q_out, uint16_t* k_out, const float* inv_freq,
+                                        const MgBatchTreeSlotDesc* slots, uint32_t n_slots, uint32_t rows,
+                                        uint32_t q_heads, uint32_t kv_heads, uint32_t head_dim, bool use_rope,
+                                        float q_scale, float k_scale, float eps) {
+    constexpr const char* fn = "mg_tree_qk_norm_rope_exact_batch";
+    if (rows == 0u || n_slots == 0u) return Status::Ok();
+    if (head_dim != kMgHeadDim) return unsupported(fn, "head_dim must be 128");
+    if (q_heads == 0u || kv_heads == 0u || uint64_t(q_heads) + kv_heads > 65535u) return bad(fn, "bad head counts");
+    if (q_in == nullptr || q_out == nullptr || k_in == nullptr || k_out == nullptr) return bad(fn, "null q / k pointer");
+    if (use_rope && inv_freq == nullptr) return bad(fn, "use_rope needs inv_freq");
+    if (Status st = check_batch(fn, slots, n_slots, rows, use_rope); !st.ok()) return st;
+    const dim3 grid(rows, q_heads + kv_heads, n_slots);
+    mg_tree_qk_norm_rope_batch_kernel<<<grid, 64, 0, stream>>>(q_in, k_in, q_out, k_out, inv_freq,
+                                                               batch_slots(slots, n_slots), rows, q_heads, kv_heads,
+                                                               use_rope ? 1 : 0, q_scale, k_scale, eps);
+    return launch_status(fn);
+}
+
+Status mg_tree_kv_commit_swa_exact_batch(cudaStream_t stream, const uint16_t* k_step_bf16, const uint16_t* v_step_bf16,
+                                         const MgBatchTreeSlotDesc* slots, uint32_t n_slots, uint32_t rows,
+                                         uint32_t kv_heads, uint32_t head_dim, uint32_t ring_cap) {
+    constexpr const char* fn = "mg_tree_kv_commit_swa_exact_batch";
+    if (rows == 0u || n_slots == 0u) return Status::Ok();
+    if (head_dim != kMgHeadDim) return unsupported(fn, "head_dim must be 128");
+    if (kv_heads == 0u || ring_cap == 0u) return bad(fn, "kv_heads / ring_cap == 0");
+    if (k_step_bf16 == nullptr || v_step_bf16 == nullptr) return bad(fn, "null pointer");
+    if (Status st = check_batch(fn, slots, n_slots, rows, true); !st.ok()) return st;
+    for (uint32_t b = 0; b < n_slots; ++b) {
+        if (slots[b].k_ring == nullptr || slots[b].v_ring == nullptr) return bad(fn, "null ring");
+    }
+    const uint32_t width = kv_heads * kMgHeadDim;
+    mg_tree_kv_commit_swa_batch_kernel<<<commit_grid(rows, width, n_slots), 256u, 0, stream>>>(
+        k_step_bf16, v_step_bf16, batch_slots(slots, n_slots), rows, width, ring_cap);
+    return launch_status(fn);
+}
+
+Status mg_tree_kv_commit_paged_exact_batch(cudaStream_t stream, const uint16_t* k_step_bf16,
+                                           const uint16_t* v_step_bf16, const MgPagedKv& kv,
+                                           const MgBatchTreeSlotDesc* slots, uint32_t n_slots, uint32_t rows,
+                                           uint32_t kv_heads, uint32_t head_dim) {
+    constexpr const char* fn = "mg_tree_kv_commit_paged_exact_batch";
+    if (rows == 0u || n_slots == 0u) return Status::Ok();
+    if (head_dim != kMgHeadDim) return unsupported(fn, "head_dim must be 128");
+    if (kv_heads == 0u) return bad(fn, "kv_heads == 0");
+    if (k_step_bf16 == nullptr || v_step_bf16 == nullptr) return bad(fn, "null pointer");
+    if (Status st = check_batch(fn, slots, n_slots, rows, true); !st.ok()) return st;
+    for (uint32_t b = 0; b < n_slots; ++b) {
+        MgPagedKv skv   = kv;
+        skv.block_table = slots[b].block_table;
+        if (Status st = check_paged(fn, skv); !st.ok()) return st;
+    }
+    const uint32_t width = kv_heads * kMgHeadDim;
+    mg_tree_kv_commit_paged_batch_kernel<<<commit_grid(rows, width, n_slots), 256u, 0, stream>>>(
+        k_step_bf16, v_step_bf16, kv, batch_slots(slots, n_slots), rows, width);
+    return launch_status(fn);
+}
+
+Status mg_tree_batch_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs, uint32_t* num_kernels) {
+    constexpr const char* fn = "mg_tree_batch_kernel_attrs_for_test";
+    if (max_local_bytes == nullptr || max_regs == nullptr || num_kernels == nullptr) return bad(fn, "null out");
+    *max_local_bytes = *max_regs = *num_kernels = 0u;
+    for (const void* f : {reinterpret_cast<const void*>(&mg_tree_qk_norm_rope_batch_kernel),
+                          reinterpret_cast<const void*>(&mg_tree_kv_commit_swa_batch_kernel),
+                          reinterpret_cast<const void*>(&mg_tree_kv_commit_paged_batch_kernel)}) {
+        cudaFuncAttributes fa{};
+        if (cudaFuncGetAttributes(&fa, f) != cudaSuccess) return launch_status(fn);
+        *max_local_bytes = std::max(*max_local_bytes, static_cast<uint32_t>(fa.localSizeBytes));
+        *max_regs        = std::max(*max_regs, static_cast<uint32_t>(fa.numRegs));
+        ++*num_kernels;
+    }
     return Status::Ok();
 }
 
