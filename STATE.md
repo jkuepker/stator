@@ -260,6 +260,7 @@
   - **Active `v0.25.0` rollback flags (`11`):** `STATOR_NO_V25_DFLASH_GRAPHS`, `STATOR_NO_V25_DFLASH_SUFFIX`, `STATOR_NO_V25_DFLASH_HEADSCREEN`, `STATOR_NO_V25_DFLASH_NVFP4_HEAD`, `STATOR_NO_V25_DFLASH_HEAD_GRAPH`, `STATOR_NO_V25_DFLASH_ADAPTIVE_K`, `STATOR_NO_V25_DFLASH_FAST_LMHEAD`, `STATOR_NO_V25_DFLASH_FUSE`, `STATOR_NO_V25_DFLASH_COALESCED_MMA`, `STATOR_NO_V25_DFLASH_SUFFIX_GATE`, `STATOR_NO_V25_DFLASH_REWARD_K`.
 - Merged swarm `sta-bench-cli` (`83283b6`): Follow up on all pending tasks
 - Merged swarm `sta-dsv41-opt` (`3ec059f`): Tweet each verified engine with stats and graphics
+- Merged swarm `sta-c2-r1` (`1613815`): Conduct three round performance and security reviews
 
 ## Qwen4 SoloSpec (Phase 1 + Phase 2 pilot, merged alongside DFlash2)
 - `SpecMode::SoloSpec = 6` (`DFlash = 5`): self-speculative LoRA block-diffusion drafter + tree verify; `0`-bit `T=0` parity with plain decode.
