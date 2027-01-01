@@ -20,6 +20,7 @@
 //               (submit / stream / Length finish) == debug greedy tokens.
 
 #include "models/muse_glimmer/kernels/mg_kernels.hpp"
+#include "models/muse_glimmer/mg_c2r2_helpers.hpp"
 #include "models/muse_glimmer/mg_config.hpp"
 #include "models/muse_glimmer/mg_constants.hpp"
 #include "models/muse_glimmer/mg_dflash.hpp"
@@ -1200,6 +1201,48 @@ void test_gpu(const std::string& path, const MgConfig& c, const RefModel& ref) {
                 }
             }
 
+            // 8c-2. Campaign 2 Round 2: every kill switch (batched tree launches, aux-stream commit, burst drain) yields
+            //       the same tokens; the counters prove which path ran. Token equality is asserted on the exact tree
+            //       attention only: MMA tiling depends on hist_len, so moving step boundaries (timing, burst drain) is a
+            //       few-ulp change there. The MMA pass covers the engine wiring; its batched launches are compared
+            //       bitwise with the solo ones in test_mg_tree_attn_mma.cu.
+            for (const bool mma : {false, true}) {
+                W12ScopedEnv e_mma("STATOR_NO_MG_TREE_ATTN_MMA", mma ? nullptr : "1");
+                const std::vector<std::vector<int32_t>> prompts4 = {
+                    make_prompt(18u, 301u, V), make_prompt(25u, 302u, V),
+                    make_prompt(31u, 303u, V), make_prompt(22u, 304u, V)};
+                std::vector<std::vector<int32_t>> ref;
+                for (const char* kill : {static_cast<const char*>(nullptr), kMgNoC2R2BatchZEnv, kMgNoC2R2AsyncCommitEnv,
+                                         kMgNoC2R2BurstDrainEnv}) {
+                    W12ScopedEnv e_kill(kill != nullptr ? kill : "STATOR_MG_TEST_UNUSED", kill != nullptr ? "1" : nullptr);
+                    EngineConfig bc           = engine_cfg(path, false, true);
+                    bc.max_num_seqs           = 4;
+                    bc.spec.mode              = SpecMode::DFlash;
+                    bc.spec.dflash_model_path = df_dir.string();
+                    bc.spec.max_draft_k       = 15;
+                    std::unique_ptr<MuseGlimmerEngine> be;
+                    CHECK_OK(open_engine(bc, &be));
+                    if (!be) continue;
+                    CHECK_OK(be->start());
+                    for (uint32_t rep = 0; rep < 4u; ++rep) {
+                        std::vector<std::vector<int32_t>> outs;
+                        std::vector<RequestMetrics>       mets;
+                        std::vector<double>               fms, walls;
+                        CHECK(run_serve_batch(*be, prompts4, 24u, &outs, &mets, &fms, &walls));
+                        CHECK(outs.size() == prompts4.size());
+                        if (mma) continue;
+                        if (ref.empty()) ref = outs;
+                        if (outs != ref) std::fprintf(stderr, "C2R2 parity mismatch: %s\n", kill ? kill : "default");
+                        CHECK(outs == ref);
+                    }
+                    const MgEngineReport rep = be->report();
+                    CHECK(rep.batch_tree_steps > 0u);
+                    CHECK((rep.c2r2_async_commits > 0u) == (kill != kMgNoC2R2AsyncCommitEnv));
+                    CHECK((rep.c2r2_burst_drain_prefills > 0u) == (kill != kMgNoC2R2BurstDrainEnv));
+                    be->stop();
+                }
+            }
+
             // 8d. Round 1: MorphSpec + lazy ingest / tail absorption. spec off == spec on with every kill-switch setting,
             //     solo (two rounds: the second one drafts from the session corpus) and concurrently.
             {
@@ -1448,7 +1491,8 @@ void test_gpu(const std::string& path, const MgConfig& c, const RefModel& ref) {
                         const Status s0 = eng.submit(r_dec, [&](const TokenStreamEvent& ev) {
                             std::lock_guard<std::mutex> lk(mu);
                             d_out->insert(d_out->end(), ev.token_ids.begin(), ev.token_ids.end());
-                            if (!dec_started && (!ev.token_ids.empty() || ev.finish_reason != FinishReason::None)) {
+                            // >= 2 tokens: request 1 is then a late arrival, not a burst peer (C2R2 burst drain).
+                            if (!dec_started && (d_out->size() >= 2u || ev.finish_reason != FinishReason::None)) {
                                 dec_started = true;
                                 cv.notify_all();
                             }
@@ -1539,7 +1583,7 @@ void test_gpu(const std::string& path, const MgConfig& c, const RefModel& ref) {
                         }
                     }
 
-                    // ---- 8e-4: Round 3 default busy_chunk=1024 + L2_STRIP 0-bit exactness (> 512 prefill rows) ------
+                    // ---- 8e-4: default busy_chunk + L2_STRIP 0-bit exactness (> 512 prefill rows) ------
                     {
                         EngineConfig bc  = engine_cfg(path, false, true);
                         bc.max_model_len = 2048;
@@ -1556,7 +1600,7 @@ void test_gpu(const std::string& path, const MgConfig& c, const RefModel& ref) {
                             std::unique_ptr<MuseGlimmerEngine> e_on;
                             CHECK_OK(open_engine(bc, &e_on));
                             if (e_on) {
-                                CHECK(e_on->server_info().busy_chunk == 1024u);
+                                CHECK(e_on->server_info().busy_chunk == 1536u);  // min(cfg 2048, prefill_chunk)
                                 CHECK_OK(e_on->start());
                                 CHECK(run_serve_batch(*e_on, {p600}, 8u, &o_strip, &m_s, &f_s, &w_s));
                                 e_on->stop();
@@ -1565,9 +1609,11 @@ void test_gpu(const std::string& path, const MgConfig& c, const RefModel& ref) {
                         {
                             W12ScopedEnv e_no_reg(kMgNoR3RegNormQuantEnv, "1");
                             W12ScopedEnv e_no_strip(kMgNoR3L2StripEnv, "1");
+                            W12ScopedEnv e_no_drain(kMgNoC2R2BurstDrainEnv, "1");
                             std::unique_ptr<MuseGlimmerEngine> e_off;
                             CHECK_OK(open_engine(bc, &e_off));
                             if (e_off) {
+                                CHECK(e_off->server_info().busy_chunk == 1024u);  // Round 3 default
                                 CHECK_OK(e_off->start());
                                 CHECK(run_serve_batch(*e_off, {p600}, 8u, &o_nostrip, &m_ns, &f_ns, &w_ns));
                                 e_off->stop();

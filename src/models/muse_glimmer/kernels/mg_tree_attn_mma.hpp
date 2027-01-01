@@ -63,6 +63,7 @@
 // 8-byte aligned, gate aliasing q, partial_bytes too small / partial not 4-byte aligned, bad pool geometry).
 // `rows == 0` => Ok no-op. CUDA-graph capture safe (no allocation / sync / host read of device memory).
 
+#include "../mg_c2r2_helpers.hpp"
 #include "../mg_tree_spec.hpp"
 #include "mg_kernels.hpp"
 
@@ -82,7 +83,7 @@ inline constexpr uint32_t kMgTreeMmaSplitKeys    = 256;  // target history keys 
 inline constexpr uint32_t kMgTreeMmaMinSplitKeys = 128;  // history keys per split floor (short histories)
 inline constexpr uint32_t kMgTreeMmaMinSplits    = 4;    // splits wanted before the 256-key target applies
 inline constexpr uint32_t kMgTreeMmaSmemRowBytes = 272;  // 128 BF16 + 16 B pad
-inline constexpr uint32_t kMgTreeMmaNumKernels   = 4;    // attention<SWA / paged> + combine<SWA / paged>
+inline constexpr uint32_t kMgTreeMmaNumKernels   = 8;    // {attention, combine} x {SWA, paged} x {solo, batch}
 
 static_assert(kMgTreeMmaMaxSplits == kMgAttnMaxSplits, "the MMA partial workspace equals the exact one");
 static_assert(kMgTreeMmaMinSplitKeys % kMgTreeMmaTileKeys == 0u && kMgTreeMmaSplitKeys % kMgTreeMmaTileKeys == 0u,
@@ -238,6 +239,23 @@ Status mg_full_attn_tree_mma(cudaStream_t stream, const uint16_t* q_bf16, const 
                              uint64_t partial_bytes, uint32_t rows, uint32_t q_heads, uint32_t kv_heads,
                              uint32_t head_dim, const MgTreeMetaDev* d_meta, float softmax_scale = kMgSoftmaxScale,
                              const uint16_t* gate_bf16 = nullptr);
+
+// Multi-slot variants (n_slots <= 4, one launch instead of n_slots; rollback STATOR_NO_MG_C2R2_BATCH_Z=1). All buffers
+// are the batch-wide bases, slot b owns rows [slots[b].row_off, + rows) of them and of partial_f32. Row slices must be
+// disjoint and end at row <= 64. BITWISE equal to one solo call per slot on its slice: both run the same CTA code with
+// the same per-slot arguments. kv.block_table is ignored (each slot brings its own). Same error contract as the solo
+// calls; on error nothing is enqueued.
+Status mg_swa_attn_tree_mma_batch(cudaStream_t stream, const uint16_t* q_bf16, const uint16_t* k_step_bf16,
+                                  const uint16_t* v_step_bf16, const MgBatchTreeSlotDesc* slots, uint32_t n_slots,
+                                  uint16_t* out_bf16, float* partial_f32, uint64_t partial_bytes, uint32_t rows,
+                                  uint32_t q_heads, uint32_t kv_heads, uint32_t head_dim, uint32_t ring_cap,
+                                  uint32_t window, float softmax_scale = kMgSoftmaxScale,
+                                  const uint16_t* gate_bf16 = nullptr);
+Status mg_full_attn_tree_mma_batch(cudaStream_t stream, const uint16_t* q_bf16, const uint16_t* k_step_bf16,
+                                   const uint16_t* v_step_bf16, const MgPagedKv& kv, const MgBatchTreeSlotDesc* slots,
+                                   uint32_t n_slots, uint16_t* out_bf16, float* partial_f32, uint64_t partial_bytes,
+                                   uint32_t rows, uint32_t q_heads, uint32_t kv_heads, uint32_t head_dim,
+                                   float softmax_scale = kMgSoftmaxScale, const uint16_t* gate_bf16 = nullptr);
 
 // Test-only resource audit over every mg_* kernel in mg_tree_attn_mma.cu (cudaFuncGetAttributes): max localSizeBytes
 // (must be 0), max numRegs, number of kernels inspected (kMgTreeMmaNumKernels).

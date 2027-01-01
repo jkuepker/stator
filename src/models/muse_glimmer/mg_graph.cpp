@@ -159,6 +159,7 @@
 #include "kernels/mg_prefill_attn.hpp"
 #include "kernels/mg_prefill_mxf4.hpp"
 #include "mg_c2r1_helpers.hpp"
+#include "mg_c2r2_helpers.hpp"
 #include "kernels/mg_tree_attn_exact.hpp"
 #include "kernels/mg_tree_attn_mma.hpp"
 #include "kernels/mg_verify_mxf4.hpp"
@@ -837,6 +838,10 @@ struct MuseGlimmerEngine::Impl {
     // Campaign 2 Round 1 (latched in create()). tap_clip_first: chunk rows below it skip the tap export (set only
     // around a run_rows prefill chunk, 0 everywhere else).
     bool     c2r1_swa_bm192 = false, c2r1_tap_clip = false;
+    // Campaign 2 Round 2 (latched in create(); default ON, see mg_c2r2_helpers.hpp for the kill switches).
+    bool     c2r2_burst_drain  = false;  // !strict: prefill a whole burst at the full chunk before its first decode step
+    bool     c2r2_batch_z      = false;  // w12_batch_tree: per-slot tree kernels as ONE launch per layer
+    bool     c2r2_async_commit = false;  // w12_batch_tree && commit_overlap: batch KV commit on the aux stream
     uint32_t tap_clip_first = 0;
     // Exact-pass linears (decode R = 1, verify R = 2..16, strict prefill, heads): W4A16 warp MMA unless
     // strict_rows_exact or STATOR_NO_MG_W4A16_MMA=1. Fixed at init => every R takes the same kernel (G1 off == on).
@@ -893,7 +898,7 @@ struct MuseGlimmerEngine::Impl {
     uint32_t            r1_tail_absorb             = 0;      // extra rows a chunk may take (R2: <= 128; R1 rollback: <= 64; 0 = off)
     // Round 2 routing (latched ONCE in create(); cross-checked by tp_check_peer word 11; default ON, kill switches):
     bool                r2_busy_chunk              = false;  // !strict && !STATOR_NO_MG_R2_BUSY_CHUNK
-    uint32_t            busy_chunk_rows            = 0;      // effective prefill chunk while decoding_count > 0 (R3: 1024)
+    uint32_t            busy_chunk_rows            = 0;      // effective prefill chunk while decoding_count > 0 (C2R2: cfg.busy_chunk)
     bool                r2_batch_draft             = false;  // w12_batch_tree && !STATOR_NO_MG_R2_BATCH_DRAFT
     bool                r2_multi_graft             = false;  // r1_morph && !STATOR_NO_MG_R2_MULTI_GRAFT
     bool                r2_tail128                 = false;  // !STATOR_NO_MG_R1_TAIL_ABSORB && !STATOR_NO_MG_R2_TAIL128
@@ -922,6 +927,7 @@ struct MuseGlimmerEngine::Impl {
     uint64_t r2_busy_chunk_prefills = 0;
     uint64_t r2_busy_chunk_batched_prefills = 0;
     uint64_t r2_tail128_absorbs = 0;
+    uint64_t c2r2_burst_drain_prefills = 0, c2r2_async_commits = 0;
     // STATOR_MG_PROFILE accumulators (ms; reset after every summary line).
     struct Prof {
         uint64_t steps = 0, tree_steps = 0, batch_tree_steps = 0, smart_steps = 0, hybrid_steps = 0, chain_steps = 0,
@@ -2524,6 +2530,29 @@ struct MuseGlimmerEngine::Impl {
                                          offsetof(BatchTreeIn, meta) + uint64_t(bi) * sizeof(MgTreeMetaDev));
     }
 
+    // Per-slot launch descriptors of layer l (paged: li = full index, SWA: li = SWA index); active_mask == nullptr =>
+    // every slot. Returns the number of slots written.
+    uint32_t batch_tree_descs(const MgBatchTreeLayout& lay, const bool* active_mask, bool full, uint32_t li,
+                              MgBatchTreeSlotDesc (&d)[kMgBatchTreeZ]) const noexcept {
+        static_assert(kMgBatchTreeZ == kMgBatchTreeMaxSlots, "one blockIdx.z per batched slot");
+        uint32_t n = 0u;
+        for (uint32_t bi = 0u; bi < lay.n_slots; ++bi) {
+            if (active_mask != nullptr && !active_mask[bi]) continue;
+            const MgBatchTreeSlice& sl = lay.slices[bi];
+            MgBatchTreeSlotDesc&    o  = d[n++];
+            o                          = MgBatchTreeSlotDesc{};
+            o.meta                     = batch_tree_meta(bi);
+            o.row_off                  = sl.row_off;
+            if (full) {
+                o.block_table = paged(li, sl.slot).block_table;
+            } else {
+                o.k_ring = slots[sl.slot]->plane(li, 0).dev_ptr<uint16_t>();
+                o.v_ring = slots[sl.slot]->plane(li, 1).dev_ptr<uint16_t>();
+            }
+        }
+        return n;
+    }
+
     Status upload_batch_tree(const MgBatchTreeLayout& lay, const MgSpecTree* trees, const MgTreeAccept* accs) {
         static_assert(kTreePinSlots >= 4u, "unsynchronized upload_batch_tree needs >= 4 pinned slots");
         BatchTreeIn* const bti = reinterpret_cast<BatchTreeIn*>(
@@ -2578,8 +2607,27 @@ struct MuseGlimmerEngine::Impl {
             uint16_t* const       k    = full ? spec_fkv(0u, li) : spec_kv(0u, li);
             uint16_t* const       v    = full ? spec_fkv(1u, li) : spec_kv(1u, li);
             MGE_TRY(verify_qkvg(ax, lw, q, k, v, g));
-            const bool rope = mc.uses_rope(l);
-            for (uint32_t bi = 0u; bi < lay.n_slots; ++bi) {
+            const bool rope      = mc.uses_rope(l);
+            bool       attn_done = false;
+            if (c2r2_batch_z) {
+                MgBatchTreeSlotDesc d[kMgBatchTreeZ];
+                const uint32_t      nd = batch_tree_descs(lay, nullptr, full, li, d);
+                MGE_TRY(kn::mg_tree_qk_norm_rope_exact_batch(s, q, k, q, k, rope ? inv : nullptr, d, nd,
+                                                             lay.slot_budget, Hql, Hkvl, head_dim, rope,
+                                                             mc.qk_scale_factor, 1.0f, eps));
+                if (tree_attn_mma) {
+                    const Status st =
+                        full ? kn::mg_full_attn_tree_mma_batch(s, q, k, v, paged(li, lay.slices[0].slot), d, nd, at, part,
+                                                               pbytes, lay.slot_budget, Hql, Hkvl, head_dim, sm_scale, g)
+                             : kn::mg_swa_attn_tree_mma_batch(s, q, k, v, d, nd, at, part, pbytes, lay.slot_budget, Hql,
+                                                              Hkvl, head_dim, cap, win, sm_scale, g);
+                    if (!unsupported(st)) {  // Unsupported: nothing enqueued, the per-slot calls below decide
+                        MGE_TRY(st);
+                        attn_done = true;
+                    }
+                }
+            }
+            for (uint32_t bi = 0u; !attn_done && bi < lay.n_slots; ++bi) {
                 const MgBatchTreeSlice& sl  = lay.slices[bi];
                 const MgTreeMetaDev*    tm  = batch_tree_meta(bi);
                 uint16_t* const         qi  = q + uint64_t(sl.row_off) * QDl;
@@ -2587,8 +2635,10 @@ struct MuseGlimmerEngine::Impl {
                 uint16_t* const         vi  = v + uint64_t(sl.row_off) * KDl;
                 uint16_t* const         gi  = g + uint64_t(sl.row_off) * QDl;
                 uint16_t* const         ati = at + uint64_t(sl.row_off) * QDl;
-                MGE_TRY(kn::mg_tree_qk_norm_rope_exact(s, qi, ki, qi, ki, rope ? inv : nullptr, sl.row_stride, Hql,
-                                                       Hkvl, head_dim, tm, rope, mc.qk_scale_factor, 1.0f, eps));
+                if (!c2r2_batch_z) {
+                    MGE_TRY(kn::mg_tree_qk_norm_rope_exact(s, qi, ki, qi, ki, rope ? inv : nullptr, sl.row_stride, Hql,
+                                                           Hkvl, head_dim, tm, rope, mc.qk_scale_factor, 1.0f, eps));
+                }
                 bool done = false;
                 if (full) {
                     if (tree_attn_mma) {
@@ -2647,6 +2697,21 @@ struct MuseGlimmerEngine::Impl {
     }
 
     Status enqueue_batch_tree_commit(const MgBatchTreeLayout& lay, const bool* active_mask, cudaStream_t s) {
+        for (uint32_t l = 0; c2r2_batch_z && l < L; ++l) {
+            const bool          full = mc.is_full(l);
+            const uint32_t      li   = static_cast<uint32_t>(full ? mc.full_index[l] : mc.swa_index[l]);
+            MgBatchTreeSlotDesc d[kMgBatchTreeZ];
+            const uint32_t      nd = batch_tree_descs(lay, active_mask, full, li, d);
+            if (full) {
+                MGE_TRY(kn::mg_tree_kv_commit_paged_exact_batch(s, spec_fkv(0u, li), spec_fkv(1u, li),
+                                                                paged(li, lay.slices[0].slot), d, nd, lay.slot_budget,
+                                                                Hkvl, head_dim));
+            } else {
+                MGE_TRY(kn::mg_tree_kv_commit_swa_exact_batch(s, spec_kv(0u, li), spec_kv(1u, li), d, nd,
+                                                              lay.slot_budget, Hkvl, head_dim, cap));
+            }
+        }
+        if (c2r2_batch_z) return Status::Ok();
         for (uint32_t bi = 0u; bi < lay.n_slots; ++bi) {
             if (active_mask != nullptr && !active_mask[bi]) continue;
             const MgBatchTreeSlice& sl = lay.slices[bi];
@@ -2671,24 +2736,47 @@ struct MuseGlimmerEngine::Impl {
         return Status::Ok();
     }
 
-    Status run_batch_tree_graph(uint32_t kind, const MgBatchTreeLayout& lay, const std::function<Status()>& fn) {
+    // Joins an aux-stream KV commit back into the main stream: explicitly through join(), else when the scope exits, so
+    // no error path can leave the aux stream racing the next step's uploads / cache reads.
+    struct AuxCommitJoin {
+        Impl& I;
+        bool  forked = false;
+
+        explicit AuxCommitJoin(Impl& impl) noexcept : I(impl) {}
+        AuxCommitJoin(const AuxCommitJoin&)            = delete;
+        AuxCommitJoin& operator=(const AuxCommitJoin&) = delete;
+        ~AuxCommitJoin() { (void)join(); }
+
+        Status join() {
+            if (!forked) return Status::Ok();
+            forked         = false;
+            const Status s = I.join_tree_commit(true);
+            // No device-side join: a host wait for the aux stream gives the same ordering.
+            return s.ok() ? s : I.ovl.aux->synchronize();
+        }
+    };
+
+    // `on` (default: the main stream) owns the graph; fn must enqueue on that same stream.
+    Status run_batch_tree_graph(uint32_t kind, const MgBatchTreeLayout& lay, const std::function<Status()>& fn,
+                                CudaStream* on = nullptr) {
         if (!df_graphs || !lay.graph_eligible) return fn();
-        GraphKey key{};
+        CudaStream& gs = on != nullptr ? *on : *stream;
+        GraphKey    key{};
         key.step_kind    = static_cast<uint8_t>(kind);
         key.rows         = static_cast<uint16_t>(lay.total_rows);
         key.batch_bucket = lay.slot_mask;
         key.spec_mode    = static_cast<uint8_t>(SpecMode::DFlash);
         key.flags        = static_cast<uint8_t>(lay.n_slots);
-        if (stream->has_graph(key)) {
+        if (gs.has_graph(key)) {
             ++graph_launches;
-            return stream->launch_graph(key);
+            return gs.launch_graph(key);
         }
         if (!mg_batch_tree_may_capture(df_graphs, lay.graph_eligible, batch_tree_graph_captures)) {
             return fn();  // strict cap reached: stay eager rather than growing the non-evicting graph pool
         }
         ++batch_tree_graph_captures;
         ++graph_captures;
-        return stream->capture_and_launch(key, fn);
+        return gs.capture_and_launch(key, fn);
     }
 
     void prof_report() {
@@ -4613,13 +4701,15 @@ struct MuseGlimmerEngine::Impl {
                                 (w12_batch_tree ? 0x40000000u : 0u) | (w12_fused_gate_up_bm128 ? 0x80000000u : 0u);
         // Word 11 (Round 1 / 2 / 3): attn_reuse 0 | qkvg_bm128 1 | morph 2 (always 0 at TP = 2) |
         // r2_busy_chunk 3 | r2_batch_draft 4 | r2_multi_graft 5 | r2_tail128 6 |
-        // r3_reg_norm_quant 7 | r3_l2_strip 8 | r3_morph_curve 9 | c2r1_swa_bm192 10 | busy_chunk_rows [16, 32).
+        // r3_reg_norm_quant 7 | r3_l2_strip 8 | r3_morph_curve 9 | c2r1_swa_bm192 10 |
+        // c2r2_burst_drain 11 | busy_chunk_rows [16, 32). (c2r2_batch_z / c2r2_async_commit are TP = 1 only.)
         // The tail absorption is also covered by the scratch-rows word (Rmax).
         const uint32_t r1_w = (r1_attn_reuse ? 0x1u : 0u) | (r1_qkvg_bm128 ? 0x2u : 0u) | (r1_morph ? 0x4u : 0u) |
                               (r2_busy_chunk ? 0x8u : 0u) | (r2_batch_draft ? 0x10u : 0u) |
                               (r2_multi_graft ? 0x20u : 0u) | (r2_tail128 ? 0x40u : 0u) |
                               (r3_reg_norm_quant ? 0x80u : 0u) | (r3_l2_strip ? 0x100u : 0u) |
                               (r3_morph_curve ? 0x200u : 0u) | (c2r1_swa_bm192 ? 0x400u : 0u) |
+                              (c2r2_burst_drain ? 0x800u : 0u) |
                               ((busy_chunk_rows & 0xFFFFu) << 16);
         const uint32_t mine[kN] = {kTpMagic, V, D, L, mc.num_q_heads, Rmax, chunk_rows, cfg.max_model_len,
                                    static_cast<uint32_t>(slots.size()) | (graphs_on ? 0x10000u : 0u) |
@@ -4653,7 +4743,8 @@ struct MuseGlimmerEngine::Impl {
                                                "adaptive32 knobs (STATOR_MG_ADAP_MIN_SPINE / GRAFT_CAP / EXACT_CHAIN / "
                                                "SHARP_CONT)",
                                                "Round 1 / 2 flags (STATOR_NO_MG_R1_ATTN_REUSE / QKVG_BM128 / "
-                                               "R2_BUSY_CHUNK / R2_BATCH_DRAFT / R2_MULTI_GRAFT / R2_TAIL128 / C2R1_SWA_BM192)",
+                                               "R2_BUSY_CHUNK / R2_BATCH_DRAFT / R2_MULTI_GRAFT / R2_TAIL128 / C2R1_SWA_BM192 / "
+                                               "C2R2_BURST_DRAIN)",
                                                "build fingerprint"};
         for (uint32_t i = 0; i < kN; ++i) {
             if (both[i] == both[kN + i]) continue;
@@ -5097,13 +5188,29 @@ struct MuseGlimmerEngine::Impl {
         }
 
         if (n_survived > 0u) {
-            Status cst = upload_batch_tree(lay, trees_ord, accs);
+            // c2r2_async_commit: as run_tree_commit_async. The H2D stays on the main stream; the commit then runs on the
+            // aux stream while the main stream compacts taps and runs the drafter ingest (disjoint buffers).
+            // (STATOR_MG_PROFILE: lap(2) then only times the upload, the commit is hidden behind the ingest.)
+            AuxCommitJoin aux_join(*this);
+            Status        cst = upload_batch_tree(lay, trees_ord, accs);
+            CudaStream*   on  = stream.get();
+            if (cst.ok() && c2r2_async_commit) {
+                cst = ovl.record(PrefillOverlap::kEvCFork, *stream);
+                if (cst.ok()) cst = ovl.wait(*ovl.aux, PrefillOverlap::kEvCFork);
+                if (cst.ok()) {
+                    aux_join.forked = true;
+                    on              = ovl.aux.get();
+                    c2r2_async_commits += 1u;
+                }
+            }
             if (cst.ok()) {
+                const cudaStream_t s = static_cast<cudaStream_t>(on->raw_stream());
                 if (n_survived == lay.n_slots) {
-                    cst = run_batch_tree_graph(kBatchTreeStepCommit, lay,
-                                               [this, lay]() { return enqueue_batch_tree_commit(lay, nullptr, cs()); });
+                    cst = run_batch_tree_graph(
+                        kBatchTreeStepCommit, lay,
+                        [this, lay, s]() { return enqueue_batch_tree_commit(lay, nullptr, s); }, on);
                 } else {
-                    cst = enqueue_batch_tree_commit(lay, survived, cs());
+                    cst = enqueue_batch_tree_commit(lay, survived, s);
                 }
             }
             if (!cst.ok()) {
@@ -5214,6 +5321,12 @@ struct MuseGlimmerEngine::Impl {
                     if (!sst.ok()) lead_fail(active[sl.active_idx], sst.message);
                 }
             }
+            if (const Status js = aux_join.join(); !js.ok()) {
+                for (uint32_t bi = 0u; bi < lay.n_slots; ++bi) {
+                    if (survived[bi]) lead_fail(active[lay.slices[bi].active_idx], js.message);
+                }
+                return;
+            }
             (void)lap(3u);
         }
         if (profile_on) {
@@ -5278,10 +5391,21 @@ struct MuseGlimmerEngine::Impl {
                 (void)admit_begin(std::move(a));
             }
             // Count active decoders before prefill so arriving prompts throttle to busy_chunk during active decode.
-            uint32_t decoding_count = 0u;
-            for (const Active& x : active) {
-                if (!x.done && x.decoding) ++decoding_count;
-            }
+            uint32_t   decoding_count = 0u, prefilling_count = 0u, max_gen = 0u;
+            const auto count_active = [&] {
+                decoding_count = prefilling_count = max_gen = 0u;
+                for (const Active& x : active) {
+                    if (x.done) continue;
+                    if (x.decoding) {
+                        ++decoding_count;
+                        max_gen = std::max(max_gen, x.gen);
+                    } else {
+                        ++prefilling_count;
+                    }
+                }
+            };
+            count_active();
+            const bool draining = mg_c2r2_burst_drain(c2r2_burst_drain, prefilling_count, decoding_count, max_gen);
             // FCFS: one prefill chunk for the oldest prefilling request, one decode step for every decoding one.
             for (Active& a : active) {
                 if (a.done || a.decoding) continue;
@@ -5290,15 +5414,36 @@ struct MuseGlimmerEngine::Impl {
                     finish(a, FinishReason::Cancelled, {});
                     continue;
                 }
-                const uint32_t eff_chunk = mg_effective_prefill_chunk(a.chunk, busy_chunk_rows, decoding_count,
+                const uint32_t eff_chunk = mg_effective_prefill_chunk(a.chunk, busy_chunk_rows,
+                                                                      draining ? 0u : decoding_count,
                                                                       a.exact_prefill || cfg.strict_rows_exact, kRows);
+                if (draining) c2r2_burst_drain_prefills += 1u;
                 lead_prefill(a, eff_chunk);
                 break;
             }
-            // Recompute decoding_count (prefill above may have just transitioned one request to decoding).
-            decoding_count = 0u;
-            for (const Active& x : active) {
-                if (!x.done && x.decoding) ++decoding_count;
+            // Recompute the counts (prefill above may have just transitioned one request to decoding).
+            count_active();
+            // Burst drain: while burst peers still wait for prefill, skip the decode step so that all of them enter decode
+            // together. Queued requests a free slot can take count as waiting: the first request of a burst usually
+            // finishes its prefill before the others are admitted. Only the TP leader runs this loop (rank 1 follows
+            // its commands), so the decision cannot diverge between ranks.
+            if (c2r2_burst_drain && decoding_count > 0u) {
+                uint64_t queued = 0u;
+                {
+                    std::lock_guard<std::mutex> lk(queue_mu);
+                    queued = pending.size();
+                }
+                const uint32_t free_slots =
+                    static_cast<uint32_t>(std::count(slot_busy.begin(), slot_busy.end(), uint8_t{0}));
+                if (mg_c2r2_burst_drain(true, mg_c2r2_waiting_prefills(prefilling_count, queued, free_slots),
+                                        decoding_count, max_gen)) {
+                    for (Active& a : active) {
+                        if (!a.done && a.decoding && cancel_flag_set(a)) lead_decode(a);  // only finishes the request
+                    }
+                    active.erase(std::remove_if(active.begin(), active.end(), [](const Active& m) { return m.done; }),
+                                 active.end());
+                    continue;
+                }
             }
             morph_share = 1u;
             if (r1_morph && w12_batch_tree && !r2_batch_draft) {  // R1 rollback: bypass leaves the batch
@@ -5464,9 +5609,10 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
                            ? 0u
                            : mg_tail_absorb_rows(I.chunk_rows, kRows,
                                                  I.r2_tail128 ? kMgTailAbsorbRows : kMgTailAbsorbRowsR1);
+    I.c2r2_burst_drain = !I.cfg.strict_rows_exact && !env_flag(kMgNoC2R2BurstDrainEnv);
     I.r2_busy_chunk   = !I.cfg.strict_rows_exact && !env_flag(kMgNoR2BusyChunkEnv);
     I.busy_chunk_rows = mg_resolve_busy_chunk(I.chunk_rows, I.cfg.busy_chunk, std::getenv(kMgR2BusyChunkEnv),
-                                              !I.r2_busy_chunk, I.cfg.strict_rows_exact, kRows);
+                                              !I.r2_busy_chunk, I.cfg.strict_rows_exact, kRows, I.c2r2_burst_drain);
     I.Rmax            = std::max<uint32_t>(I.chunk_rows + I.r1_tail_absorb, kRows);
     I.taps_on = false;
     I.df_on   = cfg_in.spec.mode == SpecMode::DFlash;
@@ -5651,6 +5797,10 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
             I.commit_overlap = false;
         }
     }
+
+    // Campaign 2 Round 2 (default ON; burst_drain is latched next to busy_chunk above):
+    I.c2r2_batch_z      = I.w12_batch_tree && !env_flag(kMgNoC2R2BatchZEnv);
+    I.c2r2_async_commit = I.w12_batch_tree && I.commit_overlap && !env_flag(kMgNoC2R2AsyncCommitEnv);
 
     // Round 1 (default ON; each with its own kill switch):
     //   STATOR_NO_MG_R1_ATTN_REUSE=1  : 12-warp KV-reuse prefill attention off (8- / 4-warp kernels)
@@ -5861,7 +6011,8 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
                      "w10_rope_rows=%d w12_batch_tree=%d w12_pf_first_tok=%d w12_gu_bm128=%d "
                      "r1_attn_reuse=%d r1_qkvg_bm128=%d r1_morph=%d r1_tail_absorb=%u "
                      "r2_busy_chunk=%u r2_batch_draft=%d r2_multi_graft=%d r2_tail128=%d "
-                     "r3_reg_nq=%d r3_l2_strip=%d r3_morph_curve=%d c2r1_swa_bm192=%d c2r1_tap_clip=%d chunk=%u%s\n",
+                     "r3_reg_nq=%d r3_l2_strip=%d r3_morph_curve=%d c2r1_swa_bm192=%d c2r1_tap_clip=%d "
+                     "c2r2_burst_drain=%d c2r2_batch_z=%d c2r2_async_commit=%d chunk=%u%s\n",
                      I.rank, I.W, int(I.w4a16_mma), int(I.decode_fused), int(I.fused_lmhead), int(I.lmhead_r1_gemv),
                      int(I.bf16_ar), int(I.mxf4_prefill), I.mxf4_terms, int(I.prefill_fused_quant),
                      int(I.gqa_prefill_attn), int(I.graphs_on), int(I.df_on), int(I.df_graphs), int(I.tree_verify),
@@ -5876,7 +6027,8 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
                      int(I.w12_fused_gate_up_bm128), int(I.r1_attn_reuse), int(I.r1_qkvg_bm128), int(I.r1_morph),
                      I.r1_tail_absorb, I.busy_chunk_rows, int(I.r2_batch_draft), int(I.r2_multi_graft),
                      int(I.r2_tail128), int(I.r3_reg_norm_quant), int(I.r3_l2_strip), int(I.r3_morph_curve),
-                     int(I.c2r1_swa_bm192), int(I.c2r1_tap_clip), I.chunk_rows, adap_s);
+                     int(I.c2r1_swa_bm192), int(I.c2r1_tap_clip), int(I.c2r2_burst_drain), int(I.c2r2_batch_z),
+                     int(I.c2r2_async_commit), I.chunk_rows, adap_s);
     }
     *out = std::move(e);
     return Status::Ok();
@@ -6098,6 +6250,8 @@ MgEngineReport MuseGlimmerEngine::report() const noexcept {
     r.r2_busy_chunk_prefills = I.r2_busy_chunk_prefills;
     r.r2_busy_chunk_batched_prefills = I.r2_busy_chunk_batched_prefills;
     r.r2_tail128_absorbs = I.r2_tail128_absorbs;
+    r.c2r2_burst_drain_prefills = I.c2r2_burst_drain_prefills;
+    r.c2r2_async_commits = I.c2r2_async_commits;
     return r;
 }
 

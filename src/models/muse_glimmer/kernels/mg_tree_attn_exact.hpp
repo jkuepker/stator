@@ -43,6 +43,7 @@
 //   after mg_tree_accept_greedy + mg_tree_meta_set_commit + H2D: mg_tree_kv_commit_swa_exact /
 //   mg_tree_kv_commit_paged_exact on every layer's saved step K / V.
 
+#include "../mg_c2r2_helpers.hpp"
 #include "../mg_tree_spec.hpp"
 #include "mg_kernels.hpp"
 
@@ -120,5 +121,24 @@ Status mg_tree_attn_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* m
 // mg_tree_qk_norm_rope_kernel + the 4 attention kernels carrying the fused-gate epilogue (5).
 inline constexpr uint32_t kMgTreeAttnExtNumKernels = 5;
 Status mg_tree_attn_ext_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs, uint32_t* num_kernels);
+
+// Multi-slot variants (n_slots <= 4, one launch instead of n_slots; rollback STATOR_NO_MG_C2R2_BATCH_Z=1). Step buffers
+// are batch-wide bases, slot b owns rows [slots[b].row_off, + rows); slices disjoint and ending at row <= 64. BITWISE
+// equal to one solo call per slot on its slice. kv.block_table is ignored (each slot brings its own).
+Status mg_tree_qk_norm_rope_exact_batch(cudaStream_t stream, const uint16_t* q_in, const uint16_t* k_in,
+                                        uint16_t* q_out, uint16_t* k_out, const float* inv_freq,
+                                        const MgBatchTreeSlotDesc* slots, uint32_t n_slots, uint32_t rows,
+                                        uint32_t q_heads, uint32_t kv_heads, uint32_t head_dim, bool use_rope,
+                                        float q_scale = kMgQScale, float k_scale = kMgKScale, float eps = kMgRmsEps);
+Status mg_tree_kv_commit_swa_exact_batch(cudaStream_t stream, const uint16_t* k_step_bf16, const uint16_t* v_step_bf16,
+                                         const MgBatchTreeSlotDesc* slots, uint32_t n_slots, uint32_t rows,
+                                         uint32_t kv_heads, uint32_t head_dim, uint32_t ring_cap);
+Status mg_tree_kv_commit_paged_exact_batch(cudaStream_t stream, const uint16_t* k_step_bf16,
+                                           const uint16_t* v_step_bf16, const MgPagedKv& kv,
+                                           const MgBatchTreeSlotDesc* slots, uint32_t n_slots, uint32_t rows,
+                                           uint32_t kv_heads, uint32_t head_dim);
+
+// Test-only resource audit of the three multi-slot kernels above.
+Status mg_tree_batch_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs, uint32_t* num_kernels);
 
 } // namespace stator::muse_glimmer::kernels

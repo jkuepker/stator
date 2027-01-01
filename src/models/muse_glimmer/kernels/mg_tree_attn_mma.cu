@@ -383,12 +383,11 @@ __device__ __forceinline__ void issue_hist_tile(const MmaArgs& a, uint32_t g, ui
 }
 
 // =====================================================================================================================
-// Attention kernel
+// Attention kernels
 // =====================================================================================================================
-// grid (row CTAs, kv_heads, split ? kMgTreeMmaMaxSplits : 1), 128 threads (warp w <=> tree row 4 blockIdx.x + w).
+// One CTA of split s: 128 threads, warp w <=> tree row 4 blockIdx.x + w, kv head blockIdx.y.
 template <bool kPaged>
-__launch_bounds__(kThreads)
-__global__ void mg_tree_attn_mma_kernel(const MmaArgs a) {
+__device__ __forceinline__ void tree_attn_cta(const MmaArgs& a, uint32_t s) {
     __shared__ __align__(16) uint8_t sbuf[kBufBytes];
     __shared__ uint8_t               hflag[2][kTK];
     __shared__ uint8_t               pflag[kWarps][kPK];
@@ -397,7 +396,7 @@ __global__ void mg_tree_attn_mma_kernel(const MmaArgs a) {
 
     const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
     const uint32_t grp = lane >> 2, tig = lane & 3u;
-    const uint32_t g = blockIdx.y, s = blockIdx.z;
+    const uint32_t g = blockIdx.y;
     const uint32_t r = blockIdx.x * kWarps + warp;
 
     const MgTreeMetaDev&     meta     = *a.meta;
@@ -579,9 +578,10 @@ __global__ void mg_tree_attn_mma_kernel(const MmaArgs a) {
     }
 }
 
-// Split combine: grid (q_heads, rows), 128 threads (thread d <=> output dimension d). Splits merged in index order.
+// Split combine of (head blockIdx.x, row blockIdx.y), 128 threads (thread d <=> output dimension d). Splits merged in
+// index order.
 template <bool kPaged>
-__global__ void mg_tree_attn_mma_combine_kernel(const MmaArgs a) {
+__device__ __forceinline__ void tree_combine_cta(const MmaArgs& a) {
     const uint32_t           hq = blockIdx.x, r = blockIdx.y, d = threadIdx.x;
     const MgTreeMetaDev&     meta     = *a.meta;
     const int64_t            hist     = int64_t(meta.hist_len);
@@ -608,6 +608,61 @@ __global__ void mg_tree_attn_mma_combine_kernel(const MmaArgs a) {
     a.out[idx]         = out_bf16(y, a.gate, idx);
 }
 
+// Solo: grid (row CTAs, kv_heads, split ? kMgTreeMmaMaxSplits : 1).
+template <bool kPaged>
+__launch_bounds__(kThreads)
+__global__ void mg_tree_attn_mma_kernel(const MmaArgs a) {
+    tree_attn_cta<kPaged>(a, blockIdx.z);
+}
+
+// Solo combine: grid (q_heads, rows).
+template <bool kPaged>
+__global__ void mg_tree_attn_mma_combine_kernel(const MmaArgs a) {
+    tree_combine_cta<kPaged>(a);
+}
+
+// Multi-slot launch: `base` holds the batch-wide buffers, slot[b] what differs between the slots.
+struct MmaBatchArgs {
+    MmaArgs             base;
+    MgBatchTreeSlotDesc slot[kMgBatchTreeZ];
+};
+
+// Arguments of slot b == those of its solo launch on its row slice, except that each slot has its own partial rows.
+__host__ __device__ __forceinline__ MmaArgs slot_args(const MmaBatchArgs& in, uint32_t b) {
+    MmaArgs        a   = in.base;
+    const uint64_t row = in.slot[b].row_off;
+    const uint64_t qe  = row * a.q_heads * kMgHeadDim;
+    const uint64_t ke  = row * a.kv_heads * kMgHeadDim;
+    a.q += qe;
+    a.out += qe;
+    if (a.gate != nullptr) a.gate += qe;
+    a.k_step += ke;
+    a.v_step += ke;
+    if (a.partial != nullptr) a.partial += row * a.q_heads * kMgTreeMmaMaxSplits * kPartStride;
+    a.meta        = in.slot[b].meta;
+    a.k_ring      = in.slot[b].k_ring;
+    a.v_ring      = in.slot[b].v_ring;
+    a.block_table = in.slot[b].block_table;
+    return a;
+}
+
+// grid (row CTAs, kv_heads, n_slots * (split ? kMgTreeMmaMaxSplits : 1)): z = b * splits + s.
+template <bool kPaged>
+__launch_bounds__(kThreads)
+__global__ void mg_tree_attn_mma_batch_kernel(const MmaBatchArgs in) {
+    const uint32_t nz = in.base.split != 0 ? kMgTreeMmaMaxSplits : 1u;
+    const MmaArgs  a  = slot_args(in, blockIdx.z / nz);
+    tree_attn_cta<kPaged>(a, blockIdx.z % nz);
+}
+
+// grid (q_heads, rows, n_slots).
+template <bool kPaged>
+__launch_bounds__(kMgHeadDim)
+__global__ void mg_tree_attn_mma_batch_combine_kernel(const MmaBatchArgs in) {
+    const MmaArgs a = slot_args(in, blockIdx.z);
+    tree_combine_cta<kPaged>(a);
+}
+
 // =====================================================================================================================
 // Host validation + launch
 // =====================================================================================================================
@@ -628,15 +683,90 @@ Status check_gate(const char* fn, const uint16_t* gate, const uint16_t* q, uint3
     return Status::Ok();
 }
 
-Status launch(const char* fn, cudaStream_t stream, const MmaArgs& a0, bool paged, float* partial,
-              uint64_t partial_bytes) {
-    const bool split = partial != nullptr;
-    if (split && partial_bytes < mg_tree_attn_mma_partial_bytes(a0.rows, a0.q_heads))
+// Argument checks of one launch after check_rows_shape (shared by the solo and batched launchers).
+Status check_swa(const char* fn, const MmaArgs& a) {
+    if (a.q == nullptr || a.k_step == nullptr || a.v_step == nullptr || a.k_ring == nullptr || a.v_ring == nullptr ||
+        a.out == nullptr || a.meta == nullptr)
+        return bad(fn, "null pointer");
+    if (a.ring_cap == 0u || a.ring_cap < a.window) return bad(fn, "ring_cap must be >= window and > 0");
+    if (!aligned(a.meta, 8u)) return bad(fn, "d_meta must be 8-byte aligned");
+    if (Status st = check_gate(fn, a.gate, a.q, a.rows, a.q_heads); !st.ok()) return st;
+    if (!aligned(a.q, 4u) || !aligned(a.out, 4u))
+        return unsupported(fn, "q / out must be 4-byte aligned (use mg_swa_attn_tree_exact)");
+    if (!aligned(a.k_step, 16u) || !aligned(a.v_step, 16u) || !aligned(a.k_ring, 16u) || !aligned(a.v_ring, 16u))
+        return unsupported(fn, "K / V pointers must be 16-byte aligned (use mg_swa_attn_tree_exact)");
+    return Status::Ok();
+}
+
+Status check_pool(const char* fn, const MgPagedKv& kv) {
+    if (kv.kv_dtype == KVDtype::FP4_E2M1_G16) return unsupported(fn, "FP4_E2M1_G16 KV is a reserved hook");
+    if (kv.kv_dtype != KVDtype::BF16) return unsupported(fn, "kv_dtype must be BF16");
+    if (kv.k_scale != nullptr || kv.v_scale != nullptr) return bad(fn, "BF16 pool takes no k_scale / v_scale");
+    return Status::Ok();
+}
+
+Status check_full(const char* fn, const MmaArgs& a) {
+    if (a.k_pool == nullptr || a.v_pool == nullptr || a.block_table == nullptr) return bad(fn, "null pool / table");
+    if (a.page_tokens == 0u || a.num_pages == 0u || a.max_blocks == 0u) return bad(fn, "empty pool geometry");
+    if (a.q == nullptr || a.k_step == nullptr || a.v_step == nullptr || a.out == nullptr || a.meta == nullptr)
+        return bad(fn, "null pointer");
+    if (!aligned(a.meta, 8u)) return bad(fn, "d_meta must be 8-byte aligned");
+    if (Status st = check_gate(fn, a.gate, a.q, a.rows, a.q_heads); !st.ok()) return st;
+    if (!aligned(a.q, 4u) || !aligned(a.out, 4u))
+        return unsupported(fn, "q / out must be 4-byte aligned (use mg_full_attn_tree_exact)");
+    if (!aligned(a.k_pool, 16u) || !aligned(a.v_pool, 16u) || !aligned(a.k_step, 16u) || !aligned(a.v_step, 16u))
+        return unsupported(fn, "K / V pointers must be 16-byte aligned (use mg_full_attn_tree_exact)");
+    return Status::Ok();
+}
+
+MmaArgs swa_args(const uint16_t* q, const uint16_t* k_step, const uint16_t* v_step, const uint16_t* k_ring,
+                 const uint16_t* v_ring, uint16_t* out, const uint16_t* gate, const MgTreeMetaDev* meta, uint32_t rows,
+                 uint32_t q_heads, uint32_t kv_heads, uint32_t ring_cap, uint32_t window, float scale) {
+    MmaArgs a{};
+    a.q        = q;
+    a.k_step   = k_step;
+    a.v_step   = v_step;
+    a.k_ring   = k_ring;
+    a.v_ring   = v_ring;
+    a.out      = out;
+    a.gate     = gate;
+    a.meta     = meta;
+    a.rows     = rows;
+    a.q_heads  = q_heads;
+    a.kv_heads = kv_heads;
+    a.ring_cap = ring_cap;
+    a.window   = window;
+    a.scale    = scale;
+    return a;
+}
+
+MmaArgs full_args(const uint16_t* q, const uint16_t* k_step, const uint16_t* v_step, const MgPagedKv& kv, uint16_t* out,
+                  const uint16_t* gate, const MgTreeMetaDev* meta, uint32_t rows, uint32_t q_heads, uint32_t kv_heads,
+                  float scale) {
+    MmaArgs a     = swa_args(q, k_step, v_step, nullptr, nullptr, out, gate, meta, rows, q_heads, kv_heads, 1u, 0u, scale);
+    a.k_pool      = static_cast<const uint16_t*>(kv.k_pool);
+    a.v_pool      = static_cast<const uint16_t*>(kv.v_pool);
+    a.block_table = kv.block_table;
+    a.page_tokens = kv.page_tokens;
+    a.num_pages   = kv.num_pages;
+    a.max_blocks  = kv.max_blocks;
+    return a;
+}
+
+// Split mode of a launch whose highest row is end_row - 1.
+Status set_partial(const char* fn, float* partial, uint64_t partial_bytes, uint64_t end_row, MmaArgs* a) {
+    a->partial = partial;
+    a->split   = partial != nullptr ? 1 : 0;
+    if (partial == nullptr) return Status::Ok();
+    if (partial_bytes < mg_tree_attn_mma_partial_bytes(static_cast<uint32_t>(end_row), a->q_heads))
         return bad(fn, "partial_bytes < mg_tree_attn_mma_partial_bytes(rows, q_heads)");
-    if (split && !aligned(partial, 4u)) return bad(fn, "partial_f32 must be 4-byte aligned");
-    MmaArgs a = a0;
-    a.partial = partial;
-    a.split   = split ? 1 : 0;
+    if (!aligned(partial, 4u)) return bad(fn, "partial_f32 must be 4-byte aligned");
+    return Status::Ok();
+}
+
+Status launch(const char* fn, cudaStream_t stream, MmaArgs a, bool paged, float* partial, uint64_t partial_bytes) {
+    if (Status st = set_partial(fn, partial, partial_bytes, a.rows, &a); !st.ok()) return st;
+    const bool split = a.split != 0;
     const dim3 grid(mg_tree_attn_mma_row_ctas(a.rows), a.kv_heads, split ? kMgTreeMmaMaxSplits : 1u);
     if (paged) mg_tree_attn_mma_kernel<true><<<grid, kThreads, 0, stream>>>(a);
     else mg_tree_attn_mma_kernel<false><<<grid, kThreads, 0, stream>>>(a);
@@ -644,6 +774,38 @@ Status launch(const char* fn, cudaStream_t stream, const MmaArgs& a0, bool paged
         const dim3 cg(a.q_heads, a.rows);
         if (paged) mg_tree_attn_mma_combine_kernel<true><<<cg, kMgHeadDim, 0, stream>>>(a);
         else mg_tree_attn_mma_combine_kernel<false><<<cg, kMgHeadDim, 0, stream>>>(a);
+    }
+    return launch_status(fn);
+}
+
+// Every slot passes the solo checks on its own slice before anything is enqueued.
+Status launch_batch(const char* fn, cudaStream_t stream, const MmaArgs& base, const MgBatchTreeSlotDesc* slots,
+                    uint32_t n_slots, bool paged, float* partial, uint64_t partial_bytes) {
+    if (!mg_batch_tree_slots_ok(slots, n_slots, base.rows)) return bad(fn, "bad slot slices");
+    // Base pointers are offset below: reject null ones here, where they are still recognisable.
+    if (base.q == nullptr || base.k_step == nullptr || base.v_step == nullptr || base.out == nullptr)
+        return bad(fn, "null pointer");
+    MmaBatchArgs in{};
+    in.base          = base;
+    uint64_t end_row = 0u;
+    for (uint32_t b = 0; b < n_slots; ++b) {
+        in.slot[b] = slots[b];
+        end_row    = std::max(end_row, slots[b].row_off + base.rows);
+    }
+    if (Status st = check_gate(fn, base.gate, base.q, static_cast<uint32_t>(end_row), base.q_heads); !st.ok()) return st;
+    for (uint32_t b = 0; b < n_slots; ++b) {
+        const MmaArgs a = slot_args(in, b);
+        if (Status st = paged ? check_full(fn, a) : check_swa(fn, a); !st.ok()) return st;
+    }
+    if (Status st = set_partial(fn, partial, partial_bytes, end_row, &in.base); !st.ok()) return st;
+    const bool split = in.base.split != 0;
+    const dim3 grid(mg_tree_attn_mma_row_ctas(base.rows), base.kv_heads, n_slots * (split ? kMgTreeMmaMaxSplits : 1u));
+    if (paged) mg_tree_attn_mma_batch_kernel<true><<<grid, kThreads, 0, stream>>>(in);
+    else mg_tree_attn_mma_batch_kernel<false><<<grid, kThreads, 0, stream>>>(in);
+    if (split) {
+        const dim3 cg(base.q_heads, base.rows, n_slots);
+        if (paged) mg_tree_attn_mma_batch_combine_kernel<true><<<cg, kMgHeadDim, 0, stream>>>(in);
+        else mg_tree_attn_mma_batch_combine_kernel<false><<<cg, kMgHeadDim, 0, stream>>>(in);
     }
     return launch_status(fn);
 }
@@ -666,32 +828,9 @@ Status mg_swa_attn_tree_mma(cudaStream_t stream, const uint16_t* q_bf16, const u
     constexpr const char* fn = "mg_swa_attn_tree_mma";
     if (rows == 0u) return Status::Ok();
     if (Status st = check_rows_shape(fn, rows, q_heads, kv_heads, head_dim); !st.ok()) return st;
-    if (q_bf16 == nullptr || k_step_bf16 == nullptr || v_step_bf16 == nullptr || k_ring_bf16 == nullptr ||
-        v_ring_bf16 == nullptr || out_bf16 == nullptr || d_meta == nullptr)
-        return bad(fn, "null pointer");
-    if (ring_cap == 0u || ring_cap < window) return bad(fn, "ring_cap must be >= window and > 0");
-    if (!aligned(d_meta, 8u)) return bad(fn, "d_meta must be 8-byte aligned");
-    if (Status st = check_gate(fn, gate_bf16, q_bf16, rows, q_heads); !st.ok()) return st;
-    if (!aligned(q_bf16, 4u) || !aligned(out_bf16, 4u))
-        return unsupported(fn, "q / out must be 4-byte aligned (use mg_swa_attn_tree_exact)");
-    if (!aligned(k_step_bf16, 16u) || !aligned(v_step_bf16, 16u) || !aligned(k_ring_bf16, 16u) ||
-        !aligned(v_ring_bf16, 16u))
-        return unsupported(fn, "K / V pointers must be 16-byte aligned (use mg_swa_attn_tree_exact)");
-    MmaArgs a{};
-    a.q        = q_bf16;
-    a.k_step   = k_step_bf16;
-    a.v_step   = v_step_bf16;
-    a.k_ring   = k_ring_bf16;
-    a.v_ring   = v_ring_bf16;
-    a.out      = out_bf16;
-    a.gate     = gate_bf16;
-    a.meta     = d_meta;
-    a.rows     = rows;
-    a.q_heads  = q_heads;
-    a.kv_heads = kv_heads;
-    a.ring_cap = ring_cap;
-    a.window   = window;
-    a.scale    = softmax_scale;
+    const MmaArgs a = swa_args(q_bf16, k_step_bf16, v_step_bf16, k_ring_bf16, v_ring_bf16, out_bf16, gate_bf16, d_meta,
+                               rows, q_heads, kv_heads, ring_cap, window, softmax_scale);
+    if (Status st = check_swa(fn, a); !st.ok()) return st;
     return launch(fn, stream, a, false, partial_f32, partial_bytes);
 }
 
@@ -703,41 +842,40 @@ Status mg_full_attn_tree_mma(cudaStream_t stream, const uint16_t* q_bf16, const 
     constexpr const char* fn = "mg_full_attn_tree_mma";
     if (rows == 0u) return Status::Ok();
     if (Status st = check_rows_shape(fn, rows, q_heads, kv_heads, head_dim); !st.ok()) return st;
-    if (kv.kv_dtype == KVDtype::FP4_E2M1_G16) return unsupported(fn, "FP4_E2M1_G16 KV is a reserved hook");
-    if (kv.kv_dtype != KVDtype::BF16) return unsupported(fn, "kv_dtype must be BF16");
-    if (kv.k_scale != nullptr || kv.v_scale != nullptr) return bad(fn, "BF16 pool takes no k_scale / v_scale");
-    if (kv.k_pool == nullptr || kv.v_pool == nullptr || kv.block_table == nullptr) return bad(fn, "null pool / table");
-    if (kv.page_tokens == 0u || kv.num_pages == 0u || kv.max_blocks == 0u) return bad(fn, "empty pool geometry");
-    if (q_bf16 == nullptr || k_step_bf16 == nullptr || v_step_bf16 == nullptr || out_bf16 == nullptr ||
-        d_meta == nullptr)
-        return bad(fn, "null pointer");
-    if (!aligned(d_meta, 8u)) return bad(fn, "d_meta must be 8-byte aligned");
-    if (Status st = check_gate(fn, gate_bf16, q_bf16, rows, q_heads); !st.ok()) return st;
-    if (!aligned(q_bf16, 4u) || !aligned(out_bf16, 4u))
-        return unsupported(fn, "q / out must be 4-byte aligned (use mg_full_attn_tree_exact)");
-    if (!aligned(kv.k_pool, 16u) || !aligned(kv.v_pool, 16u) || !aligned(k_step_bf16, 16u) ||
-        !aligned(v_step_bf16, 16u))
-        return unsupported(fn, "K / V pointers must be 16-byte aligned (use mg_full_attn_tree_exact)");
-    MmaArgs a{};
-    a.q           = q_bf16;
-    a.k_step      = k_step_bf16;
-    a.v_step      = v_step_bf16;
-    a.k_pool      = static_cast<const uint16_t*>(kv.k_pool);
-    a.v_pool      = static_cast<const uint16_t*>(kv.v_pool);
-    a.block_table = kv.block_table;
-    a.out         = out_bf16;
-    a.gate        = gate_bf16;
-    a.meta        = d_meta;
-    a.rows        = rows;
-    a.q_heads     = q_heads;
-    a.kv_heads    = kv_heads;
-    a.ring_cap    = 1u;
-    a.window      = 0u;
-    a.page_tokens = kv.page_tokens;
-    a.num_pages   = kv.num_pages;
-    a.max_blocks  = kv.max_blocks;
-    a.scale       = softmax_scale;
+    if (Status st = check_pool(fn, kv); !st.ok()) return st;
+    const MmaArgs a = full_args(q_bf16, k_step_bf16, v_step_bf16, kv, out_bf16, gate_bf16, d_meta, rows, q_heads,
+                                kv_heads, softmax_scale);
+    if (Status st = check_full(fn, a); !st.ok()) return st;
     return launch(fn, stream, a, true, partial_f32, partial_bytes);
+}
+
+Status mg_swa_attn_tree_mma_batch(cudaStream_t stream, const uint16_t* q_bf16, const uint16_t* k_step_bf16,
+                                  const uint16_t* v_step_bf16, const MgBatchTreeSlotDesc* slots, uint32_t n_slots,
+                                  uint16_t* out_bf16, float* partial_f32, uint64_t partial_bytes, uint32_t rows,
+                                  uint32_t q_heads, uint32_t kv_heads, uint32_t head_dim, uint32_t ring_cap,
+                                  uint32_t window, float softmax_scale, const uint16_t* gate_bf16) {
+    constexpr const char* fn = "mg_swa_attn_tree_mma_batch";
+    if (rows == 0u || n_slots == 0u) return Status::Ok();
+    if (Status st = check_rows_shape(fn, rows, q_heads, kv_heads, head_dim); !st.ok()) return st;
+    return launch_batch(fn, stream,
+                        swa_args(q_bf16, k_step_bf16, v_step_bf16, nullptr, nullptr, out_bf16, gate_bf16, nullptr, rows,
+                                 q_heads, kv_heads, ring_cap, window, softmax_scale),
+                        slots, n_slots, false, partial_f32, partial_bytes);
+}
+
+Status mg_full_attn_tree_mma_batch(cudaStream_t stream, const uint16_t* q_bf16, const uint16_t* k_step_bf16,
+                                   const uint16_t* v_step_bf16, const MgPagedKv& kv, const MgBatchTreeSlotDesc* slots,
+                                   uint32_t n_slots, uint16_t* out_bf16, float* partial_f32, uint64_t partial_bytes,
+                                   uint32_t rows, uint32_t q_heads, uint32_t kv_heads, uint32_t head_dim,
+                                   float softmax_scale, const uint16_t* gate_bf16) {
+    constexpr const char* fn = "mg_full_attn_tree_mma_batch";
+    if (rows == 0u || n_slots == 0u) return Status::Ok();
+    if (Status st = check_rows_shape(fn, rows, q_heads, kv_heads, head_dim); !st.ok()) return st;
+    if (Status st = check_pool(fn, kv); !st.ok()) return st;
+    return launch_batch(fn, stream,
+                        full_args(q_bf16, k_step_bf16, v_step_bf16, kv, out_bf16, gate_bf16, nullptr, rows, q_heads,
+                                  kv_heads, softmax_scale),
+                        slots, n_slots, true, partial_f32, partial_bytes);
 }
 
 Status mg_tree_attn_mma_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs, uint32_t* num_kernels) {
@@ -748,6 +886,10 @@ Status mg_tree_attn_mma_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_
         reinterpret_cast<const void*>(&mg_tree_attn_mma_kernel<true>),
         reinterpret_cast<const void*>(&mg_tree_attn_mma_combine_kernel<false>),
         reinterpret_cast<const void*>(&mg_tree_attn_mma_combine_kernel<true>),
+        reinterpret_cast<const void*>(&mg_tree_attn_mma_batch_kernel<false>),
+        reinterpret_cast<const void*>(&mg_tree_attn_mma_batch_kernel<true>),
+        reinterpret_cast<const void*>(&mg_tree_attn_mma_batch_combine_kernel<false>),
+        reinterpret_cast<const void*>(&mg_tree_attn_mma_batch_combine_kernel<true>),
     };
     constexpr uint32_t count = static_cast<uint32_t>(sizeof(fns) / sizeof(fns[0]));
     static_assert(count == kMgTreeMmaNumKernels, "audit list");
