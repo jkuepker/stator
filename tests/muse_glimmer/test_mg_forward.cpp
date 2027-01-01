@@ -1550,8 +1550,9 @@ void test_gpu(const std::string& path, const MgConfig& c, const RefModel& ref) {
                         std::vector<RequestMetrics>       m_s, m_ns;
                         std::vector<double>               f_s, w_s, f_ns, w_ns;
                         {
-                            // Keep reg_norm_quant rolled back here to isolate L2_STRIP 0-bit exactness vs unstripped.
+                            // Keep reg_norm_quant rolled back and opt into L2_STRIP to isolate 0-bit exactness vs unstripped.
                             W12ScopedEnv e_no_reg(kMgNoR3RegNormQuantEnv, "1");
+                            W12ScopedEnv e_strip(kMgR3L2StripEnv, "1");
                             std::unique_ptr<MuseGlimmerEngine> e_on;
                             CHECK_OK(open_engine(bc, &e_on));
                             if (e_on) {

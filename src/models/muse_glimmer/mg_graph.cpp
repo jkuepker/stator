@@ -5313,12 +5313,10 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
     //   STATOR_NO_MG_R2_MULTI_GRAFT=1 : revert multi-branch MorphGraft comb grafting to Round 1's single graft
     I.r2_batch_draft = I.w12_batch_tree && !env_flag(kMgNoR2BatchDraftEnv);
     I.r2_multi_graft = I.r1_morph && !env_flag(kMgNoR2MultiGraftEnv);
-    // Round 3 (default ON; each with its own kill switch):
-    //   STATOR_NO_MG_R3_REG_NORM_QUANT=1 : disable zero-SMEM register-direct res_norm_quant for !strict rows > 64
-    //   STATOR_NO_MG_R3_L2_STRIP=1       : disable 512-row L2 strip-mining of (gate_up_swiglu_bm128 -> prefill_act)
-    //   STATOR_NO_MG_R3_MORPH_CURVE=1    : disable online armature VerifyLatencyCurve + DraftLatencyEma MorphSpec gate
+    // Round 3 (reg_norm_quant + morph_curve + busy_chunk=1024 default ON; L2_STRIP opt-in default OFF per #21575):
     I.r3_reg_norm_quant = I.prefill_fused_quant && !I.cfg.strict_rows_exact && !env_flag(kMgNoR3RegNormQuantEnv);
-    I.r3_l2_strip       = I.w12_fused_gate_up_bm128 && !I.cfg.strict_rows_exact && !env_flag(kMgNoR3L2StripEnv);
+    I.r3_l2_strip       = I.w12_fused_gate_up_bm128 && !I.cfg.strict_rows_exact &&
+                          env_flag(kMgR3L2StripEnv) && !env_flag(kMgNoR3L2StripEnv);
     I.r3_morph_curve    = I.r1_morph && !env_flag(kMgNoR3MorphCurveEnv);
 
     // Scratch + pinned metadata FIRST so the KV auto-budget below sees the memory the engine already holds.
