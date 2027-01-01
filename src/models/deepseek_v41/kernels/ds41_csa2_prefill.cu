@@ -199,7 +199,7 @@ __device__ __forceinline__ void ds41_dequant_584_to_bf16_64t(const uint8_t* __re
 //    Total SMEM = 26.3 KiB (sK[16][520] + sS[2][4][16][16] + sP[32][16] + scalars).
 // ============================================================================
 template <bool kW8Softmax>
-__launch_bounds__(256, kW8Softmax ? 2 : 1)
+__launch_bounds__(256)
 __global__ void ds41_csa2_attention_prefill_mma(const uint16_t* __restrict__ q_bf16,
                                                 const uint8_t* __restrict__ swa_ring_u8,
                                                 const uint8_t* __restrict__ comp_kv_pool_u8,
