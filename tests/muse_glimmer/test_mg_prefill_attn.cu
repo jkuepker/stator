@@ -495,13 +495,13 @@ void test_guards() {
 }
 
 void test_kv_reuse_selection() {
-    bool ok = mg_prefill_gqa_attn_kv_reuse_selected(753u, 32u, 2u) && !mg_prefill_gqa_attn_kv_reuse_selected(752u, 32u, 2u) &&
-              mg_prefill_gqa_attn_kv_reuse_selected(1521u, 16u, 1u) && !mg_prefill_gqa_attn_kv_reuse_selected(1520u, 16u, 1u) &&
+    bool ok = mg_prefill_gqa_attn_kv_reuse_selected(565u, 32u, 2u) && !mg_prefill_gqa_attn_kv_reuse_selected(564u, 32u, 2u) &&
+              mg_prefill_gqa_attn_kv_reuse_selected(1141u, 16u, 1u) && !mg_prefill_gqa_attn_kv_reuse_selected(1140u, 16u, 1u) &&
               !mg_prefill_gqa_attn_kv_reuse_selected(4096u, 32u, 0u) && !mg_prefill_gqa_attn_kv_reuse_selected(4096u, 32u, 3u);
     for (uint32_t T = 1; T <= 4160u; ++T)
         ok = ok && (!mg_prefill_gqa_attn_kv_reuse_selected(T, 32, 2) || mg_prefill_gqa_attn_warps(T, 32, 2) == 8u);
-    report(ok && kMgGqaKvReuseSmemBytes == 100416u && kMgGqaKvReuseSmemBytes <= 99u * 1024u,
-           "kv_reuse selection thresholds and SMEM (100416 B <= 99 KiB)");
+    report(ok && kMgGqaKvReuseSmemBytes == 84032u && kMgGqaKvReuseSmemBytes <= 99u * 1024u,
+           "kv_reuse selection thresholds and SMEM (84032 B <= 99 KiB)");
 }
 
 void test_attrs() {
@@ -741,8 +741,8 @@ void test_kv_reuse() {
     section("Round 1: 16-warp KV-reuse prefill attention vs the 8-warp kernel");
     uint32_t     lb = 1, regs = 0, nk = 0;
     const Status st = mg_prefill_attn_kvreuse_kernel_attrs_for_test(&lb, &regs, &nk);
-    report(st.ok() && lb == 0u && nk == 2u && regs <= 128u,
-           "%u kernels: max localSizeBytes %u (want 0), max regs %u (want <= 128)%s%s", nk, lb, regs, st.ok() ? "" : " -- ",
+    report(st.ok() && lb == 0u && nk == 2u && regs <= 168u,
+           "%u kernels: max localSizeBytes %u (want 0), max regs %u (want <= 168)%s%s", nk, lb, regs, st.ok() ? "" : " -- ",
            st.ok() ? "" : st.message.c_str());
     const uint32_t kTp[2][2] = {{32u, 2u}, {16u, 1u}};
     for (const auto& tp : kTp) {

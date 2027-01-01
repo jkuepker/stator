@@ -139,12 +139,13 @@ inline bool mg_prefill_attn_gate_fuse_enabled() noexcept {
     return e == nullptr || e[0] == '\0' || (e[0] == '0' && e[1] == '\0');
 }
 
-// Round 1 KV-reuse variant (mg_prefill_gqa_attn_kvreuse_kernel, 16 warps = 256 M rows per K / V tile; default ON in the
-// engine, rollback below). Selected only when its own grid still has >= kMgGqaPrefillSmallGridCtas CTAs (TP=1 and TP=2:
-// t_rows > 752 / 1520); shorter chunks keep the 8- / 4-warp kernels. Pure function of the shape.
+// Round 1 KV-reuse variant (mg_prefill_gqa_attn_kvreuse_kernel, 12 warps = 192 M rows per K / V tile; default ON in the
+// engine for paged full attention, rollback below). Selected only when its own grid still has >= kMgGqaPrefillSmallGridCtas
+// CTAs; shorter chunks keep the 8- / 4-warp kernels. 384 threads/CTA raises the per-thread register ceiling to 168 (vs 128
+// at 512 threads), holding STACK:0 LOCAL:0 while keeping kBK=64 0-bit identical to the 8-warp kernel.
 inline constexpr const char* kMgNoR1AttnReuseEnv    = "STATOR_NO_MG_R1_ATTN_REUSE";
-inline constexpr uint32_t    kMgGqaKvReuseWarps     = 16;
-inline constexpr uint32_t    kMgGqaKvReuseSmemBytes = 256u * 256u + 2u * 64u * kMgGqaPrefillSmemRowBytes + 64u;
+inline constexpr uint32_t    kMgGqaKvReuseWarps     = 12;
+inline constexpr uint32_t    kMgGqaKvReuseSmemBytes = 192u * 256u + 2u * 64u * kMgGqaPrefillSmemRowBytes + 64u;
 inline bool mg_prefill_attn_kv_reuse_enabled() noexcept {
     const char* e = std::getenv(kMgNoR1AttnReuseEnv);
     return e == nullptr || e[0] == '\0' || (e[0] == '0' && e[1] == '\0');
@@ -152,7 +153,7 @@ inline bool mg_prefill_attn_kv_reuse_enabled() noexcept {
 constexpr bool mg_prefill_gqa_attn_kv_reuse_selected(uint32_t t_rows, uint32_t q_heads, uint32_t kv_heads) noexcept {
     if (kv_heads == 0u || q_heads % kv_heads != 0u) return false;
     const uint64_t flat = uint64_t(t_rows) * (q_heads / kv_heads);
-    return (flat + 255u) / 256u * kv_heads >= kMgGqaPrefillSmallGridCtas;
+    return (flat + 191u) / 192u * kv_heads >= kMgGqaPrefillSmallGridCtas;
 }
 
 // Fast-math GQA-grouped chunked prefill sliding-window attention with optional fused output gate (BF16).

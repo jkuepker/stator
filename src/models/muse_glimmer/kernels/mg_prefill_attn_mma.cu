@@ -516,19 +516,20 @@ __global__ void mg_prefill_gqa_attn_mma_kernel(const GqaMmaArgs a) {
 // before O += P V so all 512 threads fit <= 128 regs with STACK:0 LOCAL:0.
 struct GqaReuseCfg {
     static constexpr uint32_t kWarps     = kMgGqaKvReuseWarps;
-    static constexpr uint32_t kThreads   = 32u * kWarps;
-    static constexpr uint32_t kBM        = 16u * kWarps;
+    static constexpr uint32_t kThreads   = 32u * kWarps;       // 384 threads => 168-reg hardware ceiling (STACK:0)
+    static constexpr uint32_t kBM        = 16u * kWarps;       // 192 M rows (12 positions at G = 16)
     static constexpr uint32_t kBK        = 64u;
     static constexpr uint32_t kNT        = kBK / 8u;
     static constexpr uint32_t kKS        = kBK / 16u;
-    static constexpr uint32_t kLPK       = kThreads / kBK;  // loader threads per key
-    static constexpr uint32_t kCPT       = 16u / kLPK;      // 16-byte K (or V) chunks per loader thread
+    static constexpr uint32_t kLPK       = 4u;                 // 256 loader threads (4 per key, 4 x 16B chunks each)
+    static constexpr uint32_t kCPT       = 16u / kLPK;
+    static constexpr uint32_t kLoadThrs  = kLPK * kBK;
     static constexpr uint32_t kQRowBytes = 256u;
     static constexpr uint32_t kKOff      = kBM * kQRowBytes;
     static constexpr uint32_t kVOff      = kKOff + kBK * kGRowBytes;
     static constexpr uint32_t kFlagOff   = kVOff + kBK * kGRowBytes;
     static constexpr uint32_t kSmemBytes = kFlagOff + kBK;
-    static_assert(kLPK * kCPT == 16u && kLPK * kBK == kThreads, "loader partition");
+    static_assert(kLPK * kCPT == 16u && kLoadThrs <= kThreads, "loader partition");
     static_assert(kBM * 16u == 8u * kThreads, "8 Q / O 16-byte chunks per thread");
     static_assert(kSmemBytes == kMgGqaKvReuseSmemBytes && kSmemBytes <= 99u * 1024u, "header SMEM formula / GB10 limit");
 };
@@ -543,7 +544,8 @@ __device__ __forceinline__ uint32_t reuse_q_off(uint32_t row, uint32_t part) {
 template <bool kV>
 __device__ __forceinline__ bool reuse_issue_paged(const GqaMmaArgs& a, uint32_t g, uint32_t s_dst, uint8_t* flags,
                                                   int32_t t0, int32_t blk_hi, uint32_t tid) {
-    using C              = GqaReuseCfg;
+    using C = GqaReuseCfg;
+    if (tid >= C::kLoadThrs) return true;
     const uint32_t  key  = tid / C::kLPK, sub = tid % C::kLPK;
     const int32_t   p    = t0 + int32_t(key);
     const uint16_t* kr   = a.q;  // valid dummy source for zero-fill copies (never read)
@@ -703,8 +705,10 @@ __global__ void mg_prefill_gqa_attn_kvreuse_kernel(const GqaMmaArgs a) {
                 const float e11 = fast_exp2f(s[2u * kk + 1u][1] - uA);
                 const float e12 = fast_exp2f(s[2u * kk + 1u][2] - uB);
                 const float e13 = fast_exp2f(s[2u * kk + 1u][3] - uB);
-                sumA += (e00 + e01) + (e10 + e11);
-                sumB += (e02 + e03) + (e12 + e13);
+                sumA += e00 + e01;
+                sumA += e10 + e11;
+                sumB += e02 + e03;
+                sumB += e12 + e13;
                 p_bf2[kk][0] = pack_bf2(e00, e01);
                 p_bf2[kk][1] = pack_bf2(e02, e03);
                 p_bf2[kk][2] = pack_bf2(e10, e11);
