@@ -30,6 +30,7 @@
 
 #include "models/muse_glimmer/kernels/mg_dflash_kernels.hpp"
 #include "models/muse_glimmer/kernels/mg_kernels.hpp"
+#include "models/muse_glimmer/mg_c2r1_helpers.hpp"
 #include "models/muse_glimmer/mg_dflash.hpp"
 #include "models/muse_glimmer/mg_r1_helpers.hpp"
 
@@ -197,6 +198,31 @@ void test_tap() {
     }
     CHECK(ok);
     CHECK(!kn::mg_df_capture_tap_exact(nullptr, dh.p, dt.p, R, H, 3u, T).ok());
+}
+
+// Campaign 2 Round 1 tap clip (rollback STATOR_NO_MG_C2R1_TAP_CLIP=1): capturing only the clipped span is bit-identical
+// to the full capture on every row the ingest reads and leaves the earlier rows untouched.
+void test_tap_clip() {
+    Rng            r(0xC2);
+    const uint32_t R = 96, H = 64, T = 3;
+    const auto     h = rand_bf(r, size_t(R) * H, 1.0f);
+    const std::vector<uint16_t> init(size_t(R) * T * H, 0x7777u);
+    Dev<uint16_t>  dh(h.size()), full(init.size()), clip(init.size());
+    dh.up(h);
+    for (const uint32_t first : {0u, 1u, 31u, 64u, 95u, 96u, 200u}) {
+        full.up(init);
+        clip.up(init);
+        CHECK_OK(kn::mg_df_capture_tap_exact(nullptr, dh.p, full.p, R, H, 2u, T));
+        const auto sp = stator::muse_glimmer::mg_c2r1_tap_span(0u, R, first);
+        if (sp.rows != 0u) {
+            CHECK_OK(kn::mg_df_capture_tap_exact(nullptr, dh.p + size_t(sp.r0) * H, clip.p + size_t(sp.r0) * T * H,
+                                                 sp.rows, H, 2u, T));
+        }
+        const auto a = full.down(), b = clip.down();
+        bool       ok = true;
+        for (size_t i = 0; i < a.size(); ++i) ok = ok && b[i] == (i / (size_t(T) * H) >= first ? a[i] : init[i]);
+        CHECK(ok);
+    }
 }
 
 void test_conv() {
@@ -1320,6 +1346,7 @@ int main() {
         return g_fail != 0 ? 1 : 77;
     }
     test_tap();
+    test_tap_clip();
     test_conv();
     test_qk_rope_ring();
     test_block_attn();

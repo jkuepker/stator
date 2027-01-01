@@ -158,6 +158,7 @@
 #include "kernels/mg_kernels.hpp"
 #include "kernels/mg_prefill_attn.hpp"
 #include "kernels/mg_prefill_mxf4.hpp"
+#include "mg_c2r1_helpers.hpp"
 #include "kernels/mg_tree_attn_exact.hpp"
 #include "kernels/mg_tree_attn_mma.hpp"
 #include "kernels/mg_verify_mxf4.hpp"
@@ -833,6 +834,10 @@ struct MuseGlimmerEngine::Impl {
     DType    odt = DType::BF16;  // o_proj / down_proj output dtype (F32 only at TP = 2 with STATOR_NO_MG_BF16_AR=1)
     uint64_t scratch_bytes = 0, slot_bytes = 0, paged_bytes = 0, gemm_scratch_bytes = 0;
     bool     graphs_on = false, taps_on = false, rope_any = false;
+    // Campaign 2 Round 1 (latched in create()). tap_clip_first: chunk rows below it skip the tap export (set only
+    // around a run_rows prefill chunk, 0 everywhere else).
+    bool     c2r1_swa_bm192 = false, c2r1_tap_clip = false;
+    uint32_t tap_clip_first = 0;
     // Exact-pass linears (decode R = 1, verify R = 2..16, strict prefill, heads): W4A16 warp MMA unless
     // strict_rows_exact or STATOR_NO_MG_W4A16_MMA=1. Fixed at init => every R takes the same kernel (G1 off == on).
     bool     w4a16_mma = false;
@@ -1660,7 +1665,10 @@ struct MuseGlimmerEngine::Impl {
     // column order), rows [r0, r0 + R) of the pass. No-op while spec is off.
     Status tap_hook(uint32_t l, uint32_t R, uint32_t r0 = 0) {
         if (!taps_on || !sc.taps.valid() || l >= df_tap_slot.size() || df_tap_slot[l] < 0) return Status::Ok();
-        return kn::mg_df_capture_tap_exact(cs(), h_rows(r0), dptr<uint16_t>(sc.taps, uint64_t(r0) * df_T * D * 2u), R, D,
+        const MgTapSpan sp = mg_c2r1_tap_span(r0, R, tap_clip_first);
+        if (sp.rows == 0u) return Status::Ok();
+        return kn::mg_df_capture_tap_exact(cs(), h_rows(sp.r0), dptr<uint16_t>(sc.taps, uint64_t(sp.r0) * df_T * D * 2u),
+                                           sp.rows, D,
                                            static_cast<uint32_t>(df_tap_slot[l]), df_T);
     }
 
@@ -1744,7 +1752,8 @@ struct MuseGlimmerEngine::Impl {
             if (g12_prefill_attn_fast) {
                 const uint16_t* gp  = g12_prefill_attn_gate_fuse ? g : nullptr;
                 const Status    ast = kn::mg_prefill_swa_attn_gqa_mma(s, q, k, v, kr, vr, at, n, p0, Hql, Hkvl,
-                                                                      head_dim, cap, win, sm_scale, gp, r1_attn_reuse);
+                                                                      head_dim, cap, win, sm_scale, gp, r1_attn_reuse,
+                                                                      c2r1_swa_bm192);
                 if (!unsupported(ast)) {
                     MGE_TRY(ast);
                     attn_done  = true;
@@ -2733,7 +2742,10 @@ struct MuseGlimmerEngine::Impl {
             }
             return Status::Ok();
         }
-        MGE_TRY(run_prefill(slot, ids, n, pos0));
+        tap_clip_first     = c2r1_tap_clip ? mg_c2r1_tap_first_row(pos0, df_lo) : 0u;
+        const Status pf_st = run_prefill(slot, ids, n, pos0);
+        tap_clip_first     = 0u;
+        MGE_TRY(pf_st);
         if (pf_prof_active) {
             MGE_TRY(stream->synchronize());
             pf_prof_t = Clock::now();
@@ -4601,13 +4613,14 @@ struct MuseGlimmerEngine::Impl {
                                 (w12_batch_tree ? 0x40000000u : 0u) | (w12_fused_gate_up_bm128 ? 0x80000000u : 0u);
         // Word 11 (Round 1 / 2 / 3): attn_reuse 0 | qkvg_bm128 1 | morph 2 (always 0 at TP = 2) |
         // r2_busy_chunk 3 | r2_batch_draft 4 | r2_multi_graft 5 | r2_tail128 6 |
-        // r3_reg_norm_quant 7 | r3_l2_strip 8 | r3_morph_curve 9 | busy_chunk_rows [16, 32).
+        // r3_reg_norm_quant 7 | r3_l2_strip 8 | r3_morph_curve 9 | c2r1_swa_bm192 10 | busy_chunk_rows [16, 32).
         // The tail absorption is also covered by the scratch-rows word (Rmax).
         const uint32_t r1_w = (r1_attn_reuse ? 0x1u : 0u) | (r1_qkvg_bm128 ? 0x2u : 0u) | (r1_morph ? 0x4u : 0u) |
                               (r2_busy_chunk ? 0x8u : 0u) | (r2_batch_draft ? 0x10u : 0u) |
                               (r2_multi_graft ? 0x20u : 0u) | (r2_tail128 ? 0x40u : 0u) |
                               (r3_reg_norm_quant ? 0x80u : 0u) | (r3_l2_strip ? 0x100u : 0u) |
-                              (r3_morph_curve ? 0x200u : 0u) | ((busy_chunk_rows & 0xFFFFu) << 16);
+                              (r3_morph_curve ? 0x200u : 0u) | (c2r1_swa_bm192 ? 0x400u : 0u) |
+                              ((busy_chunk_rows & 0xFFFFu) << 16);
         const uint32_t mine[kN] = {kTpMagic, V, D, L, mc.num_q_heads, Rmax, chunk_rows, cfg.max_model_len,
                                    static_cast<uint32_t>(slots.size()) | (graphs_on ? 0x10000u : 0u) |
                                        (df_graphs ? 0x20000u : 0u) | (w4a16_mma ? 0x40000u : 0u) |
@@ -4640,7 +4653,7 @@ struct MuseGlimmerEngine::Impl {
                                                "adaptive32 knobs (STATOR_MG_ADAP_MIN_SPINE / GRAFT_CAP / EXACT_CHAIN / "
                                                "SHARP_CONT)",
                                                "Round 1 / 2 flags (STATOR_NO_MG_R1_ATTN_REUSE / QKVG_BM128 / "
-                                               "R2_BUSY_CHUNK / R2_BATCH_DRAFT / R2_MULTI_GRAFT / R2_TAIL128)",
+                                               "R2_BUSY_CHUNK / R2_BATCH_DRAFT / R2_MULTI_GRAFT / R2_TAIL128 / C2R1_SWA_BM192)",
                                                "build fingerprint"};
         for (uint32_t i = 0; i < kN; ++i) {
             if (both[i] == both[kN + i]) continue;
@@ -5655,6 +5668,9 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
     //   STATOR_NO_MG_R2_MULTI_GRAFT=1 : revert multi-branch MorphGraft comb grafting to Round 1's single graft
     I.r2_batch_draft = I.w12_batch_tree && !env_flag(kMgNoR2BatchDraftEnv);
     I.r2_multi_graft = I.r1_morph && !env_flag(kMgNoR2MultiGraftEnv);
+    I.c2r1_swa_bm192 =
+        I.r1_attn_reuse && !I.cfg.strict_rows_exact && !mg_c2r1_killed(std::getenv(kMgNoC2R1SwaBm192Env));
+    I.c2r1_tap_clip = !mg_c2r1_killed(std::getenv(kMgNoC2R1TapClipEnv));
     // Round 3 (reg_norm_quant + busy_chunk=1024 default ON; L2_STRIP #21575 & MORPH_CURVE #21577 opt-in default OFF):
     I.r3_reg_norm_quant = I.prefill_fused_quant && !I.cfg.strict_rows_exact && !env_flag(kMgNoR3RegNormQuantEnv);
     I.r3_l2_strip       = I.w12_fused_gate_up_bm128 && !I.cfg.strict_rows_exact &&
@@ -5840,7 +5856,7 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
                      "w10_rope_rows=%d w12_batch_tree=%d w12_pf_first_tok=%d w12_gu_bm128=%d "
                      "r1_attn_reuse=%d r1_qkvg_bm128=%d r1_morph=%d r1_tail_absorb=%u "
                      "r2_busy_chunk=%u r2_batch_draft=%d r2_multi_graft=%d r2_tail128=%d "
-                     "r3_reg_nq=%d r3_l2_strip=%d r3_morph_curve=%d chunk=%u%s\n",
+                     "r3_reg_nq=%d r3_l2_strip=%d r3_morph_curve=%d c2r1_swa_bm192=%d c2r1_tap_clip=%d chunk=%u%s\n",
                      I.rank, I.W, int(I.w4a16_mma), int(I.decode_fused), int(I.fused_lmhead), int(I.lmhead_r1_gemv),
                      int(I.bf16_ar), int(I.mxf4_prefill), I.mxf4_terms, int(I.prefill_fused_quant),
                      int(I.gqa_prefill_attn), int(I.graphs_on), int(I.df_on), int(I.df_graphs), int(I.tree_verify),
@@ -5855,7 +5871,7 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
                      int(I.w12_fused_gate_up_bm128), int(I.r1_attn_reuse), int(I.r1_qkvg_bm128), int(I.r1_morph),
                      I.r1_tail_absorb, I.busy_chunk_rows, int(I.r2_batch_draft), int(I.r2_multi_graft),
                      int(I.r2_tail128), int(I.r3_reg_norm_quant), int(I.r3_l2_strip), int(I.r3_morph_curve),
-                     I.chunk_rows, adap_s);
+                     int(I.c2r1_swa_bm192), int(I.c2r1_tap_clip), I.chunk_rows, adap_s);
     }
     *out = std::move(e);
     return Status::Ok();
