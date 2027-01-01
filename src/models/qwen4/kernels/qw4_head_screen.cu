@@ -1765,17 +1765,15 @@ __device__ __forceinline__ void hs_nvfp4_batch_v12_rows(const uint8_t* wq, const
             }
             uint32_t h_sb0, h_sb1;
             hs_nvfp4_dequant_scales(s2, h_sb0, h_sb1);
-            const uint32_t qp[4] = {q.x, q.y, q.z, q.w};
-#pragma unroll
-            for (uint32_t qtr = 0u; qtr < 4u; ++qtr) {
-                float wf[8];
-                hs_nvfp4_dequant8_q(qp[qtr], (qtr < 2u) ? h_sb0 : h_sb1, wf);
-                if (qtr < 2u) { // compile-time (fully unrolled)
-                    hs_v12_dot_rows<0u, kBucket, kXs, true>(acc, xsrc, nx4, c, qtr, wf, B);
-                } else {
-                    hs_v12_dot_rows<0u, kBucket, kXs, false>(acc, xsrc, nx4, c, qtr, wf, B);
-                }
-            }
+            float wf[8];
+            hs_nvfp4_dequant8_q(q.x, h_sb0, wf);
+            hs_v12_dot_rows<0u, kBucket, kXs, true>(acc, xsrc, nx4, c, 0u, wf, B);
+            hs_nvfp4_dequant8_q(q.y, h_sb0, wf);
+            hs_v12_dot_rows<0u, kBucket, kXs, true>(acc, xsrc, nx4, c, 1u, wf, B);
+            hs_nvfp4_dequant8_q(q.z, h_sb1, wf);
+            hs_v12_dot_rows<0u, kBucket, kXs, false>(acc, xsrc, nx4, c, 2u, wf, B);
+            hs_nvfp4_dequant8_q(q.w, h_sb1, wf);
+            hs_v12_dot_rows<0u, kBucket, kXs, false>(acc, xsrc, nx4, c, 3u, wf, B);
         }
         const float rscale = __ldg(&s_row[row]);
         hs_v12_finish_rows<0u, kBucket>(acc, approx, warp_best, rscale, row, vocab, B, warp, lane);
@@ -1783,7 +1781,7 @@ __device__ __forceinline__ void hs_nvfp4_batch_v12_rows(const uint8_t* wq, const
 }
 
 template <uint32_t kBucket>
-__launch_bounds__(256)
+__launch_bounds__(256, 2)
 __global__ void qw4_head_screen_pass1_nvfp4_batch_v12(const Qw4BatchCtrl* ctrl, const uint8_t* wq, const uint8_t* sb,
                                                       const float* s_row, const uint16_t* x, float* approx,
                                                       Qw4HeadScreenWork* work_arr, uint32_t batch_bucket,

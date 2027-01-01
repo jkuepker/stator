@@ -3431,19 +3431,20 @@ struct Qwen4Engine::Impl {
         if (r2_snap_offload_on) snap_worker.wait_idle();
     }
 
-    // Admission: make an earlier prompt's snapshot visible to this lookup. With nobody decoding waiting is free;
-    // otherwise only wait when the new prompt really shares a resumable prefix with the unpublished one.
+    // Admission: make an earlier prompt's snapshot visible to this lookup ONLY when this prompt shares a resumable
+    // prefix with the unpublished snapshot or when no free state slot remains. Otherwise let the background snap_worker
+    // finish asynchronously so back-to-back disjoint prompts pay 0 ms TTFT wait.
     void snap_before_lookup(const int32_t* ids, uint32_t n) {
-        const bool decoding = any_decoding();
-        const auto shares   = [&](const std::shared_ptr<const std::vector<int32_t>>& o) {
+        const bool need_slot = free_states.empty();
+        const auto shares    = [&](const std::shared_ptr<const std::vector<int32_t>>& o) {
             return o != nullptr && qwen4_common_prefix(o->data(), o->size(), ids, n, kResumeGranularity) ==
                                        kResumeGranularity;
         };
-        if (armed_snap.active && (!decoding || shares(armed_snap.ids))) {
+        if (armed_snap.active && (need_slot || shares(armed_snap.ids))) {
             snap_worker.wait_idle();
             submit_armed_snap();
         }
-        if (!decoding || shares(inflight_ids)) snap_worker.wait_idle();
+        if (need_slot || shares(inflight_ids)) snap_worker.wait_idle();
         reap_parked_slot();
     }
 
