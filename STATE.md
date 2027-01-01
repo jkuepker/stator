@@ -14,6 +14,7 @@
   - `VmmSlabPool` partial-failure recovery (`shrink`/`release`/`trim`, 5,000-op fault-injection property test `26,047/26,047` PASS).
   - `MuseGlimmerEngine` zero-TTFT async `MgSnapWorker` + `RecurrentPrefixCache` + `MgStateCodec` + DFlash KV ring snapshots (`window_lo` exact, `min_unpinned_tokens=512`, `OomGuard`/`bad_alloc` safe, `W12_PREFILL_FIRST_TOK=1` fixed; `test_mg_forward` section `8f` PASS).
   - Strict `std::from_chars` / `gb << 30` / finite `--spec-cut` CLI parsing in `stator-serve` (`prop_nc_token_bounds` + `prop_roce_handshake` + `prop_qwen4_token_bounds` + `prop_vmm_fault_injection` ALL PASS).
+- **Post-R5 Follow-Up (`83283b6`, `spark1` CUDA verified `#21599`, `earlyoom active`):** Wired strict `src/server/cli_parse.hpp` (`parse_f64_finite`, `parse_gib_f64_bytes`, `parse_token_id`, `parse_u32_list`, `parse_token_id_list`, `parse_json_u64`) into `src/main_bench.cpp` (`stator-bench`), fixing 32-bit `--sizes + --gen` wrap and 64-bit microbench/OOM-guard wraps, plus unit + 1,000-trial seeded property tests in `prop_nc_token_bounds` (`31,690 checks, 0 failed`, `0` warnings under `-DSTATOR_WERROR=ON`).
 
 **Prior: Wave 12 — Fleet Prefill, Decode & Concurrency Enhancements (`7b8bb0f`, `c928dba`, `0af1ed0`, `spark1` + `spark2` verified & deployed `fleetq #21529–#21535`, `earlyoom active`, `0` swap):**
 - **`Qwen4-35B-A3B` (`7b8bb0f`, live on `spark2-coder`):**
@@ -256,6 +257,7 @@
   2. **Wave 2–3 (`GRAPHS`, `SUFFIX`, `HEADSCREEN`, `NVFP4_HEAD`, `HEAD_GRAPH`, `ADAPTIVE_K`, `FAST_LMHEAD`, `FUSE`, `COALESCED_MMA`):** Register-only `qw4_df_sincosf_bits_exact`, `qw4_df_lm_head_s1_fast_kernel` (`NVFP4_G16` / `FP8_PerRow` / `BF16`), fused `qw4_df_dyn_conv_rmsnorm_exact`, `qw4_dfm_coalesced_nvfp4_kernel`, `NVFP4_G16` draft head + DFlash2 head CUDA Graph (`kDFlashHeadStepKind=7`), and zero-copy `sc.df_top_pack` gather (`propose_body 5.18 ms -> 1.54 ms`, total DFlash overhead `~3.4 ms/step`).
   3. **Wave 4 (`SUFFIX_GATE`, `REWARD_K`):** Relaxed suffix gate (`kSuffixStrongMinMatch = 3`, `kSuffixStrongMinCont = 3`) and reward-optimal 5-tier verify `k` (`DFlashRewardCalib` EMA calibration, `kDFlashRewardBaseMs = 11.2`, `kDFlashRewardRowMs = 2.15`, `kDFlashRewardBuckets = {1,2,3,5,7}`): drafts full `k_req=7` (zero pre-draft demotion stutters) and trims `prop.k` before `wire.k` broadcast (`+8.4%` BetterBench `150.8 -> 163.4 tok/s`).
   - **Active `v0.25.0` rollback flags (`11`):** `STATOR_NO_V25_DFLASH_GRAPHS`, `STATOR_NO_V25_DFLASH_SUFFIX`, `STATOR_NO_V25_DFLASH_HEADSCREEN`, `STATOR_NO_V25_DFLASH_NVFP4_HEAD`, `STATOR_NO_V25_DFLASH_HEAD_GRAPH`, `STATOR_NO_V25_DFLASH_ADAPTIVE_K`, `STATOR_NO_V25_DFLASH_FAST_LMHEAD`, `STATOR_NO_V25_DFLASH_FUSE`, `STATOR_NO_V25_DFLASH_COALESCED_MMA`, `STATOR_NO_V25_DFLASH_SUFFIX_GATE`, `STATOR_NO_V25_DFLASH_REWARD_K`.
+- Merged swarm `sta-bench-cli` (`83283b6`): Follow up on all pending tasks
 
 ## Qwen4 SoloSpec (Phase 1 + Phase 2 pilot, merged alongside DFlash2)
 - `SpecMode::SoloSpec = 6` (`DFlash = 5`): self-speculative LoRA block-diffusion drafter + tree verify; `0`-bit `T=0` parity with plain decode.
