@@ -8,6 +8,7 @@
 #include "qwen4_config.hpp"
 #include "qwen4_constants.hpp"
 #include "qwen4_graph.hpp"
+#include "qwen4_mtp_opt.hpp"
 #include "kernels/qw4_graph_ctrl.cuh"
 
 #include "stator/engine.hpp"
@@ -100,7 +101,7 @@ public:
                 : (qw4_env_flag_set("STATOR_NO_V16_CHUNK4096")
                        ? 2048u
                        : (qw4_env_flag_set("STATOR_NO_V19_CHUNK8192") ? 4096u : kMaxPassRows)); // multiple of 64
-        d.default_busy_chunk = 256;
+        d.default_busy_chunk = qw4_env_flag_set(kBusyTuneDisableEnv) ? kQ4R2LegacyBusyChunk : kQ4R3DefaultBusyChunk;
         d.per_slot_wired_state_bytes = kLegacyPerSlotWiredBudget;
         *out = std::move(d);
         return Status::Ok();

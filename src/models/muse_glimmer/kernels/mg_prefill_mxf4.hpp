@@ -284,6 +284,16 @@ Status mg_nvfp4_prefill_mxf4_quant_rows(cudaStream_t stream, const uint16_t* x_b
                                         uint32_t terms, void* scratch, uint64_t scratch_bytes, MgMxf4Rows* out,
                                         uint32_t ldx = 0, uint32_t rows_zero = 0);
 
+// Quantize a strip x_bf16 [strip_rows, ldx] directly into rows [dst_row_off, dst_row_off + strip_rows) of a full
+// `total_rows`-row scratch layout (`mg_nvfp4_prefill_mxf4_layout(total_rows, k, terms)`). Requires `dst_row_off % 64
+// == 0` (64-row scale-slot alignment) and `dst_row_off + strip_rows <= total_rows`. Zero-fills padded rows
+// [total_rows, rz) iff `dst_row_off + strip_rows == total_rows` (final strip). Bitwise identical to quantizing the
+// full [total_rows, k] matrix in one call.
+Status mg_nvfp4_prefill_mxf4_quant_rows_slice(cudaStream_t stream, const uint16_t* x_bf16, uint32_t strip_rows,
+                                              uint32_t dst_row_off, uint32_t total_rows, uint32_t k, uint32_t terms,
+                                              void* scratch, uint64_t scratch_bytes, MgMxf4Rows* out, uint32_t ldx = 0,
+                                              uint32_t rows_zero = 0);
+
 // out[r * ldo + n] = w.scalar_scale * (x_hat[r] . Wq[n]) for r < a.layout.rows, n < w.n (ldo == 0 => w.n; columns
 // [w.n, ldo) are never written). out_dtype BF16 or F32; out aligned to its element size and must not overlap the
 // scratch or the weights. tile_cfg: -1 => automatic, 0 / 1 / 2 => force BM 128 / 64 / 32 (bitwise identical
@@ -335,13 +345,15 @@ inline Status mg_centered_rmsnorm_mxf4_quant_rows(cudaStream_t stream, const uin
 //   x_bf16_out (16-byte aligned) and scratch pairwise disjoint. Padded rows never touch h_inout / x_bf16_out.
 //   Errors as mg_rmsnorm_mxf4_quant_rows (null h_inout / post_w / next_w => InvalidArgument).
 //   vec_io (BF16 o, o and h 16 B aligned): 16 B coalesced row staging; false = scalar staging. Same bits either way.
+//   reg_direct (Round 3, !strict prefill rows > 64, BF16 o, 16 B aligned o & h): register-direct norm+quant with only
+//   96 B SMEM (no xs[8192] SMEM sweep; FP32 sumsq in block-local order -> rel_l2 < 1e-4 vs exact, STACK:0 LOCAL:0).
 Status mg_post_norm_res_add_norm_mxf4_quant_rows(cudaStream_t stream, const void* o, DType o_dtype,
                                                  const uint16_t* post_w_bf16, uint16_t* h_inout_bf16,
                                                  const uint16_t* next_w_bf16, uint32_t rows, uint32_t k, float post_eps,
                                                  float next_eps, bool next_centered, uint32_t terms, void* scratch,
                                                  uint64_t scratch_bytes, MgMxf4Rows* out,
                                                  uint16_t* x_bf16_out = nullptr, uint32_t rows_zero = 0,
-                                                 bool vec_io = true);
+                                                 bool vec_io = true, bool reg_direct = false);
 
 // Alias (same contract) under the "next norm" name used by the wiring plan.
 inline Status mg_post_norm_res_add_next_norm_mxf4_quant_rows(cudaStream_t stream, const void* o, DType o_dtype,
@@ -408,8 +420,11 @@ Status mg_nvfp4_prefill_mxf4_qkvg_bm128(cudaStream_t stream, const MgMxf4Rows& a
 // LOCAL:0, REG <= 128, kGKt=2 for T=1 when k % 128 == 0). 0-bit identical to mg_nvfp4_prefill_mxf4_gemm(gate) +
 // mg_nvfp4_prefill_mxf4_gemm(up) + mg_swiglu_exact (and feeding its output to mg_nvfp4_prefill_mxf4_quant_rows is
 // 0-bit identical to unfused gate_up + mg_swiglu_mxf4_quant_rows).
+// Optional Round 3 L2 strip-mining slice: computes rows [row_off, row_off + strip_rows) of `a` into `out_bf16` rows
+// [0, strip_rows) (`row_off % 128 == 0`, `strip_rows == 0` => `a.layout.rows - row_off`). 0-bit identical per row.
 Status mg_nvfp4_prefill_mxf4_gate_up_swiglu_bm128(cudaStream_t stream, const MgMxf4Rows& a, const MgNvfp4Weight& w_gate,
-                                                  const MgNvfp4Weight& w_up, uint16_t* out_bf16);
+                                                  const MgNvfp4Weight& w_up, uint16_t* out_bf16, uint32_t row_off = 0,
+                                                  uint32_t strip_rows = 0);
 
 // Tile config the automatic selection would pick for (rows, n, terms, out_dtype) on the current device (0 / 1 / 2;
 // diagnostics / benches). Returns 1 (BM 64) when the device cannot be queried.
@@ -432,9 +447,9 @@ void mg_nvfp4_prefill_cublaslt_cache_stats(uint64_t* hits, uint64_t* misses, uin
 // Test-only resource audit over every instantiated kernel of mg_prefill_mxf4.cu (2 x 6 register-resident quantizers +
 // 2 wide quantizers + 3 x 2 x 2 GEMMs (kGKt=1) + 4 x 2 GEMMs (kGKt=2) + 3 x 2 qkvg + 2 x 2 gate_up_swiglu +
 // 3 BM128 split-col gate_up_swiglu (T1 g1/g2, T2 g1) + 3 BM128 split-col qkvg (same) + 1 dequant + 2 x 2 x 2 fused norm + quant +
-// 2 ops x 2 T x 6 fused gate + quant + 2 x 2 vectorized res norm + quant = 87):
+// 2 ops x 2 T x 6 fused gate + quant + 2 x 2 vectorized res norm + quant + 2 x 2 register-direct res norm + quant = 91):
 // max localSizeBytes (must be 0), max numRegs, number of kernels inspected.
-inline constexpr uint32_t kMgMxf4NumKernels = 87;
+inline constexpr uint32_t kMgMxf4NumKernels = 91;
 Status mg_prefill_mxf4_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs, uint32_t* num_kernels);
 
 }  // namespace stator::muse_glimmer::kernels

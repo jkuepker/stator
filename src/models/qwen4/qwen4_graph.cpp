@@ -773,13 +773,16 @@ struct Qwen4Engine::Impl {
     bool     mtp_recover_on = false;    // Wave 12: demoted requests may return to MTP (latched in create())
     // Round 1 latched rollback kill switches (all read ONCE in Qwen4Engine::create()):
     bool     r1_batch_mtp_on         = false; // !STATOR_NO_Q4_R1_BATCH_MTP
-    bool     r1_batch_mtp_moe_mma_on = false; // opt-in STATOR_Q4_R1_BATCH_MTP_MOE_MMA=1 (default OFF: 0-bit exact)
+    bool     r1_batch_mtp_moe_mma_on = false; // Round 3 default ON when !strict_rows_exact (rollback STATOR_NO_Q4_R1_BATCH_MTP_MOE_MMA=1)
     bool     r1_single_pass_snap_on  = false; // !STATOR_NO_Q4_R1_SINGLE_PASS_SNAP
     bool     r1_morph_spec_on        = false; // !STATOR_NO_Q4_R1_MORPH_SPEC
     // Round 2, latched likewise:
     bool     r2_snap_offload_on      = false; // !STATOR_NO_Q4_R2_SNAP_OFFLOAD
     bool     r2_morph_gate_on        = false; // !STATOR_NO_Q4_R2_MORPH_GATE
     bool     r2_batch_mtp_v2_on      = false; // !STATOR_NO_Q4_R2_BATCH_MTP_V2
+    // Round 3, latched likewise:
+    bool     r3_busy_tune_on          = true;  // !STATOR_NO_Q4_R3_BUSY_TUNE (no 512 cold throttle, busy_chunk<=R, dflt 1024)
+    bool     r3_zero_alloc_planner_on = false; // !STATOR_NO_Q4_R3_ZERO_ALLOC_PLANNER (armature 490ee97 zero-alloc + EMAs)
     uint32_t batch_moe_mma_min_rows = nvfp4::kMmaMinRows; // Wave 12: 4 with STATOR_Q4_W12_MOE_MMA_B4=1 && !strict
     bool     dflash_on = false;         // SpecMode::DFlash requested (v25 external DFlash2 drafter)
     bool     dual_drafter_on = false;   // Wave 7 opt-in STATOR_Q4_DUAL_DRAFTER=1: DFlash2 <-> MTP online bandit
@@ -898,6 +901,7 @@ struct Qwen4Engine::Impl {
         CudaBuffer           dr_y[2];                         // BF16 [kBatchMtpMaxSlots, W]: Xprev of the next depth
         CudaBuffer           dr_tok;                          // pinned I32 [kMaxMtpK + 1][kBatchMtpMaxSlots]
         BatchMtpProbeGate    probe;
+        BatchMtpPlannerState planner;                         // Round 3 zero-alloc armature 490ee97 planner + EMAs
     } bmtp;
 
     // Round 1 Single-Pass floor64(P) Mid-Chunk Checkpoint + Async Post-Token-0 Prefix Capture.
@@ -4429,14 +4433,20 @@ struct Qwen4Engine::Impl {
     }
 
     // Raw MorphSpec query behind the Round 2 cooldown. The caller reports the outcome through morph_cd.observe().
-    bool morph_query(SlotLookup& sl, uint32_t cap, int32_t* out_toks, uint32_t* out_k, double* out_acc) const {
+    // `out_probs` (optional) receives per-step conditional probabilities via armature 490ee97 propose_chain_with_probs
+    // with zero heap allocations.
+    bool morph_query(SlotLookup& sl, uint32_t cap, int32_t* out_toks, uint32_t* out_k, double* out_acc,
+                     float* out_probs = nullptr) const {
         *out_k   = 0u;
         *out_acc = 0.0;
         if (!r1_morph_spec_on || !sl.morph || cap == 0u || !sl.sync.can_use_mtp() || !sl.morph_cd.should_query()) {
             return false;
         }
         const uint32_t max_k = std::min<uint32_t>(cap, kMaxSpecDraft);
-        *out_k = sl.morph->propose_chain(std::span<int32_t>(out_toks, max_k), out_acc);
+        *out_k = (out_probs != nullptr)
+                     ? sl.morph->propose_chain_with_probs(std::span<int32_t>(out_toks, max_k),
+                                                          std::span<float>(out_probs, max_k), out_acc)
+                     : sl.morph->propose_chain(std::span<int32_t>(out_toks, max_k), out_acc);
         if (*out_k == 0u || !(*out_acc > 0.0)) {
             *out_k = 0u;
             sl.morph_cd.observe(/*used=*/false);
@@ -4445,14 +4455,18 @@ struct Qwen4Engine::Impl {
         return true;
     }
 
-    // Round 2 gate: one armature cost-model decision (also picks how much of the chain to run).
+    // Round 2/3 gate: one zero-alloc armature cost-model decision using propose_chain_with_probs + live EMAs.
     bool morph_propose_v2(const Active& a, SlotLookup& sl, uint32_t cap, int32_t* out_toks, uint32_t* out_k) const {
         uint32_t k_m = 0u;
         double   acc = 0.0;
+        float    probs[kMaxSpecDraft]{};
         *out_k = 0u;
-        if (!morph_query(sl, cap, out_toks, &k_m, &acc)) return false;
+        if (!morph_query(sl, cap, out_toks, &k_m, &acc, r3_zero_alloc_planner_on ? probs : nullptr)) return false;
         const uint32_t k_neural = std::max<uint32_t>(1u, select_spec_k(a, std::min<uint32_t>(cap, kMaxSpecDraft)));
-        *out_k = qwen4_morph_bypass_depth(k_m, acc, k_neural, neural_accept_p(a));
+        *out_k = r3_zero_alloc_planner_on
+                     ? qwen4_morph_bypass_depth_v3(std::span<const float>(probs, k_m), k_neural, neural_accept_p(a),
+                                                   bmtp.planner.verify_curve, bmtp.planner.solo_draft_ema)
+                     : qwen4_morph_bypass_depth(k_m, acc, k_neural, neural_accept_p(a));
         sl.morph_cd.observe(*out_k > 0u);
         return *out_k > 0u;
     }
@@ -4679,6 +4693,7 @@ struct Qwen4Engine::Impl {
         // row 0's mixer output (one 2*D-byte copy node) for the post-chain depth-1 top-2 probe.
         const bool tree_on  = tree_step_eligible(a, sp, greedy, K_draft);
         const bool probe_h0 = tree_on && greedy;
+        const Clock::time_point t_draft0 = (greedy && r3_zero_alloc_planner_on) ? Clock::now() : Clock::time_point{};
         bool chain_done = false;
         if (greedy && defer_tail) {
             // v0.18 single-graph chain (enqueues the mtp_tail_work refresh itself: before the launch, or v0.19
@@ -4727,6 +4742,10 @@ struct Qwen4Engine::Impl {
             }
         }
         Q4_TRY(commit_wait()); // greedy drafts land in draft_tok[1..K_draft] (+ draft_margin[0..K_draft-1])
+        if (greedy && r3_zero_alloc_planner_on && K_draft > 0u) {
+            const double d_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_draft0).count();
+            bmtp.planner.solo_draft_ema.observe(K_draft, d_ms);
+        }
 
         // v0.21 confidence-gated verify truncation (greedy T = 0 only, zero extra syncs): if the draft chain
         // produced low-margin tail tokens, truncate verify to R_verify = K_verify + 1 rows (1 <= K_verify <= K_draft).
@@ -4769,6 +4788,7 @@ struct Qwen4Engine::Impl {
         p.need_logits  = !greedy;
         p.fuse_verdict = greedy && mtp_opt.use_device_verdict();
         p.verify_out   = &vo;
+        const Clock::time_point t_ver0 = (greedy && r3_zero_alloc_planner_on) ? Clock::now() : Clock::time_point{};
         Q4_TRY(run_pass(p, nullptr, 0, nullptr));
 
         // ---- 3. verdict ---------------------------------------------------------------------------------------------
@@ -4786,6 +4806,10 @@ struct Qwen4Engine::Impl {
                                                    K_verify));
                 Q4_TRY(commit_wait());
             }
+            if (r3_zero_alloc_planner_on) {
+                const double v_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_ver0).count();
+                bmtp.planner.verify_curve.observe(1u, R_verify, v_ms);
+            }
             MtpVerdict mv{};
             Q4_TRY(Qwen4MtpOptimizer::decode_verdict(static_cast<const int32_t*>(sc.mtp_verdict.host_ptr), K_verify, &mv));
             accepted = mv.accepted_drafts;
@@ -4795,6 +4819,10 @@ struct Qwen4Engine::Impl {
                 const SamplerDispatchParams q = sampler_params(sc.logits.view(), sc.mb_tok.view(), R_verify, sp, 0, 0);
                 Q4_TRY(st_dispatch_sample_greedy(*stream, q));
                 Q4_TRY(commit_wait());
+            }
+            if (r3_zero_alloc_planner_on) {
+                const double v_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_ver0).count();
+                bmtp.planner.verify_curve.observe(1u, R_verify, v_ms);
             }
             while (accepted < K_verify && dtok[accepted + 1u] == mb[accepted]) ++accepted;
             for (uint32_t i = 0; i < accepted; ++i) emitted->push_back(dtok[i + 1u]);
@@ -7286,9 +7314,13 @@ struct Qwen4Engine::Impl {
             fail_all(ws);
             return;
         }
+        const double ver_sec = std::chrono::duration<double>(Clock::now() - tg).count();
+        if (r3_zero_alloc_planner_on) {
+            bmtp.planner.verify_curve.observe(B, Qwen4BatchDecodeRunner::bucket_of(B), ver_sec * 1000.0);
+        }
         {
             std::lock_guard<std::mutex> lk(state_mu);
-            metrics.gpu_step_seconds_sum += std::chrono::duration<double>(Clock::now() - tg).count();
+            metrics.gpu_step_seconds_sum += ver_sec;
             metrics.gpu_step_count += 1;
         }
         const auto* picked = static_cast<const int32_t*>(sc.am_ids.host_ptr);
@@ -7614,6 +7646,7 @@ struct Qwen4Engine::Impl {
         double  orig_morph_acc[kBatchMtpMaxSlots]{};
         double  orig_neural_p[kBatchMtpMaxSlots]{};
         int32_t orig_morph_toks[kBatchMtpMaxSlots][kMaxSpecDraft]{};
+        float   orig_morph_probs[kBatchMtpMaxSlots][kMaxSpecDraft]{};
         bool    probing = false; // v2: this step overrides a payoff decline to refresh the acceptance EMAs
         uint32_t v2_k[kBatchMtpMaxSlots]{};
         if (v2) {
@@ -7627,11 +7660,18 @@ struct Qwen4Engine::Impl {
                 in[i].cap      = std::min({room, spec_k, budget > 0u ? budget - 1u : 0u});
                 in[i].neural_p = neural_accept_p(a);
                 if (prompt_lookup_v22_enabled() && a.state_idx < slot_lookup.size()) {
-                    (void)morph_query(slot_lookup[a.state_idx], in[i].cap, orig_morph_toks[i], &in[i].morph_k,
-                                      &in[i].morph_expected_acc);
+                    if (morph_query(slot_lookup[a.state_idx], in[i].cap, orig_morph_toks[i], &in[i].morph_k,
+                                    &in[i].morph_expected_acc,
+                                    r3_zero_alloc_planner_on ? orig_morph_probs[i] : nullptr) &&
+                        r3_zero_alloc_planner_on) {
+                        in[i].morph_probs = std::span<const float>(orig_morph_probs[i], in[i].morph_k);
+                    }
                 }
             }
-            BatchMtpDepthPlan dpl = qwen4_plan_batch_mtp_depths(in, B, Qwen4BatchDecodeRunner::bucket_of(B));
+            const uint32_t    bucket = Qwen4BatchDecodeRunner::bucket_of(B);
+            BatchMtpDepthPlan dpl    = r3_zero_alloc_planner_on
+                                           ? qwen4_plan_batch_mtp_depths_into(in, B, bucket, &bmtp.planner)
+                                           : qwen4_plan_batch_mtp_depths(in, B, bucket);
             for (uint32_t i = 0u; i < B; ++i) {
                 if (in[i].morph_k > 0u) {
                     slot_lookup[live[i]->state_idx].morph_cd.observe(dpl.use && dpl.from_morph[i]);
@@ -7737,6 +7777,7 @@ struct Qwen4Engine::Impl {
         uint32_t                dbuf[kBatchMtpMaxSlots] = {0u, 1u, 2u, 3u};
         const BatchMtpDraftRows drows = plan_batch_mtp_draft_rows(B, lay.k_draft, used_morph);
         bool                    draft_tried = false, draft_batched = false;
+        Clock::time_point       t_bdr0{};
         for (uint32_t op_i = 0u; op_i < dplan.count; ++op_i) {
             const BatchMtpDraftOp op  = dplan.ops[op_i];
             const uint32_t        s   = op.slot;
@@ -7760,6 +7801,7 @@ struct Qwen4Engine::Impl {
                 slot_dp_tail[s] = draft_plan(a, /*greedy=*/true, /*want_logits=*/false);
                 if (v2 && !draft_tried) { // the first NeuralDraft op drafts every neural slot (all catch-ups are done)
                     draft_tried = true;
+                    if (r3_zero_alloc_planner_on) t_bdr0 = Clock::now();
                     if (const Status bs = encode_batch_mtp_draft(ordered, lay, drows, &draft_batched); !bs.ok()) {
                         fail_all(bs);
                         return;
@@ -7837,6 +7879,10 @@ struct Qwen4Engine::Impl {
             if (const Status ws = commit_wait(); !ws.ok()) {
                 fail_all(ws);
                 return;
+            }
+            if (draft_batched && r3_zero_alloc_planner_on && drows.k_max > 0u) {
+                const double bd_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_bdr0).count();
+                bmtp.planner.batch_draft_ema.observe(drows.k_max, bd_ms);
             }
         }
         if (draft_batched) {
@@ -8064,9 +8110,13 @@ struct Qwen4Engine::Impl {
             fail_all(ws);
             return;
         }
+        const double ver_sec = std::chrono::duration<double>(Clock::now() - tg).count();
+        if (r3_zero_alloc_planner_on) {
+            bmtp.planner.verify_curve.observe(B, R_total, ver_sec * 1000.0);
+        }
         {
             std::lock_guard<std::mutex> lk(state_mu);
-            metrics.gpu_step_seconds_sum += std::chrono::duration<double>(Clock::now() - tg).count();
+            metrics.gpu_step_seconds_sum += ver_sec;
             metrics.gpu_step_count += 1;
         }
 
@@ -8864,15 +8914,9 @@ struct Qwen4Engine::Impl {
                 if (!ap->done) live_pre.push_back(ap);
             }
             if (!live_pre.empty()) {
-                uint32_t pre_budget = R;
-                if (!decoding_reqs.empty()) {
-                    const uint32_t busy_target =
-                        (cfg.busy_chunk >= kResumeGranularity && cfg.busy_chunk < R) ? cfg.busy_chunk : 256u;
-                    pre_budget = std::clamp<uint32_t>((busy_target / kResumeGranularity) * kResumeGranularity,
-                                                      kResumeGranularity, R);
-                } else if (live_pre.size() >= 2u) {
-                    pre_budget = std::clamp<uint32_t>(512u, kResumeGranularity, R);
-                }
+                const uint32_t pre_budget = qwen4_prefill_chunk_budget(
+                    R, cfg.busy_chunk, static_cast<uint32_t>(decoding_reqs.size()),
+                    static_cast<uint32_t>(live_pre.size()), r3_busy_tune_on, kResumeGranularity);
                 uint32_t pre_used = 0u;
                 for (Active* ap : live_pre) {
                     if (ap->done || !ap->prefilling) continue;
@@ -9062,13 +9106,19 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     I.mtp_on          = (cfg_in.spec.mode == SpecMode::Mtp) || I.dual_drafter_on;
     I.solospec_on     = cfg_in.spec.mode == SpecMode::SoloSpec;
     I.mtp_recover_on  = I.mtp_on && !qw4_env_flag_set(kMtpRecoverDisableEnv);
-    I.r1_batch_mtp_on         = I.mtp_on && !qw4_env_flag_set(kBatchMtpDisableEnv);
-    I.r1_batch_mtp_moe_mma_on = I.r1_batch_mtp_on && !cfg_in.strict_rows_exact && qw4_env_flag_set(kBatchMtpMoeMmaEnv);
-    I.r1_single_pass_snap_on  = I.cfg.enable_prefix_cache && !I.tp && !qw4_env_flag_set(kSinglePassSnapDisableEnv);
-    I.r1_morph_spec_on        = I.mtp_on && !qw4_env_flag_set(kMorphSpecDisableEnv);
-    I.r2_snap_offload_on      = I.r1_single_pass_snap_on && !qw4_env_flag_set(kSnapOffloadDisableEnv);
-    I.r2_morph_gate_on        = I.r1_morph_spec_on && !qw4_env_flag_set(kMorphGateV2DisableEnv);
-    I.r2_batch_mtp_v2_on      = I.r1_batch_mtp_on && !qw4_env_flag_set(kBatchMtpV2DisableEnv);
+    I.r1_batch_mtp_on          = I.mtp_on && !qw4_env_flag_set(kBatchMtpDisableEnv);
+    I.r1_batch_mtp_moe_mma_on  = qwen4_resolve_batch_mtp_moe_mma(
+        I.r1_batch_mtp_on, cfg_in.strict_rows_exact, std::getenv(kBatchMtpMoeMmaEnv),
+        std::getenv(kBatchMtpMoeMmaDisableEnv));
+    I.r1_single_pass_snap_on   = I.cfg.enable_prefix_cache && !I.tp && !qw4_env_flag_set(kSinglePassSnapDisableEnv);
+    I.r1_morph_spec_on         = I.mtp_on && !qw4_env_flag_set(kMorphSpecDisableEnv);
+    I.r2_snap_offload_on       = I.r1_single_pass_snap_on && !qw4_env_flag_set(kSnapOffloadDisableEnv);
+    I.r2_morph_gate_on         = I.r1_morph_spec_on && !qw4_env_flag_set(kMorphGateV2DisableEnv);
+    I.r2_batch_mtp_v2_on       = I.r1_batch_mtp_on && !qw4_env_flag_set(kBatchMtpV2DisableEnv);
+    I.r3_busy_tune_on          = !qw4_env_flag_set(kBusyTuneDisableEnv);
+    I.r3_zero_alloc_planner_on = (I.r2_morph_gate_on || I.r2_batch_mtp_v2_on) &&
+                                 !qw4_env_flag_set(kZeroAllocPlannerDisableEnv);
+    I.bmtp.planner.init();
     if (I.r2_snap_offload_on) {
         I.snap_worker.set_on_done([impl = &I] {
             {

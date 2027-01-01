@@ -17,6 +17,7 @@
 #include "armature/morph_spec.hpp"
 
 #include <cstdio>
+#include <limits>
 #include <random>
 #include <span>
 #include <vector>
@@ -75,19 +76,21 @@ void prop_tail_absorb() {
 
 void prop_busy_chunk() {
     Rng rng(0xB057C400ULL);
-    // Exact contract checks: default 512, env override, explicit smaller cfg, rollback, strict_rows_exact bypass.
-    CHECK(mg_resolve_busy_chunk(4096u, 2048u, nullptr, false, false) == 512u);
+    static_assert(kMgR2DefaultBusyChunk == 1024u, "R3 raised busy_chunk default 512 -> 1024");
+    // Exact contract checks: default 1024, env override, explicit smaller cfg, rollback, strict_rows_exact bypass.
+    CHECK(mg_resolve_busy_chunk(4096u, 2048u, nullptr, false, false) == 1024u);
     CHECK(mg_resolve_busy_chunk(4096u, 256u, nullptr, false, false) == 256u);
-    CHECK(mg_resolve_busy_chunk(4096u, 2048u, "1024", false, false) == 1024u);
+    CHECK(mg_resolve_busy_chunk(4096u, 2048u, "512", false, false) == 512u);
+    CHECK(mg_resolve_busy_chunk(4096u, 2048u, "2048", false, false) == 2048u);
     CHECK(mg_resolve_busy_chunk(4096u, 2048u, "8", false, false) == 16u);
     CHECK(mg_resolve_busy_chunk(4096u, 2048u, "99999", false, false) == 4096u);
-    CHECK(mg_resolve_busy_chunk(4096u, 2048u, "abc", false, false) == 512u);
-    CHECK(mg_resolve_busy_chunk(4096u, 2048u, "512", /*disabled=*/true, false) == 4096u);
-    CHECK(mg_resolve_busy_chunk(4096u, 2048u, "512", false, /*strict_exact=*/true) == 4096u);
-    CHECK(mg_effective_prefill_chunk(4096u, 512u, 0u, false) == 4096u);
-    CHECK(mg_effective_prefill_chunk(4096u, 512u, 1u, false) == 512u);
-    CHECK(mg_effective_prefill_chunk(4096u, 512u, 4u, false) == 512u);
-    CHECK(mg_effective_prefill_chunk(4096u, 512u, 4u, true) == 4096u);
+    CHECK(mg_resolve_busy_chunk(4096u, 2048u, "abc", false, false) == 1024u);
+    CHECK(mg_resolve_busy_chunk(4096u, 2048u, "1024", /*disabled=*/true, false) == 4096u);
+    CHECK(mg_resolve_busy_chunk(4096u, 2048u, "1024", false, /*strict_exact=*/true) == 4096u);
+    CHECK(mg_effective_prefill_chunk(4096u, 1024u, 0u, false) == 4096u);
+    CHECK(mg_effective_prefill_chunk(4096u, 1024u, 1u, false) == 1024u);
+    CHECK(mg_effective_prefill_chunk(4096u, 1024u, 4u, false) == 1024u);
+    CHECK(mg_effective_prefill_chunk(4096u, 1024u, 4u, true) == 4096u);
 
     // Randomized multi-request scheduling simulation: zero prefill starvation, zero full-4K decode stall when active
     // decoders exist, strict_rows_exact bypass, and strict Rmax = chunk_rows + tail_absorb bound on every step.
@@ -558,6 +561,84 @@ void prop_batch_tree_mixed() {
     }
 }
 
+void prop_r3_morph_curve() {
+    Rng rng(0x523C02FEULL);
+    ac::VerifyLatencyCurve vc = mg_default_verify_curve();
+    ac::DraftLatencyEma    de = mg_default_draft_ema(5.5);
+
+    // Online EMA updates converge monotonically and ignore bad observations.
+    for (int i = 0; i < 20; ++i) {
+        vc.observe(1u, 1u, 58.0);
+        vc.observe(1u, 32u, 62.0);
+        vc.observe(4u, 64u, 68.0);
+        de.observe(15u, 6.2);
+    }
+    vc.observe(0u, 10u, 50.0);
+    vc.observe(1u, 10u, -1.0);
+    de.observe(0u, 5.0);
+    de.observe(15u, -2.0);
+    CHECK(vc.predict_ms(1u, 1u) > 50.0 && vc.predict_ms(1u, 32u) >= vc.predict_ms(1u, 1u));
+    CHECK(de.predict_ms(15u) > 5.0 && de.predict_ms(0u) == 0.0);
+
+    // High-confidence chain beats DFlash-2; weak / NaN / zero chains never bypass.
+    const float strong[8] = {0.95f, 0.95f, 0.95f, 0.95f, 0.95f, 0.95f, 0.95f, 0.95f};
+    const float weak[8]   = {0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f, 0.25f};
+    const float nan_p[4]  = {std::numeric_limits<float>::quiet_NaN(), 0.99f, 0.99f, 0.99f};
+    CHECK(mg_morph_bypass_depth_curve(strong, 8u, 3.0, 1u, 32u, false, vc, de) == 8u);
+    CHECK(mg_morph_bypass_depth_curve(strong, 8u, 3.0, 4u, 16u, true, vc, de) == 8u);
+    CHECK(mg_morph_bypass_depth_curve(weak, 8u, 3.0, 1u, 32u, false, vc, de) == 0u);
+    CHECK(mg_morph_bypass_depth_curve(weak, 8u, 3.0, 4u, 16u, true, vc, de) == 0u);
+    CHECK(mg_morph_bypass_depth_curve(nan_p, 4u, 3.0, 1u, 32u, false, vc, de) == 0u);
+
+    // Decaying-tail chain: must trim useless zero-prob tail instead of paying verify slope for dead rows.
+    ac::VerifyLatencyCurve steep = mg_default_verify_curve();
+    steep.default_anchor_ms      = 20.0;
+    steep.default_slope_ms       = 2.0;
+    const float tail_drop[10]    = {0.98f, 0.98f, 0.98f, 0.98f, 0.98f, 0.01f, 0.01f, 0.01f, 0.01f, 0.01f};
+    const uint32_t d_opt         = mg_morph_bypass_depth_curve(tail_drop, 10u, 2.0, 1u, 16u, false, steep, de);
+    CHECK(d_opt >= 4u && d_opt <= 5u);
+
+    // End-to-end MorphSpecDrafter::propose_chain_with_probs on the 2x3 branching prompt (must NOT bypass!).
+    {
+        const int32_t        stops[1] = {999};
+        ac::MorphSpecDrafter d8e(ac::MorphSpecConfig::default_preset(), stops);
+        std::vector<int32_t> p8e;
+        for (int32_t i = 0; i < 16; ++i) p8e.push_back(800 + i);
+        const int32_t c0 = 41, c1 = 42, c2 = 43, c3 = 44;
+        for (int32_t rep = 0; rep < 2; ++rep) {
+            for (int32_t b = 0; b < 3; ++b) {
+                const int32_t t0 = 41 + 100 * (b + 1);
+                p8e.insert(p8e.end(), {c0, c1, c2, c3, t0, t0 + 1, t0 + 2, t0 + 3, 700 + rep * 10 + b});
+            }
+        }
+        p8e.insert(p8e.end(), {c0, c1, c2, c3});
+        d8e.ingest_prompt(p8e);
+        int32_t        toks[15]  = {};
+        float          probs[15] = {};
+        double         exp_acc   = 0.0;
+        const uint32_t cn        = d8e.propose_chain_with_probs(toks, probs, &exp_acc);
+        CHECK(mg_morph_bypass_depth_curve(std::span<const float>(probs, cn), cn, kMgNeuralAcceptPrior, 4u, 16u, true,
+                                          vc, de) == 0u);
+    }
+
+    // Randomized monotonicity: raising neural_expected never turns a decline into a bypass.
+    for (uint32_t t = 0u; t < 4000u; ++t) {
+        const uint32_t k = 1u + below(rng, 15u);
+        float          p[15]{};
+        for (uint32_t i = 0u; i < k; ++i) p[i] = float(below(rng, 101u)) / 100.0f;
+        const double   en       = double(below(rng, 1200u)) / 100.0;
+        const double   de_en    = double(1u + below(rng, 200u)) / 100.0;
+        const uint32_t sh       = 1u + below(rng, 4u);
+        const uint32_t sb       = mg_batch_tree_slot_budget(sh, 32u);
+        const bool     in_batch = (sh > 1u) && ((t & 1u) != 0u);
+        const uint32_t d1       = mg_morph_bypass_depth_curve(std::span<const float>(p, k), k, en, sh, sb, in_batch, vc, de);
+        const uint32_t d2       = mg_morph_bypass_depth_curve(std::span<const float>(p, k), k, en + de_en, sh, sb, in_batch, vc, de);
+        CHECK(d1 <= k && d2 <= k);
+        if (in_batch && sb >= 2u) CHECK(d1 < sb && d2 < sb);
+        CHECK(d1 != 0u || d2 == 0u);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -568,6 +649,7 @@ int main() {
     prop_harvest();
     prop_multi_grafts_flat32();
     prop_batch_tree_mixed();
+    prop_r3_morph_curve();
     std::printf("prop_mg_r1_helpers: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail != 0 ? 1 : 0;
 }

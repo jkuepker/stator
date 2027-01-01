@@ -893,6 +893,172 @@ void test_fused_res_norm_quant(uint32_t M, uint32_t K, uint32_t T, bool o_f32, b
            vio ? "==" : "DIFFERS");
 }
 
+// Round 3 S1a: zero-SMEM register-direct res_norm_quant accuracy vs exact SMEM kernel (rel_l2 < 1e-4 on h and x_out,
+// padded rows strictly zeroed, BF16 o, 16 B aligned o & h).
+void test_r3_reg_norm_quant() {
+    section("Round 3 S1a: zero-SMEM register-direct res_norm_quant accuracy (< 1e-4 rel_l2 vs exact)");
+    struct Case {
+        uint32_t M, K, T;
+        bool     next_centered;
+    };
+    const Case cases[] = {
+        {65u, 2048u, 1u, true},
+        {130u, 4096u, 2u, false},
+        {130u, kMgHiddenSize, 1u, true},
+        {257u, kMgHiddenSize, 2u, false},
+        {513u, kMgHiddenSize, 1u, true},
+        {70u, kMgMaxNormDim, 2u, true},
+    };
+    auto bf16_rel_l2 = [](const uint16_t* a, const uint16_t* b, size_t n) -> double {
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            const double fa = bf2f(a[i]), fb = bf2f(b[i]);
+            const double d  = fa - fb;
+            num += d * d;
+            den += fb * fb;
+        }
+        return den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+    };
+    for (const Case& c : cases) {
+        const float    peps = kMgPostNormEps, eps = kMgRmsEps;
+        DBuf<uint16_t> pw(c.K), nw(c.K), ob(size_t(c.M) * c.K);
+        DBuf<uint16_t> h_ref(size_t(c.M) * c.K), h_reg(size_t(c.M) * c.K), h_reg2(size_t(c.M) * c.K);
+        DBuf<uint16_t> x_ref(size_t(c.M) * c.K), x_reg(size_t(c.M) * c.K);
+        for (uint32_t k = 0; k < c.K; ++k) {
+            pw.p[k] = f2bf(float(g_rng.normal() * 0.2));
+            nw.p[k] = f2bf(float(g_rng.normal() * 0.2 + (c.next_centered ? 0.0 : 1.0)));
+        }
+        fill_x(ob.p, ob.n, 0.8);
+        fill_x(h_ref.p, h_ref.n, 3.0);
+        std::memcpy(h_reg.p, h_ref.p, h_ref.bytes());
+        std::memcpy(h_reg2.p, h_ref.p, h_ref.bytes());
+        std::memset(x_ref.p, 0xEE, x_ref.bytes());
+        std::memset(x_reg.p, 0xDD, x_reg.bytes());
+        const uint64_t sbytes = mg_nvfp4_prefill_mxf4_scratch_bytes(c.M, c.K, c.T);
+        DBuf<uint8_t>  s_ref(sbytes), s_reg(sbytes), s_reg2(sbytes);
+        std::memset(s_ref.p, 0xCD, s_ref.bytes());
+        std::memset(s_reg.p, 0xAB, s_reg.bytes());
+        std::memset(s_reg2.p, 0xBC, s_reg2.bytes());
+        MgMxf4Rows ar{}, ag{}, ag2{};
+        if (!st_ok(mg_post_norm_res_add_norm_mxf4_quant_rows(g_s, ob.p, DType::BF16, pw.p, h_ref.p, nw.p, c.M, c.K,
+                                                             peps, eps, c.next_centered, c.T, s_ref.p, sbytes, &ar,
+                                                             x_ref.p, 0u, true, false),
+                   "r3 ref res_norm_quant") ||
+            !st_ok(mg_post_norm_res_add_norm_mxf4_quant_rows(g_s, ob.p, DType::BF16, pw.p, h_reg.p, nw.p, c.M, c.K,
+                                                             peps, eps, c.next_centered, c.T, s_reg.p, sbytes, &ag,
+                                                             x_reg.p, 0u, true, true),
+                   "r3 reg_direct res_norm_quant") ||
+            !st_ok(mg_post_norm_res_add_norm_mxf4_quant_rows(g_s, ob.p, DType::BF16, pw.p, h_reg2.p, nw.p, c.M, c.K,
+                                                             peps, eps, c.next_centered, c.T, s_reg2.p, sbytes, &ag2,
+                                                             nullptr, 0u, true, true),
+                   "r3 reg_direct no x_out") ||
+            !sync_ok("r3 reg_norm_quant"))
+            return;
+        const double h_err = bf16_rel_l2(h_reg.p, h_ref.p, h_ref.n);
+        const double x_err = bf16_rel_l2(x_reg.p, x_ref.p, x_ref.n);
+        const bool   same_nox = std::memcmp(h_reg.p, h_reg2.p, h_reg.bytes()) == 0 &&
+                                std::memcmp(s_reg.p, s_reg2.p, sbytes) == 0;
+        // Verify padded rows [M, rows_padded) are strictly zeroed in s_reg (matching s_ref).
+        bool pad_ok = ag.layout.total == ar.layout.total && ag.layout.rows_padded == ar.layout.rows_padded;
+        for (uint32_t r = c.M; pad_ok && r < ag.layout.rows_padded; ++r) {
+            const float rs = *reinterpret_cast<const float*>(s_reg.p + mg_mxf4_r_offset(ag.layout, r));
+            if (rs != 0.0f) pad_ok = false;
+        }
+        report(h_err < 1e-4 && x_err < 1e-4 && same_nox && pad_ok,
+               "r3 reg_norm_quant M=%u K=%u T=%u centered=%d: h_rel_l2=%.2e x_rel_l2=%.2e no_xout=%s pad=%s", c.M, c.K,
+               c.T, int(c.next_centered), h_err, x_err, same_nox ? "==" : "DIFF", pad_ok ? "ok" : "FAIL");
+    }
+}
+
+// Round 3 S1b: 512-row L2 strip-mining of (gate_up_swiglu_bm128 -> quant_rows_slice) + full-M mlp_down GEMM.
+// Must be 100% 0-BIT IDENTICAL to unstripped gate_up_swiglu_bm128 -> quant_rows -> mlp_down.
+void test_r3_l2_strip_exact() {
+    section("Round 3 S1b: 512-row L2 strip (gate_up_swiglu_bm128 -> quant_rows_slice -> mlp_down) 0-bit exact");
+    constexpr uint32_t kStrip = 512u;
+    struct Case {
+        uint32_t M, N, K, D_out, T;
+    };
+    const Case cases[] = {
+        {513u, 256u, 6656u, 128u, 1u},   // 512 + 1 tail strip, T=1 (kGKt=2)
+        {1024u, 256u, 6656u, 128u, 1u},  // exact 2 strips, T=1
+        {1537u, 512u, 6656u, 256u, 2u},  // 3 strips + 1 tail row, T=2 (kGKt=1)
+    };
+    for (const Case& c : cases) {
+        DBuf<uint16_t> x(size_t(c.M) * c.K);
+        fill_x(x.p, x.n, 0.8);
+        const uint64_t abytes = mg_nvfp4_prefill_mxf4_scratch_bytes(c.M, c.K, c.T);
+        const uint64_t qbytes = mg_nvfp4_prefill_mxf4_scratch_bytes(c.M, c.N, c.T);
+        DBuf<uint8_t>  ascr(abytes), q_full(qbytes), q_strip(qbytes);
+        std::memset(q_full.p, 0xAA, q_full.bytes());
+        std::memset(q_strip.p, 0x55, q_strip.bytes());
+        MgMxf4Rows a{};
+        if (!st_ok(mg_nvfp4_prefill_mxf4_quant_rows(g_s, x.p, c.M, c.K, c.T, ascr.p, abytes, &a), "r3 strip quant a"))
+            return;
+        DBuf<uint8_t> wg(size_t(c.N) * c.K / 2u), sbg(size_t(c.N) * c.K / 16u);
+        DBuf<uint8_t> wu(size_t(c.N) * c.K / 2u), sbu(size_t(c.N) * c.K / 16u);
+        DBuf<uint8_t> wd(size_t(c.D_out) * c.N / 2u), sbd(size_t(c.D_out) * c.N / 16u);
+        fill_w(wg.p, sbg.p, c.N, c.K, false);
+        fill_w(wu.p, sbu.p, c.N, c.K, false);
+        fill_w(wd.p, sbd.p, c.D_out, c.N, false);
+        const MgNvfp4Weight Wg{wg.p, sbg.p, 0.55f, c.N, c.K};
+        const MgNvfp4Weight Wu{wu.p, sbu.p, 0.65f, c.N, c.K};
+        const MgNvfp4Weight Wd{wd.p, sbd.p, 0.45f, c.D_out, c.N};
+
+        DBuf<uint16_t> mgp_full(size_t(c.M) * c.N), mgp_strip(size_t(kStrip) * c.N);
+        DBuf<uint16_t> out_full(size_t(c.M) * c.D_out), out_strip(size_t(c.M) * c.D_out);
+        MgMxf4Rows     ad_full{}, ad_strip{};
+        if (!st_ok(mg_nvfp4_prefill_mxf4_gate_up_swiglu_bm128(g_s, a, Wg, Wu, mgp_full.p), "r3 full gate_up") ||
+            !st_ok(mg_nvfp4_prefill_mxf4_quant_rows(g_s, mgp_full.p, c.M, c.N, c.T, q_full.p, qbytes, &ad_full),
+                   "r3 full quant") ||
+            !st_ok(mg_nvfp4_prefill_mxf4_gemm(g_s, ad_full, Wd, out_full.p, DType::BF16), "r3 full down"))
+            return;
+        for (uint32_t m0 = 0u; m0 < c.M; m0 += kStrip) {
+            const uint32_t sr = std::min(kStrip, c.M - m0);
+            if (!st_ok(mg_nvfp4_prefill_mxf4_gate_up_swiglu_bm128(g_s, a, Wg, Wu, mgp_strip.p, m0, sr),
+                       "r3 strip gate_up") ||
+                !st_ok(mg_nvfp4_prefill_mxf4_quant_rows_slice(g_s, mgp_strip.p, sr, m0, c.M, c.N, c.T, q_strip.p,
+                                                              qbytes, &ad_strip),
+                       "r3 strip quant"))
+                return;
+        }
+        if (!st_ok(mg_nvfp4_prefill_mxf4_gemm(g_s, ad_strip, Wd, out_strip.p, DType::BF16), "r3 strip down") ||
+            !sync_ok("r3 l2 strip"))
+            return;
+        // Compare every live + padded byte of q, s, row_scale AND final mlp_down output (0-bit exact!).
+        const MgMxf4Layout& lf = ad_full.layout;
+        bool q_eq = (ad_strip.layout.total == lf.total);
+        for (uint32_t r = 0u; q_eq && r < lf.rows_padded; ++r) {
+            const uint64_t row_bytes = uint64_t(lf.nkt) * lf.terms * 32u;
+            if (std::memcmp(q_full.p + lf.q_off + uint64_t(r) * lf.q_row_bytes,
+                            q_strip.p + lf.q_off + uint64_t(r) * lf.q_row_bytes, row_bytes) != 0)
+                q_eq = false;
+        }
+        const bool s_eq = q_eq && std::memcmp(q_full.p + lf.s_off, q_strip.p + lf.s_off,
+                                              static_cast<size_t>(uint64_t(lf.nkt) * lf.s_kt_bytes)) == 0;
+        const bool r_eq = s_eq && std::memcmp(q_full.p + lf.r_off, q_strip.p + lf.r_off,
+                                              static_cast<size_t>(uint64_t(lf.rows_padded) * 4u)) == 0;
+        const bool y_eq = std::memcmp(out_full.p, out_strip.p, out_full.bytes()) == 0;
+        report(q_eq && s_eq && r_eq && y_eq,
+               "r3 l2_strip M=%u N=%u K=%u T=%u: scratch(q=%s s=%s r=%s) down_gemm=%s (0-bit == unstripped)", c.M, c.N,
+               c.K, c.T, q_eq ? "==" : "DIFF", s_eq ? "==" : "DIFF", r_eq ? "==" : "DIFF", y_eq ? "==" : "DIFF");
+
+        // Guard checks on slice / row_off validation (on first case only).
+        if (c.M == 513u) {
+            MgMxf4Rows dummy{};
+            const Status bad_ro = mg_nvfp4_prefill_mxf4_gate_up_swiglu_bm128(g_s, a, Wg, Wu, mgp_strip.p, 64u, 64u);
+            const Status bad_do =
+                mg_nvfp4_prefill_mxf4_quant_rows_slice(g_s, mgp_strip.p, 64u, 32u, c.M, c.N, c.T, q_strip.p, qbytes,
+                                                       &dummy);
+            const Status bad_rz =
+                mg_nvfp4_prefill_mxf4_quant_rows_slice(g_s, mgp_strip.p, 64u, 0u, c.M, c.N, c.T, q_strip.p, qbytes,
+                                                       &dummy, 0u, 513u);
+            report(bad_ro.code == ErrorCode::InvalidArgument && bad_do.code == ErrorCode::InvalidArgument &&
+                       bad_rz.code == ErrorCode::InvalidArgument,
+                   "r3 l2_strip argument guards (unaligned row_off / dst_row_off / non-final rows_zero)");
+        }
+    }
+}
+
 // Argument guards of (A'): nothing enqueued on rejection (h / x copy / scratch untouched).
 void test_fused_guards() {
     const uint32_t M = 8, K = 256, T = 2;
@@ -1905,6 +2071,8 @@ int main(int argc, char** argv) {
     test_qkvg_and_gate_up_swiglu(do_bench);
     test_w12_gate_up_swiglu_bm128(do_bench);
     test_r1_qkvg_bm128(do_bench);
+    test_r3_reg_norm_quant();
+    test_r3_l2_strip_exact();
     section("resource audit");
     test_attrs();
     if (do_bench && lt != nullptr) bench(lt);

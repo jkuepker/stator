@@ -1538,6 +1538,43 @@ void test_gpu(const std::string& path, const MgConfig& c, const RefModel& ref) {
                             be->stop();
                         }
                     }
+
+                    // ---- 8e-4: Round 3 default busy_chunk=1024 + L2_STRIP 0-bit exactness (> 512 prefill rows) ------
+                    {
+                        EngineConfig bc  = engine_cfg(path, false, true);
+                        bc.max_model_len = 2048;
+                        bc.prefill_chunk = 1536;
+                        bc.max_num_seqs  = 1;
+                        const std::vector<int32_t>        p600 = make_prompt(600u, 709u, V);
+                        std::vector<std::vector<int32_t>> o_strip, o_nostrip;
+                        std::vector<RequestMetrics>       m_s, m_ns;
+                        std::vector<double>               f_s, w_s, f_ns, w_ns;
+                        {
+                            // Keep reg_norm_quant rolled back here to isolate L2_STRIP 0-bit exactness vs unstripped.
+                            W12ScopedEnv e_no_reg(kMgNoR3RegNormQuantEnv, "1");
+                            std::unique_ptr<MuseGlimmerEngine> e_on;
+                            CHECK_OK(open_engine(bc, &e_on));
+                            if (e_on) {
+                                CHECK(e_on->server_info().busy_chunk == 1024u);
+                                CHECK_OK(e_on->start());
+                                CHECK(run_serve_batch(*e_on, {p600}, 8u, &o_strip, &m_s, &f_s, &w_s));
+                                e_on->stop();
+                            }
+                        }
+                        {
+                            W12ScopedEnv e_no_reg(kMgNoR3RegNormQuantEnv, "1");
+                            W12ScopedEnv e_no_strip(kMgNoR3L2StripEnv, "1");
+                            std::unique_ptr<MuseGlimmerEngine> e_off;
+                            CHECK_OK(open_engine(bc, &e_off));
+                            if (e_off) {
+                                CHECK_OK(e_off->start());
+                                CHECK(run_serve_batch(*e_off, {p600}, 8u, &o_nostrip, &m_ns, &f_ns, &w_ns));
+                                e_off->stop();
+                            }
+                        }
+                        CHECK(o_strip.size() == 1u && o_nostrip.size() == 1u && o_strip[0].size() == 8u &&
+                              o_strip[0] == o_nostrip[0]);
+                    }
                 }
             }
         } else {

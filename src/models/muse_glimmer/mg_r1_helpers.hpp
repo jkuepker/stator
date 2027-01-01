@@ -31,11 +31,16 @@ inline constexpr const char* kMgNoR1MorphSpecEnv    = "STATOR_NO_MG_R1_MORPH_SPE
 inline constexpr const char* kMgNoR1TailAbsorbEnv   = "STATOR_NO_MG_R1_TAIL_ABSORB";
 inline constexpr const char* kMgR1MorphDraftMsEnv   = "STATOR_MG_R1_MORPH_DRAFT_MS";  // MgMorphCost::draft_ms override
 // Round 2 rollbacks & tuning (latched once at engine / drafter init).
-inline constexpr const char* kMgNoR2BusyChunkEnv    = "STATOR_NO_MG_R2_BUSY_CHUNK";
-inline constexpr const char* kMgR2BusyChunkEnv      = "STATOR_MG_R2_BUSY_CHUNK";
-inline constexpr const char* kMgNoR2BatchDraftEnv   = "STATOR_NO_MG_R2_BATCH_DRAFT";
-inline constexpr const char* kMgNoR2MultiGraftEnv   = "STATOR_NO_MG_R2_MULTI_GRAFT";
-inline constexpr const char* kMgNoR2Tail128Env      = "STATOR_NO_MG_R2_TAIL128";
+inline constexpr const char* kMgNoR2BusyChunkEnv     = "STATOR_NO_MG_R2_BUSY_CHUNK";
+inline constexpr const char* kMgR2BusyChunkEnv       = "STATOR_MG_R2_BUSY_CHUNK";
+inline constexpr const char* kMgNoR2BatchDraftEnv    = "STATOR_NO_MG_R2_BATCH_DRAFT";
+inline constexpr const char* kMgNoR2MultiGraftEnv    = "STATOR_NO_MG_R2_MULTI_GRAFT";
+inline constexpr const char* kMgNoR2Tail128Env       = "STATOR_NO_MG_R2_TAIL128";
+// Round 3 rollbacks & constants (latched once at engine init).
+inline constexpr const char* kMgNoR3RegNormQuantEnv  = "STATOR_NO_MG_R3_REG_NORM_QUANT";
+inline constexpr const char* kMgNoR3L2StripEnv       = "STATOR_NO_MG_R3_L2_STRIP";
+inline constexpr const char* kMgNoR3MorphCurveEnv    = "STATOR_NO_MG_R3_MORPH_CURVE";
+inline constexpr uint32_t    kMgR3L2StripRows        = 512;  // 512 x 19968 x 2 B = 19.5 MiB < 24 MiB GB10 L2
 
 // ---- 2. tail-chunk absorption -----------------------------------------------------------------------------------------
 inline constexpr uint32_t kMgTailAbsorbRowsR1 = 64;
@@ -64,8 +69,10 @@ constexpr uint32_t mg_prefill_step_absorb(uint32_t step_chunk, uint32_t req_chun
     return tail_absorb < half ? tail_absorb : half;
 }
 
-// ---- 2b. Round 2 busy_chunk scheduling during active decode -----------------------------------------------------------
-inline constexpr uint32_t kMgR2DefaultBusyChunk = 512;
+// ---- 2b. Round 2/3 busy_chunk scheduling during active decode ---------------------------------------------------------
+// Round 3: 1024 matches kBM * kGroupM = 128 * 8 = 1024 L2 super-group so 1K prompts complete in 1 pass and 4K c=4
+// avoids tiny-chunk overhead while keeping inter-decode chunk stalls <= 320 ms.
+inline constexpr uint32_t kMgR2DefaultBusyChunk = 1024;
 
 // Pure constexpr unsigned decimal parser clamped to [lo, hi]; nullptr / "" / malformed => dflt.
 constexpr uint32_t mg_r2_parse_u32_clamped(const char* s, uint32_t lo, uint32_t hi, uint32_t dflt) noexcept {
@@ -90,10 +97,10 @@ constexpr uint32_t mg_r2_parse_u32_clamped(const char* s, uint32_t lo, uint32_t 
 
 // Latched busy_chunk at engine init:
 //   * strict_exact || disabled || chunk_rows <= min_chunk => chunk_rows (full chunk; exact determinism)
-//   * STATOR_MG_R2_BUSY_CHUNK set => parsed & clamped to [min_chunk, chunk_rows] (allows raising above 512)
-//   * else => min(kMgR2DefaultBusyChunk (512), cfg_busy_chunk) clamped to [min_chunk, chunk_rows].
-//     Note: EngineConfig::busy_chunk defaults to 2048 (indistinguishable from unset), so values > 512 are capped
-//     to the Round 2 512-row default unless overridden explicitly via STATOR_MG_R2_BUSY_CHUNK.
+//   * STATOR_MG_R2_BUSY_CHUNK set => parsed & clamped to [min_chunk, chunk_rows] (allows raising above 1024)
+//   * else => min(kMgR2DefaultBusyChunk (1024), cfg_busy_chunk) clamped to [min_chunk, chunk_rows].
+//     Note: EngineConfig::busy_chunk defaults to 2048 (indistinguishable from unset), so values > 1024 are capped
+//     to the Round 3 1024-row default unless overridden explicitly via STATOR_MG_R2_BUSY_CHUNK.
 constexpr uint32_t mg_resolve_busy_chunk(uint32_t chunk_rows, uint32_t cfg_busy_chunk, const char* env_busy,
                                          bool disabled, bool strict_exact,
                                          uint32_t min_chunk = kMaxVerifyRows) noexcept {
@@ -220,6 +227,73 @@ constexpr bool mg_morph_bypass_in_batch(double morph_expected, uint32_t k, doubl
     if (!(t_morph > 0.0) || !(t_nn > 0.0)) return false;
     const double en = neural_expected > 0.0 ? neural_expected : 0.0;
     return (1.0 + em) * t_nn >= (1.0 + c.margin) * (1.0 + en) * t_morph;
+}
+
+// ---- 4b. Round 3 online-calibrated MorphSpec vs DFlash gate (armature @ 490ee97) --------------------------------------
+// Replaces hardcoded TP=2 RoCE priors with online EMA VerifyLatencyCurve + DraftLatencyEma + per-step conditional chain
+// probabilities from MorphSpecDrafter::propose_chain_with_probs (zero heap allocations).
+inline armature::cache::VerifyLatencyCurve mg_default_verify_curve() noexcept {
+    armature::cache::VerifyLatencyCurve c{};
+    c.ema_alpha         = 0.20;
+    c.default_anchor_ms = 56.0;  // cold-start TP=1 GB10 30B NVFP4 verify base
+    c.default_slot_ms   = 0.12;
+    c.default_slope_ms  = 0.12;
+    return c;
+}
+
+inline armature::cache::DraftLatencyEma mg_default_draft_ema(double default_base_ms = 5.5) noexcept {
+    armature::cache::DraftLatencyEma e{};
+    e.ema_alpha            = 0.20;
+    e.default_base_ms      = default_base_ms > 0.0 ? default_base_ms : 0.0;
+    e.default_per_depth_ms = 0.0;  // DFlash-2 is parallel block drafting
+    return e;
+}
+
+// Picks the optimal MorphSpec prefix depth d in [1, min(p_chain.size(), max_k)] that beats DFlash-2 in tokens/ms by
+// (1 + margin) under the live VerifyLatencyCurve + DraftLatencyEma, or returns 0 to keep DFlash-2.
+// `in_batch == true`: MorphSpec stays inside a `share`-slot BatchTree verify pass with `slot_budget` rows/slot.
+// `in_batch == false`: solo bypass (if share > 1, leaving the batch pays a full 1-slot verify pass alone).
+inline uint32_t mg_morph_bypass_depth_curve(std::span<const float> p_chain, uint32_t max_k, double neural_expected,
+                                            uint32_t share, uint32_t slot_budget, bool in_batch,
+                                            const armature::cache::VerifyLatencyCurve& curve,
+                                            const armature::cache::DraftLatencyEma& draft_ema,
+                                            double margin = 0.05) noexcept {
+    const uint32_t cap = std::min<uint32_t>(static_cast<uint32_t>(p_chain.size()),
+                                            in_batch && slot_budget >= 2u ? std::min(max_k, slot_budget - 1u) : max_k);
+    if (cap == 0u || slot_budget < 2u) return 0u;
+    const uint32_t s_clamped = share > 1u ? std::min<uint32_t>(share, armature::cache::VerifyLatencyCurve::kMaxBatchSlots)
+                                          : 1u;
+    const uint32_t k_nn      = slot_budget > 1u ? slot_budget - 1u : 1u;
+    const double   t_draft   = draft_ema.predict_ms(k_nn);
+    const double   t_ver_nn  = curve.predict_ms(s_clamped, s_clamped * slot_budget) / double(s_clamped);
+    const double   t_nn      = t_draft + t_ver_nn;
+    if (!(t_nn > 0.0)) return 0u;
+    const double en     = neural_expected > 0.0 ? neural_expected : 0.0;
+    const double req_m  = margin > 0.0 ? margin : 0.0;
+    const double nn_tps = (1.0 + en) / t_nn;
+    const double thresh = (1.0 + req_m) * nn_tps;
+
+    double   surv       = 1.0;
+    double   exp_acc    = 0.0;
+    double   best_tps   = 0.0;
+    uint32_t best_depth = 0u;
+    for (uint32_t d = 1u; d <= cap; ++d) {
+        const float pf = p_chain[d - 1u];
+        const double p = (pf > 0.0f) ? (pf > 1.0f ? 1.0 : double(pf)) : 0.0;  // NaN -> 0
+        surv *= p;
+        exp_acc += surv;
+        if (!(exp_acc > 0.0)) break;
+        const double t_morph = in_batch
+                                   ? (curve.predict_ms(s_clamped, s_clamped * (d + 1u)) / double(s_clamped))
+                                   : curve.predict_ms(1u, d + 1u);
+        if (!(t_morph > 0.0)) continue;
+        const double tps = (1.0 + exp_acc) / t_morph;
+        if (tps >= thresh && tps > best_tps) {
+            best_tps   = tps;
+            best_depth = d;
+        }
+    }
+    return best_depth;
 }
 
 // ---- 5. verify tree -> DraftTreeNode ----------------------------------------------------------------------------------

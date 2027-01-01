@@ -32,11 +32,13 @@
 
 #include "qwen4_constants.hpp"
 
+#include "armature/spec_sampling.hpp"
 #include "stator/cuda_ctx.hpp"
 #include "stator/types.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 namespace stator::qwen4 {
@@ -840,9 +842,55 @@ inline MorphBypassDecision qwen4_evaluate_morph_bypass(uint32_t k_morph, double 
     return d;
 }
 
-// Opt-in env knob to route BatchMtp R_total >= 8 routed MoE through grouped nvfp4_moe_mma (default OFF so BatchMtp
-// stays 100% 0-bit rows-exact via nvfp4_moe_exact_chunked vs c = 1 / c = 4 spec=off).
-inline constexpr const char* kBatchMtpMoeMmaEnv = "STATOR_Q4_R1_BATCH_MTP_MOE_MMA";
+// Round 3: BatchMtp R_total >= 8 routed MoE through grouped nvfp4_moe_mma is DEFAULT ON when !strict_rows_exact.
+// Rollback: STATOR_NO_Q4_R1_BATCH_MTP_MOE_MMA=1 (or explicit opt-out STATOR_Q4_R1_BATCH_MTP_MOE_MMA=0).
+inline constexpr const char* kBatchMtpMoeMmaEnv        = "STATOR_Q4_R1_BATCH_MTP_MOE_MMA";
+inline constexpr const char* kBatchMtpMoeMmaDisableEnv = "STATOR_NO_Q4_R1_BATCH_MTP_MOE_MMA";
+
+constexpr bool qwen4_resolve_batch_mtp_moe_mma(bool batch_mtp_on, bool strict_rows_exact,
+                                               const char* opt_env, const char* disable_env) noexcept {
+    if (!batch_mtp_on || strict_rows_exact) return false;
+    if (disable_env != nullptr && disable_env[0] != '\0' && !(disable_env[0] == '0' && disable_env[1] == '\0')) {
+        return false;
+    }
+    if (opt_env != nullptr && opt_env[0] == '0' && opt_env[1] == '\0') {
+        return false;
+    }
+    return true;
+}
+
+// Round 3 FCFS prefill chunk budget (rollback STATOR_NO_Q4_R3_BUSY_TUNE=1 restores Round 2 behavior):
+//   * R3 (busy_tune_on == true):
+//       - decoding_count == 0: full R (no cold-start 512-row throttle even when live_pre_count >= 2).
+//       - decoding_count > 0 : busy_target = (busy_chunk >= gran && busy_chunk <= R) ? busy_chunk : 1024u,
+//                              floored to a multiple of gran and clamped to [gran, R].
+//   * R2 rollback (busy_tune_on == false):
+//       - decoding_count > 0 : busy_target = (busy_chunk >= gran && busy_chunk < R) ? busy_chunk : 256u.
+//       - decoding_count == 0 && live_pre_count >= 2: 512u clamped to [gran, R].
+//       - else: full R.
+inline constexpr const char* kBusyTuneDisableEnv   = "STATOR_NO_Q4_R3_BUSY_TUNE";
+inline constexpr uint32_t    kQ4R3DefaultBusyChunk = 1024u;
+inline constexpr uint32_t    kQ4R2LegacyBusyChunk  = 256u;
+
+constexpr uint32_t qwen4_prefill_chunk_budget(uint32_t R, uint32_t cfg_busy_chunk, uint32_t decoding_count,
+                                              uint32_t live_pre_count, bool busy_tune_on,
+                                              uint32_t gran = 64u) noexcept {
+    if (R == 0u || gran == 0u) return R;
+    const uint32_t lo = gran < R ? gran : R;
+    if (decoding_count > 0u) {
+        const uint32_t dflt    = busy_tune_on ? kQ4R3DefaultBusyChunk : kQ4R2LegacyBusyChunk;
+        const bool     ok      = busy_tune_on ? (cfg_busy_chunk >= gran && cfg_busy_chunk <= R)
+                                              : (cfg_busy_chunk >= gran && cfg_busy_chunk < R);
+        const uint32_t target  = ok ? cfg_busy_chunk : dflt;
+        const uint32_t snapped = (target / gran) * gran;
+        return snapped < lo ? lo : (snapped > R ? R : snapped);
+    }
+    if (!busy_tune_on && live_pre_count >= 2u) {
+        constexpr uint32_t kLegacyCold = 512u;
+        return kLegacyCold < lo ? lo : (kLegacyCold > R ? R : kLegacyCold);
+    }
+    return R;
+}
 
 struct BatchMtpSlotPayoff {
     uint32_t k_draft            = 0;
@@ -903,8 +951,9 @@ inline BatchMtpPayoffDecision qwen4_evaluate_batch_mtp_payoff(const BatchMtpSlot
 // neural_step_prob_from_acceptance_rate (that converts accepted / proposed rates and would inflate it). A MorphSpec
 // chain only reports E[accepted], so there the conversion is the exact inverse.
 // ---------------------------------------------------------------------------------------------------------------
-inline constexpr const char* kMorphGateV2DisableEnv  = "STATOR_NO_Q4_R2_MORPH_GATE";
-inline constexpr const char* kBatchMtpV2DisableEnv   = "STATOR_NO_Q4_R2_BATCH_MTP_V2";
+inline constexpr const char* kMorphGateV2DisableEnv        = "STATOR_NO_Q4_R2_MORPH_GATE";
+inline constexpr const char* kBatchMtpV2DisableEnv         = "STATOR_NO_Q4_R2_BATCH_MTP_V2";
+inline constexpr const char* kZeroAllocPlannerDisableEnv   = "STATOR_NO_Q4_R3_ZERO_ALLOC_PLANNER";
 inline constexpr uint32_t    kBatchMtpV2MaxSlots     = 4u;
 inline constexpr uint32_t    kBatchMtpV2MaxK         = 3u; // neural depth per slot
 inline constexpr uint32_t    kBatchMtpProbeInterval  = 16u;
@@ -967,10 +1016,11 @@ private:
 };
 
 struct BatchMtpSlotInput {
-    uint32_t cap                = 0;   // most drafts this slot may run (token budget / context room)
-    double   neural_p           = 0.0; // per-position conditional acceptance
-    uint32_t morph_k            = 0;   // MorphSpec chain length, 0 = none
-    double   morph_expected_acc = 0.0;
+    uint32_t               cap                = 0;   // most drafts this slot may run (token budget / context room)
+    double                 neural_p           = 0.0; // per-position conditional acceptance
+    uint32_t               morph_k            = 0;   // MorphSpec chain length, 0 = none
+    double                 morph_expected_acc = 0.0;
+    std::span<const float> morph_probs        = {};  // optional per-step probs from propose_chain_with_probs
 };
 
 struct BatchMtpDepthPlan {
@@ -978,6 +1028,37 @@ struct BatchMtpDepthPlan {
     uint32_t k[kBatchMtpV2MaxSlots]{};
     bool     from_morph[kBatchMtpV2MaxSlots]{};
 };
+
+// Round 3 zero-alloc persistent planner state (armature @ 490ee97): call init() once at engine create; steady-state
+// calls to qwen4_plan_batch_mtp_depths_into and qwen4_morph_bypass_depth_v3 perform zero heap allocations.
+armature::cache::VerifyLatencyCurve qwen4_default_verify_curve() noexcept;
+armature::cache::DraftLatencyEma    qwen4_default_draft_ema(bool batched) noexcept;
+
+struct BatchMtpPlannerState {
+    armature::cache::VerifyLatencyCurve verify_curve{};
+    armature::cache::DraftLatencyEma    solo_draft_ema{};
+    armature::cache::DraftLatencyEma    batch_draft_ema{};
+    armature::cache::DraftPlannerScratch scratch{};
+    armature::cache::BatchedDraftPlan    plan{};
+
+    void init() {
+        verify_curve    = qwen4_default_verify_curve();
+        solo_draft_ema  = qwen4_default_draft_ema(/*batched=*/false);
+        batch_draft_ema = qwen4_default_draft_ema(/*batched=*/true);
+        scratch.reserve(kBatchMtpV2MaxSlots, 16u);
+        plan.slots.reserve(kBatchMtpV2MaxSlots);
+    }
+};
+
+// Round 3 c = 1 MorphSpec bypass depth using exact per-step probabilities from propose_chain_with_probs and live
+// VerifyLatencyCurve + DraftLatencyEma (zero heap allocations).
+uint32_t qwen4_morph_bypass_depth_v3(std::span<const float> morph_probs, uint32_t k_neural, double neural_p,
+                                     const armature::cache::VerifyLatencyCurve& curve,
+                                     const armature::cache::DraftLatencyEma& draft_ema) noexcept;
+
+// Round 3 zero-alloc batched depth planner using persistent DraftPlannerScratch + BatchedDraftPlan + online EMAs.
+BatchMtpDepthPlan qwen4_plan_batch_mtp_depths_into(const BatchMtpSlotInput* slots, uint32_t n_slots,
+                                                   uint32_t batch_bucket, BatchMtpPlannerState* state) noexcept;
 
 // Per-slot draft source and depth for n = 2..4 slots (armature::cache::plan_batched_draft_depths on the GB10 verify
 // curve). For n >= 3 the neural depths are then snapped to one of two palettes, {0, 2} or {1, 3}, whichever scores

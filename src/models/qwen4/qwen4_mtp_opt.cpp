@@ -904,7 +904,164 @@ double q4_batch_score(const BatchMtpSlotInput* slots, uint32_t n, const uint32_t
     return tokens / (qwen4_verify_latency_ms(rows) + q4_batch_draft_ms_per_depth(n_neural) * deepest);
 }
 
+// Expected accepted tokens over a per-step conditional probability span truncated to `k`.
+double q4_chain_expected_accepted(std::span<const float> probs, uint32_t k) noexcept {
+    const uint32_t lim = std::min<uint32_t>(k, static_cast<uint32_t>(probs.size()));
+    double         surv = 1.0, acc = 0.0;
+    for (uint32_t i = 0u; i < lim; ++i) {
+        const double p = q4_clamp_p(static_cast<double>(probs[i]));
+        surv *= p;
+        acc += surv;
+    }
+    return acc;
+}
+
+// tokens / ms of a concrete plan under live VerifyLatencyCurve + DraftLatencyEma (k[i] == 0 => anchor row only).
+double q4_batch_score_v3(const BatchMtpSlotInput* slots, uint32_t n, const uint32_t* k, const bool* morph,
+                         const armature::cache::VerifyLatencyCurve& curve,
+                         const armature::cache::DraftLatencyEma& draft_ema) noexcept {
+    double   tokens = 0.0;
+    uint32_t rows = 0u, deepest = 0u, n_neural = 0u;
+    for (uint32_t i = 0u; i < n; ++i) {
+        rows += 1u + k[i];
+        tokens += 1.0;
+        if (k[i] == 0u) continue;
+        if (morph[i]) {
+            if (!slots[i].morph_probs.empty()) {
+                tokens += q4_chain_expected_accepted(slots[i].morph_probs, k[i]);
+            } else {
+                std::array<float, kMaxMtpK> buf{};
+                const auto pr = q4_morph_probs(slots[i].morph_k, slots[i].morph_expected_acc, &buf);
+                tokens += pr.empty() ? 0.0 : qwen4_mtp_expected_accepted(pr[0], k[i]);
+            }
+        } else {
+            tokens += qwen4_mtp_expected_accepted(q4_clamp_p(slots[i].neural_p), k[i]);
+            deepest = std::max(deepest, k[i]);
+            ++n_neural;
+        }
+    }
+    const double v_ms = curve.predict_ms(n, rows);
+    const double d_ms = (deepest == 0u || n_neural == 0u)
+                            ? 0.0
+                            : (draft_ema.samples > 0u ? draft_ema.predict_ms(deepest)
+                                                      : q4_batch_draft_ms_per_depth(n_neural) * deepest);
+    const double tot  = v_ms + d_ms;
+    return tot > 0.0 ? (tokens / tot) : 0.0;
+}
+
 } // namespace
+
+armature::cache::VerifyLatencyCurve qwen4_default_verify_curve() noexcept { return q4_verify_curve(); }
+
+armature::cache::DraftLatencyEma qwen4_default_draft_ema(bool batched) noexcept {
+    armature::cache::DraftLatencyEma e{};
+    e.ema_alpha            = 0.20;
+    e.default_base_ms      = 0.0;
+    e.default_per_depth_ms = batched ? (2.0 * kQ4MtpDraftPerStepMs) : kQ4MtpDraftPerStepMs;
+    return e;
+}
+
+uint32_t qwen4_morph_bypass_depth_v3(std::span<const float> morph_probs, uint32_t k_neural, double neural_p,
+                                     const armature::cache::VerifyLatencyCurve& curve,
+                                     const armature::cache::DraftLatencyEma& draft_ema) noexcept {
+    if (morph_probs.empty()) return 0u;
+    const uint32_t                  k_m = std::min<uint32_t>(static_cast<uint32_t>(morph_probs.size()), kMaxMtpK);
+    armature::cache::DraftSlotInput in{};
+    in.p_chain          = morph_probs.first(k_m);
+    in.neural_ema       = static_cast<float>(q4_clamp_p(neural_p));
+    in.neural_max_depth = std::min(k_neural, kMaxMtpK);
+    armature::cache::DraftPlannerConfig cfg{};
+    cfg.neural_draft_ms_per_depth = kQ4MtpDraftPerStepMs;
+    draft_ema.apply(cfg);
+    cfg.bypass_margin      = kQ4MorphBypassMargin;
+    cfg.max_total_rows     = kMaxMtpK + 1u;
+    cfg.max_per_slot_depth = kMaxMtpK;
+    const auto d           = armature::cache::choose_draft_source_and_depth(in, curve, cfg);
+    return d.source == armature::cache::DraftSource::TrainFree ? std::min(d.depth, k_m) : 0u;
+}
+
+BatchMtpDepthPlan qwen4_plan_batch_mtp_depths_into(const BatchMtpSlotInput* slots, uint32_t n_slots,
+                                                   uint32_t batch_bucket, BatchMtpPlannerState* state) noexcept {
+    BatchMtpDepthPlan out{};
+    if (slots == nullptr || state == nullptr || n_slots < 2u || n_slots > kBatchMtpV2MaxSlots ||
+        batch_bucket < n_slots) {
+        return out;
+    }
+
+    std::array<std::array<float, kMaxMtpK>, kBatchMtpV2MaxSlots>     bufs{};
+    std::array<armature::cache::DraftSlotInput, kBatchMtpV2MaxSlots> in{};
+    uint32_t n_neural = 0u;
+    for (uint32_t i = 0u; i < n_slots; ++i) {
+        const BatchMtpSlotInput& s = slots[i];
+        if (!s.morph_probs.empty()) {
+            const uint32_t km = std::min<uint32_t>({static_cast<uint32_t>(s.morph_probs.size()), s.cap, kMaxMtpK});
+            in[i].p_chain     = s.morph_probs.first(km);
+        } else {
+            const auto pr = q4_morph_probs(s.morph_k, s.morph_expected_acc, &bufs[i]);
+            in[i].p_chain = pr.first(std::min<size_t>(pr.size(), s.cap));
+        }
+        in[i].neural_ema       = static_cast<float>(q4_clamp_p(s.neural_p));
+        in[i].neural_max_depth = std::min(s.cap, kBatchMtpV2MaxK);
+        if (in[i].neural_ema > 0.0f && in[i].neural_max_depth > 0u) ++n_neural;
+    }
+    armature::cache::DraftPlannerConfig cfg{};
+    cfg.neural_draft_ms_per_depth = q4_batch_draft_ms_per_depth(n_neural);
+    state->batch_draft_ema.apply(cfg);
+    cfg.bypass_margin      = kQ4MorphBypassMargin;
+    cfg.max_total_rows     = 16u; // == kBatchMtpMaxTotalRows (qwen4_batch_decode.hpp)
+    cfg.max_per_slot_depth = kMaxMtpK;
+
+    armature::cache::plan_batched_draft_depths_into(
+        std::span<const armature::cache::DraftSlotInput>(in.data(), n_slots), state->verify_curve, cfg,
+        &state->scratch, &state->plan);
+    if (state->plan.slots.size() != n_slots) return out;
+    for (uint32_t i = 0u; i < n_slots; ++i) {
+        out.k[i]          = std::min(state->plan.slots[i].depth, slots[i].cap);
+        out.from_morph[i] = state->plan.slots[i].source == armature::cache::DraftSource::TrainFree && out.k[i] > 0u;
+    }
+
+    if (n_slots >= 3u) {
+        constexpr uint32_t kPalette[2][2] = {{0u, 2u}, {1u, 3u}};
+        uint32_t           best_k[kBatchMtpV2MaxSlots]{};
+        double             best = -1.0;
+        for (const auto& pal : kPalette) {
+            bool fits = true;
+            for (uint32_t i = 0u; i < n_slots; ++i) fits = fits && (out.from_morph[i] || slots[i].cap >= pal[0]);
+            if (!fits) continue;
+            uint32_t k[kBatchMtpV2MaxSlots]{};
+            uint32_t rows = 0u;
+            for (uint32_t i = 0u; i < n_slots; ++i) {
+                if (out.from_morph[i]) {
+                    k[i] = out.k[i];
+                } else {
+                    const uint32_t cap = std::min(slots[i].cap, kBatchMtpV2MaxK);
+                    k[i] = (out.k[i] >= pal[1] && cap >= pal[1]) || (out.k[i] + 1u == pal[1] && out.k[i] > pal[0] &&
+                                                                    cap >= pal[1])
+                               ? pal[1]
+                               : pal[0];
+                }
+                rows += 1u + k[i];
+            }
+            if (rows > cfg.max_total_rows) continue;
+            const double sc = q4_batch_score_v3(slots, n_slots, k, out.from_morph, state->verify_curve,
+                                                state->batch_draft_ema);
+            if (sc > best) {
+                best = sc;
+                std::copy(k, k + n_slots, best_k);
+            }
+        }
+        if (best >= 0.0) std::copy(best_k, best_k + n_slots, out.k);
+    }
+
+    uint32_t drafts = 0u;
+    for (uint32_t i = 0u; i < n_slots; ++i) drafts += out.k[i];
+    const double bd_ms      = state->verify_curve.predict_ms(n_slots, batch_bucket);
+    const double decode_tps = bd_ms > 0.0 ? (static_cast<double>(n_slots) / bd_ms) : 0.0;
+    out.use                 = drafts > 0u &&
+              q4_batch_score_v3(slots, n_slots, out.k, out.from_morph, state->verify_curve, state->batch_draft_ema) >
+                  decode_tps;
+    return out;
+}
 
 uint32_t qwen4_morph_bypass_depth(uint32_t k_morph, double morph_expected_acc, uint32_t k_neural,
                                   double neural_p) noexcept {
