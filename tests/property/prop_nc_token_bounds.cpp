@@ -2,7 +2,9 @@
 // for Round 5 hardening:
 //   1. `nc_validate_prompt_tokens` (OOB negative / >= vocab_size IDs, zero vocab, exact-max vs strict-< max_len).
 //   2. `stator::cli` strict numeric & float parsers (`parse_u32`, `parse_u64`, `parse_gib_bytes` << 30 overflow,
-//      `parse_f32_finite`, `parse_spec_cut` NaN/Inf/bounds, `parse_port`, `split_host_port`).
+//      `parse_f32_finite`, `parse_spec_cut` NaN/Inf/bounds, `parse_port`, `split_host_port`,
+//      `parse_f64_finite`, `parse_gib_f64_bytes`, `parse_token_id`, `parse_u32_list`, `parse_token_id_list`,
+//      `parse_json_u64`).
 //   3. Muse-Glimmer MG15 prefix offload policies (`mg_parse_prefix_min_tokens`,
 //      `mg_should_split_first_tok_for_cache`, `mg_should_capture_prefix`, `mg_prefix_overlaps_inflight`,
 //      and `MgSnapWorker` async commit + bad_alloc error absorption).
@@ -22,6 +24,7 @@
 #include <limits>
 #include <new>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -149,6 +152,81 @@ void test_targeted_cli_parsers() {
     CHECK(!parse_port("0", &port));
     CHECK(!parse_port("65536", &port));
     CHECK(!parse_port("-1", &port));
+}
+
+// Texts no strict float parser may accept.
+const std::vector<std::string> kBadFloats = {
+    "",      " ",      " 1",        "1 ",       "\t1",     "1\n",  "1.5abc", "1,5",  "1.2.3",  "nan",  "NaN",
+    "-nan",  "nan(1)", "inf",       "-inf",     "Infinity", "0x10", "0x1p3",  "0X1.8P1", "-0x1", "+1",   "+-1",
+    "--1",   "-",      ".",         "e5",       "1e",       "1e+",  "1e400",  "-1e400", "1e-400",
+    std::string("1\0", 2), std::string("\0001", 2), std::string("1\0002", 3)};
+
+void test_targeted_bench_cli_parsers() {
+    double d = -7.0;
+    float  f = -7.0f;
+    uint64_t b = 77u;
+    for (const std::string& s : kBadFloats) {
+        CHECK(!parse_f64_finite(s, &d) && d == -7.0);
+        CHECK(!parse_f32_finite(s, &f) && f == -7.0f);
+        CHECK(!parse_gib_f64_bytes(s, &b) && b == 77u);
+    }
+    CHECK(!parse_f64_finite("1", nullptr));
+    CHECK(parse_f64_finite("0", &d) && d == 0.0);
+    CHECK(parse_f64_finite("-2.5", &d) && d == -2.5);
+    CHECK(parse_f64_finite(".5", &d) && d == 0.5);
+    CHECK(parse_f64_finite("1e3", &d) && d == 1000.0);
+    CHECK(parse_f64_finite("1.5E-1", &d) && d == 0.15);
+    CHECK(parse_f64_finite("1e50", &d) && d == 1e50);  // beyond float, fine for double
+
+    // Fractional GiB: sign, overflow and collapse-to-zero guards.
+    CHECK(!parse_gib_f64_bytes("1", nullptr));
+    CHECK(parse_gib_f64_bytes("0", &b) && b == 0u);
+    CHECK(parse_gib_f64_bytes("14", &b) && b == (14ULL << 30));
+    CHECK(parse_gib_f64_bytes("0.5", &b) && b == (1ULL << 29));
+    CHECK(parse_gib_f64_bytes("17179869183", &b) && b == (kMaxGibCount << 30));
+    b = 77u;
+    for (const char* s : {"17179869184", "1e300", "-1", "-0", "-0.5", "-1e-9", "1e-12"}) {
+        CHECK(!parse_gib_f64_bytes(s, &b) && b == 77u);
+    }
+
+    int32_t id = -7;
+    CHECK(parse_token_id("0", &id) && id == 0);
+    CHECK(parse_token_id("2147483647", &id) && id == INT32_MAX);
+    CHECK(!parse_token_id("1", nullptr));
+    id = -7;
+    for (const char* s : {"2147483648", "4294967295", "4294967296", "-1", "+1", "", " 1", "1x"}) {
+        CHECK(!parse_token_id(s, &id) && id == -7);
+    }
+
+    std::vector<uint32_t> u;
+    std::vector<int32_t>  ids;
+    CHECK(!parse_u32_list("1", nullptr) && !parse_token_id_list("1", nullptr));
+    CHECK(parse_u32_list("7", &u) && u == std::vector<uint32_t>{7u});
+    CHECK(parse_u32_list("128,1024,4294967295", &u) && u == (std::vector<uint32_t>{128u, 1024u, UINT32_MAX}));
+    CHECK(parse_token_id_list("0,2147483647", &ids) && ids == (std::vector<int32_t>{0, INT32_MAX}));
+    const std::vector<uint32_t> u_before   = u;
+    const std::vector<int32_t>  ids_before = ids;
+    for (const std::string& s :
+         {std::string(""), std::string(","), std::string(",1"), std::string("1,"), std::string("1,,2"),
+          std::string("1, 2"), std::string("1 ,2"), std::string("-1,2"), std::string("1,+2"), std::string("1,2x"),
+          std::string("1;2"), std::string("1.5,2"), std::string("0x10"), std::string("1,4294967296"),
+          std::string("1\0,2", 4), std::string("1,2\0", 4)}) {
+        CHECK(!parse_u32_list(s, &u) && u == u_before);
+        CHECK(!parse_token_id_list(s, &ids) && ids == ids_before);
+    }
+    CHECK(!parse_token_id_list("1,2147483648", &ids) && ids == ids_before);
+
+    // Safetensors `data_offsets` fields: JSON whitespace is fine, everything else is not.
+    uint64_t j = 77u;
+    CHECK(!parse_json_u64("1", nullptr));
+    CHECK(parse_json_u64("0", &j) && j == 0u);
+    CHECK(parse_json_u64(" \t\r\n18446744073709551615 ", &j) && j == UINT64_MAX);
+    j = 77u;
+    for (const std::string& s : {std::string(""), std::string("  "), std::string("-1"), std::string("1 2"),
+                                 std::string("1]"), std::string("\v1"), std::string("1.0"),
+                                 std::string("18446744073709551616"), std::string("1\0", 2)}) {
+        CHECK(!parse_json_u64(s, &j) && j == 77u);
+    }
 }
 
 void test_targeted_mg_prefix_offload() {
@@ -291,6 +369,97 @@ void prop_fuzz_cli_parsers(uint64_t seed) {
     }
 }
 
+void prop_fuzz_bench_cli_parsers(uint64_t seed) {
+    Rng r(seed ^ 0xBE7C4C11ULL);
+    // Inserting any of these anywhere in a valid number must invalidate it (',' is exercised separately for lists).
+    const std::string_view poison(" \t\n\v\f\rxXpPnNiIgG_;:\0", 20);
+    auto corrupt = [&](std::string s) {
+        s.insert(static_cast<size_t>(r.below(s.size() + 1u)), 1u, poison[static_cast<size_t>(r.below(poison.size()))]);
+        return s;
+    };
+    char buf[64];
+    for (uint32_t t = 0u; t < 1000u; ++t) {
+        // f64: %.17g round-trips bit-exactly; corruption, '+' and hex spellings fail and leave the output untouched.
+        const double mant = static_cast<double>(r.next_u64() >> 11) / 9007199254740992.0;
+        const double v    = std::ldexp(r.chance(1, 2) ? mant : -mant, static_cast<int>(r.below(1800u)) - 900);
+        std::snprintf(buf, sizeof(buf), "%.17g", v);
+        double d = 0.0;
+        CHECK(parse_f64_finite(buf, &d) && d == v);
+        d = -7.0;
+        CHECK(!parse_f64_finite(corrupt(buf), &d) && d == -7.0);
+        CHECK(!parse_f64_finite("+" + std::string(buf), &d) && d == -7.0);
+        std::snprintf(buf, sizeof(buf), "%a", v);
+        CHECK(!parse_f64_finite(buf, &d) && d == -7.0);
+        CHECK(!parse_f64_finite("1e" + std::to_string(309u + r.below(100000u)), &d) && d == -7.0);
+
+        // f32 shares the grammar.
+        const float vf = std::ldexp(static_cast<float>(mant), static_cast<int>(r.below(180u)) - 90);
+        float       f  = 0.0f;
+        std::snprintf(buf, sizeof(buf), "%.9g", static_cast<double>(vf));
+        CHECK(parse_f32_finite(buf, &f) && f == vf);
+        CHECK(!parse_f32_finite(corrupt(buf), &f) && f == vf);
+
+        // GiB: agrees with the integer parser on whole values (both sides of the 2^64 edge), exact on /1024 fractions.
+        const uint64_t gib = r.chance(1, 2) ? r.below(kMaxGibCount + 1ULL) : (kMaxGibCount - 8u + r.below(17u));
+        uint64_t       bi = 0u, bf = 0u;
+        const bool     ok = parse_gib_bytes(std::to_string(gib), &bi);
+        CHECK(parse_gib_f64_bytes(std::to_string(gib), &bf) == ok && bf == bi);
+        const uint64_t k = r.below(1u << 20);
+        std::snprintf(buf, sizeof(buf), "%.10f", static_cast<double>(k) / 1024.0);
+        CHECK(parse_gib_f64_bytes(buf, &bf) && bf == (k << 20));
+        bf = 77u;
+        CHECK(!parse_gib_f64_bytes("-" + std::string(buf), &bf) && bf == 77u);
+        CHECK(!parse_gib_f64_bytes(corrupt(buf), &bf) && bf == 77u);
+
+        // Lists: round-trip, then one corrupted / emptied / signed / overflowing item poisons the whole list.
+        const size_t             n = 1u + static_cast<size_t>(r.below(8u));
+        std::vector<uint32_t>    want_u(n), got_u;
+        std::vector<int32_t>     want_i(n), got_i;
+        std::vector<std::string> su(n), si(n);
+        for (size_t i = 0; i < n; ++i) {
+            want_u[i] = r.next_u32();
+            want_i[i] = static_cast<int32_t>(r.next_u32() >> 1);
+            su[i]     = std::to_string(want_u[i]);
+            si[i]     = std::to_string(want_i[i]);
+        }
+        auto join = [](const std::vector<std::string>& items) {
+            std::string s;
+            for (size_t i = 0; i < items.size(); ++i) s += (i > 0u ? "," : "") + items[i];
+            return s;
+        };
+        CHECK(parse_u32_list(join(su), &got_u) && got_u == want_u);
+        CHECK(parse_token_id_list(join(si), &got_i) && got_i == want_i);
+        // A full-range u32 list is a valid token-id list iff every item fits int32.
+        bool fits = true;
+        for (const uint32_t x : want_u) fits = fits && x <= static_cast<uint32_t>(INT32_MAX);
+        std::vector<int32_t> tmp;
+        CHECK(parse_token_id_list(join(su), &tmp) == fits);
+
+        const size_t at = static_cast<size_t>(r.below(n));
+        auto         spoil = [&](const std::string& item) -> std::string {
+            switch (r.below(5u)) {
+                case 0u: return "";
+                case 1u: return "-" + item;
+                case 2u: return "+" + item;
+                case 3u: return std::to_string((1ULL << 32) + r.next_u32());
+                default: return corrupt(item);
+            }
+        };
+        su[at] = spoil(su[at]);
+        si[at] = spoil(si[at]);
+        CHECK(!parse_u32_list(join(su), &got_u) && got_u == want_u);
+        CHECK(!parse_token_id_list(join(si), &got_i) && got_i == want_i);
+
+        // JSON integers: whitespace padding is transparent, signs and overflow are not.
+        const uint64_t    v64 = r.next_u64();
+        const std::string pad(static_cast<size_t>(r.below(4u)), " \t\n\r"[r.below(4u)]);
+        uint64_t          j = 0u;
+        CHECK(parse_json_u64(pad + std::to_string(v64) + pad, &j) && j == v64);
+        CHECK(!parse_json_u64(pad + "-" + std::to_string(v64), &j) && j == v64);
+        CHECK(!parse_json_u64(std::to_string(v64) + "00000000000000000000", &j) == (v64 != 0u));
+    }
+}
+
 void prop_fuzz_mg_prefix_policy(uint64_t seed) {
     Rng r(seed ^ 0xA515CAFEULL);
     for (uint32_t t = 0u; t < 1000u; ++t) {
@@ -337,9 +506,11 @@ int main(int argc, char** argv) {
     const prop::Config cfg = prop::config_from_args(argc, argv);
     test_targeted_nc_validation();
     test_targeted_cli_parsers();
+    test_targeted_bench_cli_parsers();
     test_targeted_mg_prefix_offload();
     prop_fuzz_nc_validate(cfg.seed);
     prop_fuzz_cli_parsers(cfg.seed);
+    prop_fuzz_bench_cli_parsers(cfg.seed);
     prop_fuzz_mg_prefix_policy(cfg.seed);
     std::printf("prop_nc_token_bounds: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail != 0 ? 1 : 0;

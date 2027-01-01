@@ -1,6 +1,6 @@
 #pragma once
 
-// src/server/cli_parse.hpp — Pure-C++20 strict numeric & network CLI parsers for `stator-serve`.
+// src/server/cli_parse.hpp — Pure-C++20 strict numeric & network CLI parsers for `stator-serve` and `stator-bench`.
 // Rejects negative wraparound, trailing garbage, GiB << 30 overflow, and non-finite floats (NaN/Inf).
 
 #include <charconv>
@@ -11,6 +11,8 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace stator::cli {
 
@@ -45,12 +47,15 @@ inline bool parse_gib_bytes(std::string_view sv, uint64_t* out_bytes) noexcept {
     return true;
 }
 
-// Strict finite float: rejects empty, leading/trailing whitespace or garbage, embedded NUL, ERANGE, NaN, +-Inf.
+// Alphabet gate ahead of strtof/strtod: decimal digits, '.', exponent and signs only, without a leading '+'. Excludes
+// whitespace, embedded NUL, "nan"/"inf" and hex floats ("0x1p3"), all of which strto* would otherwise accept.
+inline bool is_decimal_float_text(std::string_view sv) noexcept {
+    return !sv.empty() && sv.front() != '+' && sv.find_first_not_of("0123456789.eE+-") == std::string_view::npos;
+}
+
+// Strict finite decimal float: rejects empty, whitespace, garbage, embedded NUL, leading '+', hex, ERANGE, NaN, +-Inf.
 inline bool parse_f32_finite(std::string_view sv, float* out) noexcept {
-    if (out == nullptr || sv.empty()) return false;
-    const unsigned char c0 = static_cast<unsigned char>(sv.front());
-    if (c0 == ' ' || c0 == '\t' || c0 == '\n' || c0 == '\r' || c0 == '\v' || c0 == '\f') return false;
-    if (sv.find('\0') != std::string_view::npos) return false;
+    if (out == nullptr || !is_decimal_float_text(sv)) return false;
     std::string buf(sv);
     char*       end = nullptr;
     errno           = 0;
@@ -58,6 +63,73 @@ inline bool parse_f32_finite(std::string_view sv, float* out) noexcept {
     if (errno == ERANGE || end != buf.c_str() + buf.size() || !std::isfinite(v)) return false;
     *out = v;
     return true;
+}
+
+// Strict finite decimal double: same grammar as `parse_f32_finite`.
+inline bool parse_f64_finite(std::string_view sv, double* out) noexcept {
+    if (out == nullptr || !is_decimal_float_text(sv)) return false;
+    std::string  buf(sv);
+    char*        end = nullptr;
+    errno            = 0;
+    const double v   = std::strtod(buf.c_str(), &end);
+    if (errno == ERANGE || end != buf.c_str() + buf.size() || !std::isfinite(v)) return false;
+    *out = v;
+    return true;
+}
+
+// Strict fractional GiB -> bytes (truncated to whole bytes): rejects negatives and results >= 2^64. A positive value
+// below one byte is rejected too, so it can never collapse into 0 ("auto" / "no cap" for budget flags).
+inline bool parse_gib_f64_bytes(std::string_view sv, uint64_t* out_bytes) noexcept {
+    double gib = 0.0;
+    if (out_bytes == nullptr || !parse_f64_finite(sv, &gib) || std::signbit(gib)) return false;
+    const double bytes = gib * 1073741824.0;  // 2^30: exact scaling
+    if (!(bytes < 18446744073709551616.0) || (gib > 0.0 && bytes < 1.0)) return false;
+    *out_bytes = static_cast<uint64_t>(bytes);
+    return true;
+}
+
+// Strict token id: decimal digits only, 0..INT32_MAX.
+inline bool parse_token_id(std::string_view sv, int32_t* out) noexcept {
+    uint32_t v = 0u;
+    if (out == nullptr || !parse_u32(sv, &v) || v > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+        return false;
+    }
+    *out = static_cast<int32_t>(v);
+    return true;
+}
+
+// Comma-separated list; every item must satisfy `parse_item`. Rejects an empty list and empty items (leading, trailing
+// or doubled commas). `*out` is replaced on success and left untouched on failure.
+template <class T, class ParseItem>
+inline bool parse_csv_list(std::string_view csv, std::vector<T>* out, ParseItem&& parse_item) {
+    if (out == nullptr) return false;
+    std::vector<T> items;
+    for (;;) {
+        const size_t comma = csv.find(',');
+        T            item{};
+        if (!parse_item(csv.substr(0, comma), &item)) return false;
+        items.push_back(item);
+        if (comma == std::string_view::npos) break;
+        csv.remove_prefix(comma + 1);
+    }
+    *out = std::move(items);
+    return true;
+}
+
+inline bool parse_u32_list(std::string_view csv, std::vector<uint32_t>* out) {
+    return parse_csv_list(csv, out, parse_u32);
+}
+
+inline bool parse_token_id_list(std::string_view csv, std::vector<int32_t>* out) {
+    return parse_csv_list(csv, out, parse_token_id);
+}
+
+// Unsigned integer inside JSON text: strips only JSON insignificant whitespace, then applies `parse_u64`.
+inline bool parse_json_u64(std::string_view sv, uint64_t* out) noexcept {
+    constexpr std::string_view kWs   = " \t\n\r";
+    const size_t               first = sv.find_first_not_of(kWs);
+    if (first == std::string_view::npos) return false;
+    return parse_u64(sv.substr(first, sv.find_last_not_of(kWs) - first + 1), out);
 }
 
 // Parses `--spec-cut <adaptive|float>` with finite [0.0, 1.0] range enforcement.
