@@ -686,7 +686,7 @@ void run_swa_reuse(uint32_t qh, uint32_t kvh, uint32_t hist, uint32_t T) {
             return;
         RelL2 r;
         r.add(o_new, o_ref);
-        judge_reuse(gated ? "kv_reuse swa  gated  " : "kv_reuse swa  ungated", T, hist, hist + T <= window, r);
+        judge_reuse(gated ? "kv_reuse swa  gated  " : "kv_reuse swa  ungated", T, hist, true, r);
         if (gated) {
             const int    it = bench_iters(T, window);
             const double m0 = time_ms([&]() { return run(o_ref.p, false); }, it);
@@ -741,7 +741,7 @@ void test_kv_reuse() {
     section("Round 1: 16-warp KV-reuse prefill attention vs the 8-warp kernel");
     uint32_t     lb = 1, regs = 0, nk = 0;
     const Status st = mg_prefill_attn_kvreuse_kernel_attrs_for_test(&lb, &regs, &nk);
-    report(st.ok() && lb == 0u && nk == 4u && regs <= 128u,
+    report(st.ok() && lb == 0u && nk == 2u && regs <= 128u,
            "%u kernels: max localSizeBytes %u (want 0), max regs %u (want <= 128)%s%s", nk, lb, regs, st.ok() ? "" : " -- ",
            st.ok() ? "" : st.message.c_str());
     const uint32_t kTp[2][2] = {{32u, 2u}, {16u, 1u}};

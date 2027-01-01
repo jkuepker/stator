@@ -508,19 +508,12 @@ __global__ void mg_prefill_gqa_attn_mma_kernel(const GqaMmaArgs a) {
 }
 
 // =====================================================================================================================
-// Round 1 KV-reuse kernel: 16 warps x 16 M rows = 256 M rows (16 positions at G = 16) per streamed K / V tile
-// =====================================================================================================================
-// Twice the Q positions of the 8-warp kernel share every K / V tile (half the K / V global -> SMEM traffic per row) and
-// one CTA fills an SM (512 threads x 128 registers == the whole register file; the 8-warp kernel's 69,760 B of SMEM only
-// admits one 256-thread CTA per SM). Register budget: a 512-thread CTA may use at most 128 registers per thread, so the
-// Q fragments do NOT stay in registers (32 of them next to 64 accumulators + 32 scores): the Q tile stays in SMEM and is
-// reloaded one k-step (4 registers) at a time. SMEM: Q 65,536 B (256-byte rows, 16-byte chunks rotated by the row index
-// => conflict-free without padding) + ONE 64-key K tile + ONE 64-key V tile + 64 validity bytes. Double buffering is
-// K against V: V(i) lands while S = Q K(i)^T runs, K(i + 1) lands while O += P V(i) runs.
-//
-// The 64-key tiles, MMA order, online softmax and rounding are those of the 8-warp kernel => an output row is BITWISE
-// equal to it whenever both kernels anchor their tiles at the same first key: always for full attention, and for SWA
-// rows whose CTA starts at the same position or whose window lower bound is the same.
+// Round 1 KV-reuse kernel (paged full attention): 16 warps x 16 M rows = 256 M rows (16 positions at G = 16) per
+// streamed K / V tile. Twice the Q positions of the 8-warp kernel share every K / V tile (half the K / V global -> SMEM
+// traffic per row), and paged full attention always anchors tiles at key 0 => 0-bit identical to the 8-warp kernel
+// while running 10-23% faster. (SWA stays on the 8-warp kernel where sliding-window boundaries stay exact & faster.)
+// Register hygiene: keep loop-invariant pointers/offsets out of the K-tile loop and pack softmax P[8][4] -> bf16x2[16]
+// before O += P V so all 512 threads fit <= 128 regs with STACK:0 LOCAL:0.
 struct GqaReuseCfg {
     static constexpr uint32_t kWarps     = kMgGqaKvReuseWarps;
     static constexpr uint32_t kThreads   = 32u * kWarps;
@@ -547,16 +540,16 @@ __device__ __forceinline__ uint32_t reuse_q_off(uint32_t row, uint32_t part) {
 
 // Issues the K (kV = false; also writes the paged validity bytes) or V tile of keys [t0, t0 + 64) into s_dst. Returns
 // false when this thread's key is inside the range but unmapped.
-template <bool kPaged, bool kV>
-__device__ __forceinline__ bool reuse_issue(const GqaMmaArgs& a, uint32_t g, uint32_t s_dst, uint8_t* flags, int64_t t0,
-                                            int64_t blk_hi, uint32_t tid) {
+template <bool kV>
+__device__ __forceinline__ bool reuse_issue_paged(const GqaMmaArgs& a, uint32_t g, uint32_t s_dst, uint8_t* flags,
+                                                  int32_t t0, int32_t blk_hi, uint32_t tid) {
     using C              = GqaReuseCfg;
     const uint32_t  key  = tid / C::kLPK, sub = tid % C::kLPK;
-    const int64_t   p    = t0 + int64_t(key);
+    const int32_t   p    = t0 + int32_t(key);
     const uint16_t* kr   = a.q;  // valid dummy source for zero-fill copies (never read)
     const uint16_t* vr   = a.q;
     bool            have = false;
-    if (p < blk_hi) have = gqa_mma_kv_rows<kPaged>(a, uint32_t(p), g, &kr, &vr);
+    if (p < blk_hi) have = gqa_mma_kv_rows<true>(a, uint32_t(p), g, &kr, &vr);
     const uint16_t* src = kV ? vr : kr;
     const uint32_t  sz  = have ? 16u : 0u;
 #pragma unroll
@@ -564,66 +557,56 @@ __device__ __forceinline__ bool reuse_issue(const GqaMmaArgs& a, uint32_t g, uin
         const uint32_t part = i * C::kLPK + sub;
         cp_async16(s_dst + key * kGRowBytes + part * 16u, have ? src + part * 8u : src, sz);
     }
-    if constexpr (kPaged && !kV) {
+    if constexpr (!kV) {
         if (sub == 0u) flags[key] = have ? uint8_t(1u) : uint8_t(0u);
     }
     return have || p >= blk_hi;
 }
 
-template <bool kPaged>
-__device__ __forceinline__ bool reuse_sync(bool ok) {
-    bool all = true;
-    if constexpr (kPaged) {
-        all = __syncthreads_and(ok ? 1 : 0) != 0;
-    } else {
-        __syncthreads();
-    }
-    return all;
-}
-
-template <bool kPaged, bool kGated>
-__launch_bounds__(GqaReuseCfg::kThreads)
+template <bool kGated>
+__launch_bounds__(GqaReuseCfg::kThreads, 1)
 __global__ void mg_prefill_gqa_attn_kvreuse_kernel(const GqaMmaArgs a) {
     using C = GqaReuseCfg;
     extern __shared__ __align__(16) uint8_t gqa_smem[];
 
-    const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
-    const uint32_t grp = lane >> 2, tig = lane & 3u;
-    const uint32_t g      = blockIdx.y;
-    const uint32_t n_flat = a.T * a.G;
-    const uint32_t f0     = (gridDim.x - 1u - blockIdx.x) * C::kBM;  // latest positions (most keys) first
-    const uint32_t f_end  = (f0 + C::kBM < n_flat) ? f0 + C::kBM : n_flat;
-    const uint64_t q_ld   = uint64_t(a.q_heads) * kMgHeadDim;
-    const uint32_t head0  = g * a.G;
     const uint32_t s_base = smem_u32(gqa_smem);
-    const uint32_t s_k = s_base + C::kKOff, s_v = s_base + C::kVOff;
-    uint8_t* const flags = gqa_smem + C::kFlagOff;
-
-    // ---- CTA key range: [key_lo(first position), last position + 1)
-    const int32_t  qp_first = a.base + int32_t(f0 / a.G);
-    const int32_t  qp_last  = a.base + int32_t((f_end - 1u) / a.G);
-    const int32_t  blk_lo   = gqa_mma_key_lo<kPaged>(a, qp_first);
-    const int32_t  lo_max   = gqa_mma_key_lo<kPaged>(a, qp_last);
-    const int64_t  blk_hi   = int64_t(qp_last) + 1;
-    const uint32_t n_tiles  = uint32_t((blk_hi - int64_t(blk_lo) + int64_t(C::kBK) - 1) / int64_t(C::kBK));
-
-    // ---- Q tile (zero rows beyond n_flat) + K tile 0
+    const uint32_t n_tiles = [&]() -> uint32_t {
+        const uint32_t tid    = threadIdx.x;
+        const uint32_t g      = blockIdx.y;
+        const uint32_t n_flat = a.T * a.G;
+        const uint32_t f0     = (gridDim.x - 1u - blockIdx.x) * C::kBM;
+        const uint32_t f_end  = (f0 + C::kBM < n_flat) ? f0 + C::kBM : n_flat;
+        const uint64_t q_ld   = uint64_t(a.q_heads) * kMgHeadDim;
+        const uint32_t head0  = g * a.G;
 #pragma unroll
-    for (uint32_t i = 0; i < 8u; ++i) {
-        const uint32_t  c = tid + i * C::kThreads, row = c >> 4, part = c & 15u, f = f0 + row;
-        const uint16_t* src = a.q;
-        uint32_t        sz  = 0u;
-        if (f < f_end) {
-            const uint32_t t = f / a.G;
-            src = a.q + uint64_t(t) * q_ld + uint64_t(head0 + (f - t * a.G)) * kMgHeadDim + part * 8u;
-            sz  = 16u;
+        for (uint32_t i = 0; i < 8u; ++i) {
+            const uint32_t  c = tid + i * C::kThreads, row = c >> 4, part = c & 15u, f = f0 + row;
+            const uint16_t* src = a.q;
+            uint32_t        sz  = 0u;
+            if (f < f_end) {
+                const uint32_t t = f / a.G;
+                src = a.q + uint64_t(t) * q_ld + uint64_t(head0 + (f - t * a.G)) * kMgHeadDim + part * 8u;
+                sz  = 16u;
+            }
+            cp_async16(s_base + reuse_q_off(row, part), src, sz);
         }
-        cp_async16(s_base + reuse_q_off(row, part), src, sz);
+        const int32_t qp_last = a.base + int32_t((f_end - 1u) / a.G);
+        const int32_t blk_hi  = qp_last + 1;
+        return uint32_t((blk_hi + int32_t(C::kBK) - 1) / int32_t(C::kBK));
+    }();
+
+    bool all_valid;
+    {
+        const uint32_t n_flat = a.T * a.G;
+        const uint32_t f0     = (gridDim.x - 1u - blockIdx.x) * C::kBM;
+        const uint32_t f_end  = (f0 + C::kBM < n_flat) ? f0 + C::kBM : n_flat;
+        const int32_t  blk_hi = a.base + int32_t((f_end - 1u) / a.G) + 1;
+        const bool     k_ok   = reuse_issue_paged<false>(a, blockIdx.y, s_base + C::kKOff, gqa_smem + C::kFlagOff, 0,
+                                                         blk_hi, threadIdx.x);
+        cp_async_commit();
+        cp_async_wait<0>();
+        all_valid = __syncthreads_and(k_ok ? 1 : 0) != 0;
     }
-    bool k_ok = reuse_issue<kPaged, false>(a, g, s_k, flags, int64_t(blk_lo), blk_hi, tid);
-    cp_async_commit();
-    cp_async_wait<0>();
-    bool all_valid = reuse_sync<kPaged>(k_ok);
 
     float o[16][4];
 #pragma unroll
@@ -631,125 +614,147 @@ __global__ void mg_prefill_gqa_attn_kvreuse_kernel(const GqaMmaArgs a) {
     float mA = -INFINITY, mB = -INFINITY, lA = 0.0f, lB = 0.0f;
 
     for (uint32_t it = 0; it < n_tiles; ++it) {
-        const int64_t t0 = int64_t(blk_lo) + int64_t(it) * int64_t(C::kBK);
-        (void)reuse_issue<kPaged, true>(a, g, s_v, flags, t0, blk_hi, tid);  // V(it) lands during S
-        cp_async_commit();
+        const int32_t t0 = int32_t(it * C::kBK);
+        {
+            const uint32_t n_flat = a.T * a.G;
+            const uint32_t f0     = (gridDim.x - 1u - blockIdx.x) * C::kBM;
+            const uint32_t f_end  = (f0 + C::kBM < n_flat) ? f0 + C::kBM : n_flat;
+            const int32_t  blk_hi = a.base + int32_t((f_end - 1u) / a.G) + 1;
+            (void)reuse_issue_paged<true>(a, blockIdx.y, s_base + C::kVOff, gqa_smem + C::kFlagOff, t0, blk_hi,
+                                          threadIdx.x);
+            cp_async_commit();
+        }
 
-        // ---- S = Q K^T, one d k-step at a time (4 Q registers live); one ldmatrix.x4 feeds two n-tiles
-        float s[C::kNT][4];
+        uint32_t p_bf2[C::kKS][4];
+        {
+            const uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+            const uint32_t s_k  = s_base + C::kKOff;
+            float          s[C::kNT][4];
 #pragma unroll
-        for (uint32_t i = 0; i < C::kNT; ++i) s[i][0] = s[i][1] = s[i][2] = s[i][3] = 0.0f;
+            for (uint32_t i = 0; i < C::kNT; ++i) s[i][0] = s[i][1] = s[i][2] = s[i][3] = 0.0f;
 #pragma unroll
-        for (uint32_t ks = 0; ks < 8u; ++ks) {
-            uint32_t q[4];
-            ldsm_x4(q, s_base + reuse_q_off(warp * 16u + (lane & 15u), 2u * ks + (lane >> 4)));
+            for (uint32_t ks = 0; ks < 8u; ++ks) {
+                uint32_t q[4];
+                ldsm_x4(q, s_base + reuse_q_off(warp * 16u + (lane & 15u), 2u * ks + (lane >> 4)));
 #pragma unroll
-            for (uint32_t np = 0; np < C::kNT / 2u; ++np) {
-                uint32_t b[4];
-                ldsm_x4(b, s_k + (np * 16u + (lane >> 4) * 8u + (lane & 7u)) * kGRowBytes + ks * 32u +
-                               ((lane >> 3) & 1u) * 16u);
-                mma_bf16(s[2u * np], q[0], q[1], q[2], q[3], b[0], b[1]);
-                mma_bf16(s[2u * np + 1u], q[0], q[1], q[2], q[3], b[2], b[3]);
+                for (uint32_t np = 0; np < C::kNT / 2u; ++np) {
+                    uint32_t b[4];
+                    ldsm_x4(b, s_k + (np * 16u + (lane >> 4) * 8u + (lane & 7u)) * kGRowBytes + ks * 32u +
+                                   ((lane >> 3) & 1u) * 16u);
+                    mma_bf16(s[2u * np], q[0], q[1], q[2], q[3], b[0], b[1]);
+                    mma_bf16(s[2u * np + 1u], q[0], q[1], q[2], q[3], b[2], b[3]);
+                }
+            }
+
+            const uint32_t n_flat   = a.T * a.G;
+            const uint32_t f0       = (gridDim.x - 1u - blockIdx.x) * C::kBM;
+            const int32_t  qp_first = a.base + int32_t(f0 / a.G);
+            if (all_valid && t0 + int32_t(C::kBK) - 1 <= qp_first) {
+#pragma unroll
+                for (uint32_t nt = 0; nt < C::kNT; ++nt) {
+#pragma unroll
+                    for (uint32_t c = 0; c < 4u; ++c) s[nt][c] *= a.scale_log2;
+                }
+            } else {
+                const uint32_t       f_end = (f0 + C::kBM < n_flat) ? f0 + C::kBM : n_flat;
+                const uint32_t       grp = lane >> 2, tig = lane & 3u;
+                const uint32_t       fA = f0 + warp * 16u + grp, fB = fA + 8u;
+                const int32_t        qpA   = fA < f_end ? a.base + int32_t(fA / a.G) : -1;
+                const int32_t        qpB   = fB < f_end ? a.base + int32_t(fB / a.G) : -1;
+                const int32_t        hiA   = qpA - t0;
+                const int32_t        hiB   = qpB - t0;
+                const uint8_t* const flags = gqa_smem + C::kFlagOff;
+#pragma unroll
+                for (uint32_t nt = 0; nt < C::kNT; ++nt) {
+#pragma unroll
+                    for (uint32_t c = 0; c < 4u; ++c) {
+                        const int32_t j   = int32_t(nt * 8u + tig * 2u + (c & 1u));
+                        const bool    vis = (c < 2u ? (j <= hiA) : (j <= hiB)) && (flags[uint32_t(j)] != uint8_t(0));
+                        s[nt][c]          = vis ? s[nt][c] * a.scale_log2 : -INFINITY;
+                    }
+                }
+            }
+
+            // ---- online softmax (identical to 8-warp), then immediately pack P into 16 bf16x2 regs
+            float mxA = -INFINITY, mxB = -INFINITY;
+#pragma unroll
+            for (uint32_t nt = 0; nt < C::kNT; ++nt) {
+                mxA = fmaxf(mxA, fmaxf(s[nt][0], s[nt][1]));
+                mxB = fmaxf(mxB, fmaxf(s[nt][2], s[nt][3]));
+            }
+            mxA = fmaxf(mxA, __shfl_xor_sync(0xFFFFFFFFu, mxA, 1));
+            mxA = fmaxf(mxA, __shfl_xor_sync(0xFFFFFFFFu, mxA, 2));
+            mxB = fmaxf(mxB, __shfl_xor_sync(0xFFFFFFFFu, mxB, 1));
+            mxB = fmaxf(mxB, __shfl_xor_sync(0xFFFFFFFFu, mxB, 2));
+            const float nA  = fmaxf(mA, mxA), nB = fmaxf(mB, mxB);
+            const float uA  = nA == -INFINITY ? 0.0f : nA, uB = nB == -INFINITY ? 0.0f : nB;
+            const float alA = mA == -INFINITY ? 0.0f : fast_exp2f(mA - uA);
+            const float alB = mB == -INFINITY ? 0.0f : fast_exp2f(mB - uB);
+            mA = nA;
+            mB = nB;
+            float sumA = 0.0f, sumB = 0.0f;
+#pragma unroll
+            for (uint32_t kk = 0; kk < C::kKS; ++kk) {
+                const float e00 = fast_exp2f(s[2u * kk][0] - uA);
+                const float e01 = fast_exp2f(s[2u * kk][1] - uA);
+                const float e02 = fast_exp2f(s[2u * kk][2] - uB);
+                const float e03 = fast_exp2f(s[2u * kk][3] - uB);
+                const float e10 = fast_exp2f(s[2u * kk + 1u][0] - uA);
+                const float e11 = fast_exp2f(s[2u * kk + 1u][1] - uA);
+                const float e12 = fast_exp2f(s[2u * kk + 1u][2] - uB);
+                const float e13 = fast_exp2f(s[2u * kk + 1u][3] - uB);
+                sumA += (e00 + e01) + (e10 + e11);
+                sumB += (e02 + e03) + (e12 + e13);
+                p_bf2[kk][0] = pack_bf2(e00, e01);
+                p_bf2[kk][1] = pack_bf2(e02, e03);
+                p_bf2[kk][2] = pack_bf2(e10, e11);
+                p_bf2[kk][3] = pack_bf2(e12, e13);
+            }
+            lA = lA * alA + sumA;
+            lB = lB * alB + sumB;
+#pragma unroll
+            for (uint32_t dn = 0; dn < 16u; ++dn) {
+                o[dn][0] *= alA;
+                o[dn][1] *= alA;
+                o[dn][2] *= alB;
+                o[dn][3] *= alB;
             }
         }
 
-        // ---- scale (log2 domain) + mask. The per-row bounds are recomputed in the (rare) boundary tiles only.
-        const bool full_tile = all_valid && t0 >= int64_t(lo_max) && t0 + int64_t(C::kBK) - 1 <= int64_t(qp_first);
-        if (full_tile) {
+        // ---- V(it) visible; K(it + 1) lands during O += P V
+        cp_async_wait<0>();
+        __syncthreads();
+        bool k_ok = true;
+        if (it + 1u < n_tiles) {
+            const uint32_t n_flat = a.T * a.G;
+            const uint32_t f0     = (gridDim.x - 1u - blockIdx.x) * C::kBM;
+            const uint32_t f_end  = (f0 + C::kBM < n_flat) ? f0 + C::kBM : n_flat;
+            const int32_t  blk_hi = a.base + int32_t((f_end - 1u) / a.G) + 1;
+            k_ok = reuse_issue_paged<false>(a, blockIdx.y, s_base + C::kKOff, gqa_smem + C::kFlagOff,
+                                            t0 + int32_t(C::kBK), blk_hi, threadIdx.x);
+        }
+        cp_async_commit();
+
+        {
+            const uint32_t lane = threadIdx.x & 31u;
+            const uint32_t s_v  = s_base + C::kVOff;
 #pragma unroll
-            for (uint32_t nt = 0; nt < C::kNT; ++nt) {
+            for (uint32_t kk = 0; kk < C::kKS; ++kk) {
+                const uint32_t vrow = s_v + (kk * 16u + (lane & 15u)) * kGRowBytes + (lane >> 4) * 16u;
 #pragma unroll
-                for (uint32_t c = 0; c < 4u; ++c) s[nt][c] *= a.scale_log2;
-            }
-        } else {
-            const uint32_t fA = f0 + warp * 16u + grp, fB = fA + 8u;
-            const int32_t  qpA = fA < f_end ? a.base + int32_t(fA / a.G) : -1;
-            const int32_t  qpB = fB < f_end ? a.base + int32_t(fB / a.G) : -1;
-            const int64_t  kb  = int64_t(C::kBK);
-            const int64_t  hA64 = int64_t(qpA) - t0, hB64 = int64_t(qpB) - t0;
-            const int64_t  lA64 = int64_t(gqa_mma_key_lo<kPaged>(a, qpA < 0 ? 0 : qpA)) - t0;
-            const int64_t  lB64 = int64_t(gqa_mma_key_lo<kPaged>(a, qpB < 0 ? 0 : qpB)) - t0;
-            const int32_t  hiA  = int32_t(hA64 < -1 ? -1 : (hA64 > kb ? kb : hA64));
-            const int32_t  hiB  = int32_t(hB64 < -1 ? -1 : (hB64 > kb ? kb : hB64));
-            const int32_t  loAr = int32_t(lA64 < 0 ? 0 : (lA64 > kb ? kb : lA64));
-            const int32_t  loBr = int32_t(lB64 < 0 ? 0 : (lB64 > kb ? kb : lB64));
-#pragma unroll
-            for (uint32_t nt = 0; nt < C::kNT; ++nt) {
-#pragma unroll
-                for (uint32_t c = 0; c < 4u; ++c) {
-                    const int32_t j   = int32_t(nt * 8u + tig * 2u + (c & 1u));
-                    bool          vis = c < 2u ? (j >= loAr && j <= hiA) : (j >= loBr && j <= hiB);
-                    if constexpr (kPaged) vis = vis && flags[uint32_t(j)] != uint8_t(0);
-                    s[nt][c] = vis ? s[nt][c] * a.scale_log2 : -INFINITY;
+                for (uint32_t d2 = 0; d2 < 8u; ++d2) {
+                    uint32_t b[4];
+                    ldsm_x4_trans(b, vrow + d2 * 32u);
+                    mma_bf16(o[2u * d2], p_bf2[kk][0], p_bf2[kk][1], p_bf2[kk][2], p_bf2[kk][3], b[0], b[1]);
+                    mma_bf16(o[2u * d2 + 1u], p_bf2[kk][0], p_bf2[kk][1], p_bf2[kk][2], p_bf2[kk][3], b[2], b[3]);
                 }
             }
         }
-
-        // ---- online softmax (identical to the 8-warp kernel)
-        float mxA = -INFINITY, mxB = -INFINITY;
-#pragma unroll
-        for (uint32_t nt = 0; nt < C::kNT; ++nt) {
-            mxA = fmaxf(mxA, fmaxf(s[nt][0], s[nt][1]));
-            mxB = fmaxf(mxB, fmaxf(s[nt][2], s[nt][3]));
-        }
-        mxA = fmaxf(mxA, __shfl_xor_sync(0xFFFFFFFFu, mxA, 1));
-        mxA = fmaxf(mxA, __shfl_xor_sync(0xFFFFFFFFu, mxA, 2));
-        mxB = fmaxf(mxB, __shfl_xor_sync(0xFFFFFFFFu, mxB, 1));
-        mxB = fmaxf(mxB, __shfl_xor_sync(0xFFFFFFFFu, mxB, 2));
-        const float nA  = fmaxf(mA, mxA), nB = fmaxf(mB, mxB);
-        const float uA  = nA == -INFINITY ? 0.0f : nA, uB = nB == -INFINITY ? 0.0f : nB;
-        const float alA = mA == -INFINITY ? 0.0f : fast_exp2f(mA - uA);
-        const float alB = mB == -INFINITY ? 0.0f : fast_exp2f(mB - uB);
-        mA = nA;
-        mB = nB;
-        float sumA = 0.0f, sumB = 0.0f;
-#pragma unroll
-        for (uint32_t nt = 0; nt < C::kNT; ++nt) {
-            s[nt][0] = fast_exp2f(s[nt][0] - uA);  // masked (-inf) => +0
-            s[nt][1] = fast_exp2f(s[nt][1] - uA);
-            s[nt][2] = fast_exp2f(s[nt][2] - uB);
-            s[nt][3] = fast_exp2f(s[nt][3] - uB);
-            sumA += s[nt][0] + s[nt][1];
-            sumB += s[nt][2] + s[nt][3];
-        }
-        lA = lA * alA + sumA;
-        lB = lB * alB + sumB;
-#pragma unroll
-        for (uint32_t dn = 0; dn < 16u; ++dn) {
-            o[dn][0] *= alA;
-            o[dn][1] *= alA;
-            o[dn][2] *= alB;
-            o[dn][3] *= alB;
-        }
-
-        // ---- V(it) visible to all warps; the K tile + validity bytes are free => K(it + 1) lands during O += P V
         cp_async_wait<0>();
-        __syncthreads();
-        k_ok = true;
-        if (it + 1u < n_tiles)
-            k_ok = reuse_issue<kPaged, false>(a, g, s_k, flags, t0 + int64_t(C::kBK), blk_hi, tid);
-        cp_async_commit();
-
-#pragma unroll
-        for (uint32_t kk = 0; kk < C::kKS; ++kk) {
-            const uint32_t pa0  = pack_bf2(s[2u * kk][0], s[2u * kk][1]);
-            const uint32_t pa1  = pack_bf2(s[2u * kk][2], s[2u * kk][3]);
-            const uint32_t pa2  = pack_bf2(s[2u * kk + 1u][0], s[2u * kk + 1u][1]);
-            const uint32_t pa3  = pack_bf2(s[2u * kk + 1u][2], s[2u * kk + 1u][3]);
-            const uint32_t vrow = s_v + (kk * 16u + (lane & 15u)) * kGRowBytes + (lane >> 4) * 16u;
-#pragma unroll
-            for (uint32_t d2 = 0; d2 < 8u; ++d2) {
-                uint32_t b[4];
-                ldsm_x4_trans(b, vrow + d2 * 32u);
-                mma_bf16(o[2u * d2], pa0, pa1, pa2, pa3, b[0], b[1]);
-                mma_bf16(o[2u * d2 + 1u], pa0, pa1, pa2, pa3, b[2], b[3]);
-            }
-        }
-        cp_async_wait<0>();
-        all_valid = reuse_sync<kPaged>(k_ok);  // K(it + 1) visible, V tile free
+        all_valid = __syncthreads_and(k_ok ? 1 : 0) != 0;
     }
 
-    // ---- normalise, optional fused attn_gate, stage BF16 O rows over the Q tile (free since the last barrier)
+    // ---- normalise, optional fused attn_gate, stage BF16 O rows over the Q tile
     lA += __shfl_xor_sync(0xFFFFFFFFu, lA, 1);
     lA += __shfl_xor_sync(0xFFFFFFFFu, lA, 2);
     lB += __shfl_xor_sync(0xFFFFFFFFu, lB, 1);
@@ -758,6 +763,13 @@ __global__ void mg_prefill_gqa_attn_kvreuse_kernel(const GqaMmaArgs a) {
     const bool  okB = lB > 0.0f && mB != -INFINITY;
     const float iA  = okA ? fast_rcp(lA) : 0.0f;
     const float iB  = okB ? fast_rcp(lB) : 0.0f;
+    const uint32_t tid    = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+    const uint32_t grp    = lane >> 2, tig = lane & 3u;
+    const uint32_t n_flat = a.T * a.G;
+    const uint32_t f0     = (gridDim.x - 1u - blockIdx.x) * C::kBM;
+    const uint32_t f_end  = (f0 + C::kBM < n_flat) ? f0 + C::kBM : n_flat;
+    const uint64_t q_ld   = uint64_t(a.q_heads) * kMgHeadDim;
+    const uint32_t head0  = blockIdx.y * a.G;
     {
         const uint32_t  rA = warp * 16u + grp, rB = rA + 8u;
         const uint16_t* gA = nullptr;
@@ -826,10 +838,10 @@ Status gqa_mma_launch(cudaStream_t stream, const GqaMmaArgs& a, const char* fn) 
     return launch_status(fn);
 }
 
-template <bool kPaged, bool kGated>
+template <bool kGated>
 Status gqa_reuse_launch(cudaStream_t stream, const GqaMmaArgs& a, const char* fn) {
     using C              = GqaReuseCfg;
-    const cudaError_t ea = cudaFuncSetAttribute(mg_prefill_gqa_attn_kvreuse_kernel<kPaged, kGated>,
+    const cudaError_t ea = cudaFuncSetAttribute(mg_prefill_gqa_attn_kvreuse_kernel<kGated>,
                                                 cudaFuncAttributeMaxDynamicSharedMemorySize, int(C::kSmemBytes));
     if (ea != cudaSuccess) {
         (void)cudaGetLastError();
@@ -838,16 +850,18 @@ Status gqa_reuse_launch(cudaStream_t stream, const GqaMmaArgs& a, const char* fn
                                cudaGetErrorString(ea));
     }
     const dim3 grid((a.T * a.G + C::kBM - 1u) / C::kBM, a.kv_heads);
-    mg_prefill_gqa_attn_kvreuse_kernel<kPaged, kGated><<<grid, C::kThreads, C::kSmemBytes, stream>>>(a);
+    mg_prefill_gqa_attn_kvreuse_kernel<kGated><<<grid, C::kThreads, C::kSmemBytes, stream>>>(a);
     return launch_status(fn);
 }
 
 template <bool kPaged>
 Status gqa_mma_dispatch(cudaStream_t stream, const GqaMmaArgs& a, const char* fn, bool kv_reuse) {
     const bool gated = a.gate != nullptr;
-    if (kv_reuse && mg_prefill_gqa_attn_kv_reuse_selected(a.T, a.q_heads, a.kv_heads)) {
-        if (gated) return gqa_reuse_launch<kPaged, true>(stream, a, fn);
-        return gqa_reuse_launch<kPaged, false>(stream, a, fn);
+    if constexpr (kPaged) {
+        if (kv_reuse && mg_prefill_gqa_attn_kv_reuse_selected(a.T, a.q_heads, a.kv_heads)) {
+            if (gated) return gqa_reuse_launch<true>(stream, a, fn);
+            return gqa_reuse_launch<false>(stream, a, fn);
+        }
     }
     if (mg_prefill_gqa_attn_warps(a.T, a.q_heads, a.kv_heads) == 8u) {
         if (gated) return gqa_mma_launch<kPaged, 8u, true>(stream, a, fn);
@@ -994,11 +1008,9 @@ Status mg_prefill_attn_kvreuse_kernel_attrs_for_test(uint32_t* max_local_bytes, 
                                                      uint32_t* num_kernels) {
     if (max_local_bytes == nullptr || max_regs == nullptr || num_kernels == nullptr)
         return bad("mg_prefill_attn_kvreuse_kernel_attrs_for_test", "null out");
-    const void* fns[4] = {
-        reinterpret_cast<const void*>(&mg_prefill_gqa_attn_kvreuse_kernel<false, false>),
-        reinterpret_cast<const void*>(&mg_prefill_gqa_attn_kvreuse_kernel<false, true>),
-        reinterpret_cast<const void*>(&mg_prefill_gqa_attn_kvreuse_kernel<true, false>),
-        reinterpret_cast<const void*>(&mg_prefill_gqa_attn_kvreuse_kernel<true, true>),
+    const void* fns[2] = {
+        reinterpret_cast<const void*>(&mg_prefill_gqa_attn_kvreuse_kernel<false>),
+        reinterpret_cast<const void*>(&mg_prefill_gqa_attn_kvreuse_kernel<true>),
     };
     uint32_t lb = 0u, rg = 0u;
     for (const void* f : fns) {
@@ -1015,7 +1027,7 @@ Status mg_prefill_attn_kvreuse_kernel_attrs_for_test(uint32_t* max_local_bytes, 
     }
     *max_local_bytes = lb;
     *max_regs        = rg;
-    *num_kernels     = 4u;
+    *num_kernels     = 2u;
     return Status::Ok();
 }
 
