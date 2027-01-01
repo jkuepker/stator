@@ -7,9 +7,13 @@
 
 #include "stator/kernels.hpp"
 
+#include "armature/spec_sampling.hpp"
+
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdlib>
+#include <span>
 #include <string>
 
 namespace stator::qwen4 {
@@ -844,6 +848,162 @@ const void* MtpLookupSyncTracker::buffer_id(uint32_t i) const noexcept {
     case 2u: return linear_slots_.data();
     default: return nullptr;
     }
+}
+
+// ===============================================================================================================
+// Round 2 draft planning
+// ===============================================================================================================
+namespace {
+
+static_assert(kBatchMtpV2MaxK <= kMaxMtpK && kMaxMtpK <= 8u, "draft depths fit the planner scratch");
+
+// ms(R) = kQ4VerifyBaseMs + kQ4VerifyPerRowMs * R, whatever the split of R into slots.
+armature::cache::VerifyLatencyCurve q4_verify_curve() noexcept {
+    armature::cache::VerifyLatencyCurve c{};
+    c.default_anchor_ms = qwen4_verify_latency_ms(1u);
+    c.default_slot_ms   = kQ4VerifyPerRowMs;
+    c.default_slope_ms  = kQ4VerifyPerRowMs;
+    return c;
+}
+
+// Constant per-step probability whose geometric sum over `k` steps equals the chain's calibrated E[accepted].
+std::span<const float> q4_morph_probs(uint32_t k, double expected_acc, std::array<float, kMaxMtpK>* buf) noexcept {
+    if (k == 0u || !(expected_acc > 0.0)) return {};
+    k = std::min(k, kMaxMtpK);
+    const double rate = std::min(1.0, expected_acc / static_cast<double>(k));
+    buf->fill(static_cast<float>(armature::cache::neural_step_prob_from_acceptance_rate(rate, k)));
+    return std::span<const float>(buf->data(), k);
+}
+
+double q4_clamp_p(double p) noexcept { return p > 0.0 ? std::min(p, 1.0) : 0.0; } // NaN -> 0
+
+// Upper bound of one batched draft depth: the lm_head screen still runs once per slot, so charge the serial cost until
+// the batched pass has been measured on GB10 (an over-estimate only makes the planner more conservative).
+double q4_batch_draft_ms_per_depth(uint32_t n_neural) noexcept {
+    return kQ4MtpDraftPerStepMs * static_cast<double>(n_neural);
+}
+
+// tokens / ms of a concrete plan (k[i] == 0 => anchor row only).
+double q4_batch_score(const BatchMtpSlotInput* slots, uint32_t n, const uint32_t* k, const bool* morph) noexcept {
+    double   tokens = 0.0;
+    uint32_t rows = 0u, deepest = 0u, n_neural = 0u;
+    for (uint32_t i = 0u; i < n; ++i) {
+        rows += 1u + k[i];
+        tokens += 1.0;
+        if (k[i] == 0u) continue;
+        if (morph[i]) {
+            std::array<float, kMaxMtpK> buf{};
+            const auto pr = q4_morph_probs(slots[i].morph_k, slots[i].morph_expected_acc, &buf);
+            tokens += pr.empty() ? 0.0 : qwen4_mtp_expected_accepted(pr[0], k[i]);
+        } else {
+            tokens += qwen4_mtp_expected_accepted(q4_clamp_p(slots[i].neural_p), k[i]);
+            deepest = std::max(deepest, k[i]);
+            ++n_neural;
+        }
+    }
+    return tokens / (qwen4_verify_latency_ms(rows) + q4_batch_draft_ms_per_depth(n_neural) * deepest);
+}
+
+} // namespace
+
+uint32_t qwen4_morph_bypass_depth(uint32_t k_morph, double morph_expected_acc, uint32_t k_neural,
+                                  double neural_p) noexcept {
+    std::array<float, kMaxMtpK>     buf{};
+    armature::cache::DraftSlotInput in{};
+    in.p_chain = q4_morph_probs(k_morph, morph_expected_acc, &buf);
+    if (in.p_chain.empty()) return 0u;
+    in.neural_ema       = static_cast<float>(q4_clamp_p(neural_p));
+    in.neural_max_depth = std::min(k_neural, kMaxMtpK);
+    armature::cache::DraftPlannerConfig cfg{};
+    cfg.neural_draft_ms_per_depth = kQ4MtpDraftPerStepMs;
+    cfg.bypass_margin             = kQ4MorphBypassMargin;
+    cfg.max_total_rows            = kMaxMtpK + 1u;
+    cfg.max_per_slot_depth        = kMaxMtpK;
+    const auto d = armature::cache::choose_draft_source_and_depth(in, q4_verify_curve(), cfg);
+    return d.source == armature::cache::DraftSource::TrainFree ? std::min(d.depth, k_morph) : 0u;
+}
+
+BatchMtpDepthPlan qwen4_plan_batch_mtp_depths(const BatchMtpSlotInput* slots, uint32_t n_slots,
+                                              uint32_t batch_bucket) noexcept {
+    BatchMtpDepthPlan out{};
+    if (slots == nullptr || n_slots < 2u || n_slots > kBatchMtpV2MaxSlots || batch_bucket < n_slots) return out;
+
+    std::array<std::array<float, kMaxMtpK>, kBatchMtpV2MaxSlots>     bufs{};
+    std::array<armature::cache::DraftSlotInput, kBatchMtpV2MaxSlots> in{};
+    uint32_t n_neural = 0u;
+    for (uint32_t i = 0u; i < n_slots; ++i) {
+        const BatchMtpSlotInput& s = slots[i];
+        const auto pr          = q4_morph_probs(s.morph_k, s.morph_expected_acc, &bufs[i]);
+        in[i].p_chain          = pr.first(std::min<size_t>(pr.size(), s.cap));
+        in[i].neural_ema       = static_cast<float>(q4_clamp_p(s.neural_p));
+        in[i].neural_max_depth = std::min(s.cap, kBatchMtpV2MaxK);
+        if (in[i].neural_ema > 0.0f && in[i].neural_max_depth > 0u) ++n_neural;
+    }
+    armature::cache::DraftPlannerConfig cfg{};
+    cfg.neural_draft_ms_per_depth = q4_batch_draft_ms_per_depth(n_neural);
+    cfg.bypass_margin             = kQ4MorphBypassMargin;
+    cfg.max_total_rows            = 16u; // == kBatchMtpMaxTotalRows (qwen4_batch_decode.hpp)
+    cfg.max_per_slot_depth        = kMaxMtpK;
+    const auto plan = armature::cache::plan_batched_draft_depths(
+        std::span<const armature::cache::DraftSlotInput>(in.data(), n_slots), q4_verify_curve(), cfg);
+    if (plan.slots.size() != n_slots) return out;
+    for (uint32_t i = 0u; i < n_slots; ++i) {
+        out.k[i]          = std::min(plan.slots[i].depth, slots[i].cap);
+        out.from_morph[i] = plan.slots[i].source == armature::cache::DraftSource::TrainFree && out.k[i] > 0u;
+    }
+
+    if (n_slots >= 3u) {
+        constexpr uint32_t kPalette[2][2] = {{0u, 2u}, {1u, 3u}};
+        uint32_t best_k[kBatchMtpV2MaxSlots]{};
+        double   best = -1.0;
+        for (const auto& pal : kPalette) {
+            // A slot without room for the low depth would mix the palettes and break the 31-pattern bound.
+            bool fits = true;
+            for (uint32_t i = 0u; i < n_slots; ++i) fits = fits && (out.from_morph[i] || slots[i].cap >= pal[0]);
+            if (!fits) continue;
+            uint32_t k[kBatchMtpV2MaxSlots]{};
+            uint32_t rows = 0u;
+            for (uint32_t i = 0u; i < n_slots; ++i) {
+                if (out.from_morph[i]) {
+                    k[i] = out.k[i];
+                } else {
+                    const uint32_t cap = std::min(slots[i].cap, kBatchMtpV2MaxK);
+                    k[i] = (out.k[i] >= pal[1] && cap >= pal[1]) || (out.k[i] + 1u == pal[1] && out.k[i] > pal[0] &&
+                                                                    cap >= pal[1])
+                               ? pal[1]
+                               : pal[0];
+                }
+                rows += 1u + k[i];
+            }
+            if (rows > cfg.max_total_rows) continue;
+            const double sc = q4_batch_score(slots, n_slots, k, out.from_morph);
+            if (sc > best) {
+                best = sc;
+                std::copy(k, k + n_slots, best_k);
+            }
+        }
+        // A long MorphSpec chain can leave no row budget for either palette: keep the planner's own depths then.
+        if (best >= 0.0) std::copy(best_k, best_k + n_slots, out.k);
+    }
+
+    uint32_t drafts = 0u;
+    for (uint32_t i = 0u; i < n_slots; ++i) drafts += out.k[i];
+    const double decode_tps = static_cast<double>(n_slots) / qwen4_verify_latency_ms(batch_bucket);
+    out.use = drafts > 0u && q4_batch_score(slots, n_slots, out.k, out.from_morph) > decode_tps;
+    return out;
+}
+
+BatchMtpDepthPlan qwen4_probe_batch_mtp_depths(const BatchMtpSlotInput* slots, uint32_t n_slots) noexcept {
+    BatchMtpDepthPlan out{};
+    if (slots == nullptr || n_slots < 2u || n_slots > kBatchMtpV2MaxSlots) return out;
+    // n >= 3 stays inside the planner's depth palettes: all ones, or {0, 2} when a slot has no room for a draft.
+    bool all_ones = true;
+    for (uint32_t i = 0u; i < n_slots; ++i) all_ones = all_ones && slots[i].cap > 0u;
+    for (uint32_t i = 0u; i < n_slots; ++i) {
+        out.k[i] = (all_ones || n_slots == 2u) ? std::min(slots[i].cap, 1u) : (slots[i].cap >= 2u ? 2u : 0u);
+        out.use  = out.use || out.k[i] > 0u;
+    }
+    return out;
 }
 
 } // namespace stator::qwen4

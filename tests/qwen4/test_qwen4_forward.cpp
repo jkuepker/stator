@@ -31,6 +31,8 @@
 #include "models/qwen4/qwen4_constants.hpp"
 #include "models/qwen4/qwen4_cuda_graph.hpp"
 #include "models/qwen4/qwen4_graph.hpp"
+#include "models/qwen4/qwen4_mtp_opt.hpp"
+#include "models/qwen4/qwen4_snap_offload.hpp"
 #include "models/qwen4/qwen4_state_codec.hpp"
 
 #include "format/bundle_mmap.hpp" // peek_bundle_info (the family test target links stator_model_qwen4, not stator_models)
@@ -1010,6 +1012,27 @@ bool run_request(Engine& eng, const std::vector<int32_t>& prompt, const Sampling
     return ok;
 }
 
+// Sets an environment variable for a scope (the Round 2 rollback flags are latched in Qwen4Engine::create()).
+class ScopedEnv {
+public:
+    ScopedEnv(const char* name, const char* value) : name_(name) {
+        if (const char* p = std::getenv(name)) { had_ = true; prev_ = p; }
+        if (value != nullptr) setenv(name, value, 1);
+        else unsetenv(name);
+    }
+    ~ScopedEnv() {
+        if (had_) setenv(name_, prev_.c_str(), 1);
+        else unsetenv(name_);
+    }
+    ScopedEnv(const ScopedEnv&)            = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+private:
+    const char* name_;
+    bool        had_ = false;
+    std::string prev_;
+};
+
 // ---------------------------------------------------------------------------------------------------------
 // 7. G1 speculative decoding
 // ---------------------------------------------------------------------------------------------------------
@@ -1074,7 +1097,8 @@ void test_g1_spec(const fs::path& fx) {
         std::printf("  [T=0.9 seeded] %zu tokens, repeat identical: %s\n", a.toks.size(), a.toks == b.toks ? "yes" : "NO");
         CHECK(a.fr == FinishReason::Length && a.toks.size() == 32 && range && a.toks == b.toks);
     }
-    // Round 1: c = 2..4 concurrent greedy BatchMtp parity (0-bit identical to c = 1 spec=off).
+    // Rounds 1 + 2: c = 2..4 concurrent greedy BatchMtp parity (0-bit identical to c = 1 spec=off), with the Round 2
+    // path (cursor-free graphs, batched draft forward) on and rolled back.
     // Slot 2 uses a repeated pattern to exercise mixed MorphSpec + catch-up + neural MTP phase ordering on GPU.
     {
         const uint32_t plens[4] = {33u, 48u, 65u, 130u};
@@ -1098,30 +1122,57 @@ void test_g1_spec(const fs::path& fx) {
             CHECK(c.fr == FinishReason::Length && c.toks.size() == 24);
             solo[i] = std::move(c.toks);
         }
-        for (uint32_t B : {2u, 3u, 4u}) {
-            qwen4_r1_reset_counters();
-            std::vector<std::unique_ptr<Collector>> cols(B);
-            for (uint32_t i = 0; i < B; ++i) {
-                cols[i] = std::make_unique<Collector>();
-                GenerationRequest req;
-                req.request_id    = 200u + B * 10u + i;
-                req.prompt_tokens = prompts[i];
-                req.sampling      = g;
-                CHECK_OK(on->submit(std::move(req), cols[i]->cb()));
+        const auto check_parity = [&](Qwen4Engine& eng, const char* tag) -> uint64_t {
+            uint64_t batch_drafts = 0;
+            for (uint32_t B : {2u, 3u, 4u}) {
+                qwen4_r1_reset_counters();
+                std::vector<std::unique_ptr<Collector>> cols(B);
+                for (uint32_t i = 0; i < B; ++i) {
+                    cols[i] = std::make_unique<Collector>();
+                    GenerationRequest req;
+                    req.request_id    = 200u + B * 10u + i;
+                    req.prompt_tokens = prompts[i];
+                    req.sampling      = g;
+                    CHECK_OK(eng.submit(std::move(req), cols[i]->cb()));
+                }
+                bool     all_eq   = true;
+                uint64_t tot_prop = 0;
+                for (uint32_t i = 0; i < B; ++i) {
+                    CHECK(cols[i]->wait());
+                    CHECK(cols[i]->fr == FinishReason::Length);
+                    all_eq = all_eq && (cols[i]->toks == solo[i]);
+                    tot_prop += cols[i]->metrics.spec_proposed;
+                }
+                const uint64_t bmtp_steps = qwen4_r1_batch_mtp_steps();
+                std::printf("  [%s c=%u BatchMtp T=0 parity] all_exact=%s bmtp_steps=%llu total_proposed=%llu\n",
+                            tag, B, all_eq ? "yes" : "NO", static_cast<unsigned long long>(bmtp_steps),
+                            static_cast<unsigned long long>(tot_prop));
+                CHECK(all_eq && bmtp_steps > 0 && tot_prop > 0);
+                batch_drafts += qwen4_r2_batch_drafts();
             }
-            bool     all_eq   = true;
-            uint64_t tot_prop = 0;
-            for (uint32_t i = 0; i < B; ++i) {
-                CHECK(cols[i]->wait());
-                CHECK(cols[i]->fr == FinishReason::Length);
-                all_eq = all_eq && (cols[i]->toks == solo[i]);
-                tot_prop += cols[i]->metrics.spec_proposed;
+            return batch_drafts;
+        };
+        {
+            ScopedEnv                    v2_on(kBatchMtpV2DisableEnv, nullptr);
+            std::unique_ptr<Qwen4Engine> eng;
+            CHECK_OK(open_engine(make_cfg(fx / "tiny.stator", 64, false, {}, SpecMode::Mtp), &eng));
+            if (eng) {
+                CHECK_OK(eng->start());
+                const uint64_t n = check_parity(*eng, "R2");
+                std::printf("  [R2 BatchMtp] batched draft forwards: %llu\n", static_cast<unsigned long long>(n));
+                CHECK(n > 0);
+                eng->stop();
             }
-            const uint64_t bmtp_steps = qwen4_r1_batch_mtp_steps();
-            std::printf("  [R1 c=%u BatchMtp T=0 parity] all_exact=%s bmtp_steps=%llu total_proposed=%llu\n",
-                        B, all_eq ? "yes" : "NO", static_cast<unsigned long long>(bmtp_steps),
-                        static_cast<unsigned long long>(tot_prop));
-            CHECK(all_eq && bmtp_steps > 0 && tot_prop > 0);
+        }
+        {
+            ScopedEnv                    v2_off(kBatchMtpV2DisableEnv, "1");
+            std::unique_ptr<Qwen4Engine> eng;
+            CHECK_OK(open_engine(make_cfg(fx / "tiny.stator", 64, false, {}, SpecMode::Mtp), &eng));
+            if (eng) {
+                CHECK_OK(eng->start());
+                CHECK(check_parity(*eng, "R2 rollback") == 0);
+                eng->stop();
+            }
         }
     }
     on->stop();
@@ -1178,6 +1229,53 @@ void test_g1_spec(const fs::path& fx) {
             }
             sp_on->stop();
             sp_off->stop();
+        }
+        // Round 2 snapshot offload, on and rolled back: a request that shares a prefix with one that is STILL decoding
+        // resumes from its snapshot, a burst reuses every slot (none leaks behind the background job), and stop() drains.
+        for (const bool offload : {true, false}) {
+            ScopedEnv                    env(kSnapOffloadDisableEnv, offload ? nullptr : "1");
+            std::unique_ptr<Qwen4Engine> ref, eng;
+            CHECK_OK(open_engine(make_cfg(fx / "tiny.stator", 256, false), &ref));
+            CHECK_OK(open_engine(make_cfg(fx / "tiny.stator", 256, true, {}, SpecMode::Mtp), &eng));
+            if (!ref || !eng) continue;
+            CHECK_OK(ref->start());
+            CHECK_OK(eng->start());
+            SamplingParams g;
+            g.temperature = 0.0f;
+            g.max_tokens  = 64;
+            g.ignore_eos  = true;
+            const auto pa = make_ids(129u, 6129u, eng->config().eos_id, {});
+            auto       pb = pa;
+            pb.push_back(21);
+            pb.push_back(22);
+            Collector ra, rb, a, b;
+            run_request(*ref, pa, g, 801, &ra);
+            run_request(*ref, pb, g, 802, &rb);
+            GenerationRequest qa, qb;
+            qa.request_id = 803; qa.prompt_tokens = pa; qa.sampling = g;
+            qb.request_id = 804; qb.prompt_tokens = pb; qb.sampling = g;
+            CHECK_OK(eng->submit(std::move(qa), a.cb()));
+            CHECK_OK(eng->submit(std::move(qb), b.cb()));
+            CHECK(a.wait() && b.wait());
+            std::printf("  [R2 snapshot offload=%d] a_eq=%s b_eq=%s b_cached=%u (expect 128)\n", offload ? 1 : 0,
+                        a.toks == ra.toks ? "yes" : "NO", b.toks == rb.toks ? "yes" : "NO", b.metrics.cached_tokens);
+            CHECK(a.toks == ra.toks && b.toks == rb.toks && b.metrics.cached_tokens == 128u);
+
+            g.max_tokens = 3;
+            std::vector<std::unique_ptr<Collector>> burst;
+            for (uint32_t i = 0; i < 16u; ++i) {
+                burst.push_back(std::make_unique<Collector>());
+                GenerationRequest q;
+                q.request_id    = 900u + i;
+                q.prompt_tokens = make_ids(70u + 13u * i, 7000u + i, eng->config().eos_id, {});
+                q.sampling      = g;
+                CHECK_OK(eng->submit(std::move(q), burst.back()->cb()));
+            }
+            bool all_done = true;
+            for (const auto& c : burst) all_done = c->wait() && c->fr == FinishReason::Length && all_done;
+            CHECK(all_done);
+            eng->stop();
+            ref->stop();
         }
         // Logit-level cold vs warm resume check on single-pass mid-snap (P = 129, prefill_chunk = 256, exact TC off).
         const char* prev_tc = std::getenv("STATOR_NO_V02_TC_PREFILL");

@@ -95,13 +95,15 @@ __global__ void qw4_ple_gate(const uint16_t* kn, const uint16_t* qn, const uint1
 // qw4_ple_conv. X is updated in place (each thread owns its own element). ring_out must not alias ring_in.
 // Grid (ceil(C / 256), R) x 256.
 // ---------------------------------------------------------------------------------------------------------------
-__global__ void qw4_ple_conv(const uint16_t* gn, const uint16_t* ring_in, const uint16_t* w, const uint16_t* gv, uint16_t* hx, uint16_t* ple_out, uint16_t* ring_out, Qw4PleConvParams p) {
+__global__ void qw4_ple_conv(const uint16_t* gn, const uint16_t* ring_in, const uint16_t* w, const uint16_t* gv, uint16_t* hx, uint16_t* ple_out, uint16_t* ring_out, Qw4PleConvParams p,
+                             const uint32_t* cur_flags, uint32_t cur_mask) {
     const uint32_t ch = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t r  = blockIdx.y;
     const uint32_t C  = p.channels;
     if (ch >= C || r >= p.rows) {
         return;
     }
+    qw4_cursor_select(cur_flags, cur_mask, ring_in, ring_out);
     float acc = 0.0f;
 #pragma unroll
     for (uint32_t j = 0u; j < 4u; ++j) {
@@ -151,9 +153,9 @@ cudaError_t launch_ple_gate(cudaStream_t s, const Qw4PleGateParams& p, const uin
 
 cudaError_t launch_ple_conv(cudaStream_t s, const Qw4PleConvParams& p, const uint16_t* gn, const uint16_t* ring_in,
                             const uint16_t* w, const uint16_t* gv, uint16_t* x, uint16_t* ple_out,
-                            uint16_t* ring_out) {
+                            uint16_t* ring_out, const uint32_t* cur_flags, uint32_t cur_mask) {
     qw4_ple_conv<<<dim3(qw4_ceil_div(p.channels, 256u), p.rows), dim3(256), 0, s>>>(gn, ring_in, w, gv, x, ple_out,
-                                                                                  ring_out, p);
+                                                                                  ring_out, p, cur_flags, cur_mask);
     return cudaGetLastError();
 }
 

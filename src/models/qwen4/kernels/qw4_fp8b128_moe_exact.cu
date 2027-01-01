@@ -256,7 +256,9 @@ __global__ void qw4_moe_union(const int32_t* ids, int32_t* union_ids, uint32_t* 
     if (threadIdx.x != 0u || blockIdx.x != 0u) {
         return;
     }
-    uint32_t bits[32];
+    // SMEM, not a register array: the word index below is a runtime value, which would otherwise demote the bitmap to a
+    // 128-byte local stack frame. Only thread 0 of block 0 touches it, so no barrier is needed.
+    __shared__ uint32_t bits[32];
 #pragma unroll
     for (uint32_t i = 0u; i < 32u; ++i) {
         bits[i] = 0u;

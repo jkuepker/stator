@@ -990,6 +990,10 @@ struct GdnConvArgs {
     bool       write_tape     = false;
     uint32_t   tape_row_bytes = 0;
     uint32_t   tape_mixed_off = 0;
+    // Round 2 cursor-free capture: when cursor_flags != nullptr (device uint32, e.g. &Qw4StepCtrl::flags) the kernel
+    // swaps state_in <-> state_out iff (*cursor_flags & cursor_mask) != 0, so one captured graph serves both halves.
+    const uint32_t* cursor_flags = nullptr;
+    uint32_t        cursor_mask  = 0;
 };
 
 struct RingCommitArgs {
@@ -1027,6 +1031,10 @@ struct GdnRecurrentArgs {
     bool       write_out      = true;
     bool       write_tape     = false;
     uint32_t   tape_row_bytes = 0;  // 0 => gdn_tape_row_bytes(hk, hv)
+    // Round 2 cursor-free capture: when cursor_flags != nullptr (device uint32, e.g. &Qw4StepCtrl::flags) the kernel
+    // swaps state_in <-> state_out iff (*cursor_flags & cursor_mask) != 0, so one captured graph serves both halves.
+    const uint32_t* cursor_flags = nullptr;
+    uint32_t        cursor_mask  = 0;
 };
 
 struct GdnReplayArgs {
@@ -1183,6 +1191,10 @@ struct PleConvArgs {
     uint32_t   x_stride   = 0;
     bool       write_ple  = false;
     uint32_t   ple_stride = 0;
+    // Round 2 cursor-free capture: when cursor_flags != nullptr (device uint32, e.g. &Qw4StepCtrl::flags) the kernel
+    // swaps ring_in <-> ring_out iff (*cursor_flags & cursor_mask) != 0, so one captured graph serves both halves.
+    const uint32_t* cursor_flags = nullptr;
+    uint32_t        cursor_mask  = 0;
 };
 
 // Full PLE block (contract §5.5) for <= 8 rows: X <- rA(X + PLE(X, E)).

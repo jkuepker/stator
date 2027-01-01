@@ -436,6 +436,26 @@ inline BatchMtpGraphDesc make_batch_mtp_graph_desc(const BatchMtpLayout& lay, ui
     return d;
 }
 
+// Round 2 (rollback STATOR_NO_Q4_R2_BATCH_MTP_V2=1): the ping-pong cursors live in Qw4StepCtrl::flags, so the key is only
+// (live slot set, rows per slot, flags) and a cursor flip never captures a new graph.
+inline constexpr uint8_t kBatchMtpGraphFlagCursorFree = 1u << 7;
+inline BatchMtpGraphDesc make_batch_mtp_graph_desc_v2(const BatchMtpLayout& lay, uint8_t flags) noexcept {
+    BatchMtpGraphDesc d = make_batch_mtp_graph_desc(lay, static_cast<uint8_t>(flags | kBatchMtpGraphFlagCursorFree));
+    for (uint8_t& c : d.cur_bits) c = 0u;
+    return d;
+}
+
+// Row order of the batched MTP draft forward over the neural slots of a layout: deepest first (ties by batch slot), so
+// the slots still drafting at depth j are always the row prefix [0, rows_at[j]).
+struct BatchMtpDraftRows {
+    uint32_t n     = 0;                          // neural slots
+    uint32_t k_max = 0;
+    uint32_t slot[kBatchMtpMaxSlots]{};          // batch slot of draft row i
+    uint32_t k[kBatchMtpMaxSlots]{};             // its depth, non-increasing
+    uint32_t rows_at[kMaxTokensPerStep]{};       // rows active at depth j < k_max
+};
+BatchMtpDraftRows plan_batch_mtp_draft_rows(uint32_t n_slots, const uint32_t* k_draft, const bool* used_morph) noexcept;
+
 // True bounded cap-32 LRU table for BatchMtp CUDA graphs (opaque `void*` exec handles so this header stays
 // pure C++20 without <cuda_runtime.h>). When full, evicts the least-recently-used entry and returns its
 // previous `exec` handle for destruction by the caller.
@@ -512,6 +532,11 @@ void     qwen4_r1_reset_counters() noexcept;
 void     qwen4_r1_note_batch_mtp_step() noexcept;
 void     qwen4_r1_note_single_pass_mid_snap() noexcept;
 uint64_t qwen4_r1_batch_mtp_steps() noexcept;
+// Round 2 (reset by qwen4_r1_reset_counters too): batched B-row draft forwards and payoff-gate probes executed.
+void     qwen4_r2_note_batch_draft() noexcept;
+void     qwen4_r2_note_batch_probe() noexcept;
+uint64_t qwen4_r2_batch_drafts() noexcept;
+uint64_t qwen4_r2_batch_probes() noexcept;
 uint64_t qwen4_r1_single_pass_mid_snaps() noexcept;
 
 } // namespace stator::qwen4

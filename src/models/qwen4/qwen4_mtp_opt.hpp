@@ -895,4 +895,96 @@ inline BatchMtpPayoffDecision qwen4_evaluate_batch_mtp_payoff(const BatchMtpSlot
     return d;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Round 2 draft planning on armature's cost model (definitions in qwen4_mtp_opt.cpp).
+//
+// Probabilities: AdaptiveK3Tracker / AdaptiveConfKTracker::p_ema_q16() is ALREADY the per-position conditional
+// acceptance P(d_j accepted | d_1..d_{j-1} accepted) that DraftSlotInput::neural_ema wants. It must NOT go through
+// neural_step_prob_from_acceptance_rate (that converts accepted / proposed rates and would inflate it). A MorphSpec
+// chain only reports E[accepted], so there the conversion is the exact inverse.
+// ---------------------------------------------------------------------------------------------------------------
+inline constexpr const char* kMorphGateV2DisableEnv  = "STATOR_NO_Q4_R2_MORPH_GATE";
+inline constexpr const char* kBatchMtpV2DisableEnv   = "STATOR_NO_Q4_R2_BATCH_MTP_V2";
+inline constexpr uint32_t    kBatchMtpV2MaxSlots     = 4u;
+inline constexpr uint32_t    kBatchMtpV2MaxK         = 3u; // neural depth per slot
+inline constexpr uint32_t    kBatchMtpProbeInterval  = 16u;
+inline constexpr uint32_t    kBatchMtpProbeFollowUp  = 4u; // after a probe that accepted at least half its drafts
+
+// c = 1: depth (<= k_morph) of the MorphSpec chain to run instead of neural MTP, or 0 to keep neural.
+uint32_t qwen4_morph_bypass_depth(uint32_t k_morph, double morph_expected_acc, uint32_t k_neural,
+                                  double neural_p) noexcept;
+
+// Skips the MorphSpec query for kSkipSteps steps after kDeclines consecutive declines.
+class MorphQueryCooldown {
+public:
+    static constexpr uint32_t kDeclines  = 2u;
+    static constexpr uint32_t kSkipSteps = 4u;
+
+    void reset() noexcept { declines_ = skip_ = 0u; }
+    // Call once per step; false => skip the query (consumes one cooldown step).
+    bool should_query() noexcept {
+        if (skip_ == 0u) return true;
+        --skip_;
+        return false;
+    }
+    void observe(bool used) noexcept {
+        if (used) {
+            declines_ = 0u;
+        } else if (++declines_ >= kDeclines) {
+            declines_ = 0u;
+            skip_     = kSkipSteps;
+        }
+    }
+
+private:
+    uint32_t declines_ = 0u;
+    uint32_t skip_     = 0u;
+};
+
+// Bounded payoff decline: a declining planner is overridden by a shallow probe at least every kBatchMtpProbeInterval
+// steps, so the acceptance EMAs keep receiving observations and batched MTP can always come back.
+class BatchMtpProbeGate {
+public:
+    void reset() noexcept { *this = BatchMtpProbeGate{}; }
+    // One planner decision. Returns true when this step must run as a probe although the planner declined.
+    bool decide(bool planner_accepts) noexcept {
+        if (planner_accepts) {
+            declines_ = 0u;
+            interval_ = kBatchMtpProbeInterval;
+            return false;
+        }
+        if (++declines_ < interval_) return false;
+        declines_ = 0u;
+        return true;
+    }
+    void observe_probe(uint32_t accepted, uint32_t proposed) noexcept {
+        interval_ = (proposed > 0u && 2u * accepted >= proposed) ? kBatchMtpProbeFollowUp : kBatchMtpProbeInterval;
+    }
+
+private:
+    uint32_t declines_ = 0u;
+    uint32_t interval_ = kBatchMtpProbeInterval;
+};
+
+struct BatchMtpSlotInput {
+    uint32_t cap                = 0;   // most drafts this slot may run (token budget / context room)
+    double   neural_p           = 0.0; // per-position conditional acceptance
+    uint32_t morph_k            = 0;   // MorphSpec chain length, 0 = none
+    double   morph_expected_acc = 0.0;
+};
+
+struct BatchMtpDepthPlan {
+    bool     use = false; // false => plain decode_batch is at least as fast
+    uint32_t k[kBatchMtpV2MaxSlots]{};
+    bool     from_morph[kBatchMtpV2MaxSlots]{};
+};
+
+// Per-slot draft source and depth for n = 2..4 slots (armature::cache::plan_batched_draft_depths on the GB10 verify
+// curve). For n >= 3 the neural depths are then snapped to one of two palettes, {0, 2} or {1, 3}, whichever scores
+// higher: at most 15 + 16 = 31 row patterns per slot set, so the cap-32 graph cache holds all of them.
+BatchMtpDepthPlan qwen4_plan_batch_mtp_depths(const BatchMtpSlotInput* slots, uint32_t n_slots,
+                                              uint32_t batch_bucket) noexcept;
+// Probe plan: one neural draft per slot (n >= 3 with a slot out of budget: two for the others, see the palettes).
+BatchMtpDepthPlan qwen4_probe_batch_mtp_depths(const BatchMtpSlotInput* slots, uint32_t n_slots) noexcept;
+
 } // namespace stator::qwen4

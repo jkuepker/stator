@@ -321,6 +321,10 @@ struct GdnRecurrentNormArgs {
     bool       write_raw_out  = false; // false => skip sc.gout DRAM write completely
     bool       write_tape     = false;
     uint32_t   tape_row_bytes = 0;     // 0 => gdn_tape_row_bytes(hk, hv)
+    // Round 2 cursor-free capture: when cursor_flags != nullptr (device uint32, e.g. &Qw4StepCtrl::flags) the kernel
+    // swaps state_in <-> state_out iff (*cursor_flags & cursor_mask) != 0, so one captured graph serves both halves.
+    const uint32_t* cursor_flags = nullptr;
+    uint32_t        cursor_mask  = 0;
 };
 
 bool gdn_recurrent_norm_v21(CudaStream& s, const GdnRecurrentNormArgs& a, Status* err = nullptr);

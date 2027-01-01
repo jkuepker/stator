@@ -283,6 +283,25 @@ BatchMtpDraftPlan plan_batch_mtp_draft_phases(uint32_t n_slots, const uint32_t* 
     return plan;
 }
 
+BatchMtpDraftRows plan_batch_mtp_draft_rows(uint32_t n_slots, const uint32_t* k_draft,
+                                            const bool* used_morph) noexcept {
+    BatchMtpDraftRows d{};
+    if (k_draft == nullptr || used_morph == nullptr || n_slots > kBatchMtpMaxSlots) return d;
+    for (uint32_t k = kMaxTokensPerStep - 1u; k > 0u; --k) {
+        for (uint32_t s = 0u; s < n_slots; ++s) {
+            if (used_morph[s] || k_draft[s] != k) continue;
+            d.slot[d.n] = s;
+            d.k[d.n]    = k;
+            ++d.n;
+        }
+    }
+    d.k_max = d.n > 0u ? d.k[0] : 0u;
+    for (uint32_t j = 0u; j < d.k_max; ++j) {
+        while (d.rows_at[j] < d.n && d.k[d.rows_at[j]] > j) ++d.rows_at[j];
+    }
+    return d;
+}
+
 BatchMtpGraphCache::Lookup BatchMtpGraphCache::lookup_or_reserve(const BatchMtpGraphDesc& desc, uint32_t* out_slot,
                                                                  void** out_evicted_exec) noexcept {
     if (out_evicted_exec != nullptr) *out_evicted_exec = nullptr;
@@ -500,12 +519,20 @@ Status Qwen4BatchMtpRunner::run_step(CudaStream& stream, const BatchMtpGraphDesc
 namespace {
 std::atomic<uint64_t> g_r1_batch_mtp_steps{0};
 std::atomic<uint64_t> g_r1_single_pass_mid_snaps{0};
+std::atomic<uint64_t> g_r2_batch_drafts{0};
+std::atomic<uint64_t> g_r2_batch_probes{0};
 } // namespace
 
 void qwen4_r1_reset_counters() noexcept {
     g_r1_batch_mtp_steps.store(0u, std::memory_order_relaxed);
     g_r1_single_pass_mid_snaps.store(0u, std::memory_order_relaxed);
+    g_r2_batch_drafts.store(0u, std::memory_order_relaxed);
+    g_r2_batch_probes.store(0u, std::memory_order_relaxed);
 }
+void     qwen4_r2_note_batch_draft() noexcept { g_r2_batch_drafts.fetch_add(1u, std::memory_order_relaxed); }
+void     qwen4_r2_note_batch_probe() noexcept { g_r2_batch_probes.fetch_add(1u, std::memory_order_relaxed); }
+uint64_t qwen4_r2_batch_drafts() noexcept { return g_r2_batch_drafts.load(std::memory_order_relaxed); }
+uint64_t qwen4_r2_batch_probes() noexcept { return g_r2_batch_probes.load(std::memory_order_relaxed); }
 void qwen4_r1_note_batch_mtp_step() noexcept { g_r1_batch_mtp_steps.fetch_add(1u, std::memory_order_relaxed); }
 void qwen4_r1_note_single_pass_mid_snap() noexcept {
     g_r1_single_pass_mid_snaps.fetch_add(1u, std::memory_order_relaxed);
