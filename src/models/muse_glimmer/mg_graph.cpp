@@ -166,6 +166,7 @@
 #include "mg_dflash.hpp"
 #include "mg_kv_state.hpp"
 #include "mg_tree_spec.hpp"
+#include "mg_w12_helpers.hpp"
 #include "mg_weights.hpp"
 
 #include "format/hash.hpp"
@@ -228,6 +229,10 @@ namespace kn = ::stator::muse_glimmer::kernels;
 using Clock = std::chrono::steady_clock;
 
 double ms_since(Clock::time_point t0) { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); }
+
+int64_t now_ns() noexcept {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+}
 
 bool env_flag(const char* name) noexcept {
     const char* v = std::getenv(name);
@@ -296,6 +301,20 @@ inline constexpr const char* kMgNoG12PrefillQkvgEnv   = "STATOR_NO_MG_G12_PREFIL
 inline constexpr const char* kMgG12PrefillGateUpEnv   = "STATOR_MG_G12_PREFILL_GATE_UP";
 inline constexpr const char* kMgNoG12PrefillGateUpEnv = "STATOR_NO_MG_G12_PREFILL_GATE_UP";
 inline constexpr const char* kMgG12PrefillChunkEnv    = "STATOR_MG_G12_PREFILL_CHUNK";
+// Wave 12 opt-in & kill-switch flags (latched once in create(); kill switches win; all default OFF):
+//   STATOR_MG_W12_BATCH_TREE=1           : cross-slot batched tree verify for c >= 2 (tp == 1, T == 0, DFlash)
+//   STATOR_MG_W12_PREFILL_FIRST_TOK=1    : prefill all P rows & emit token 0 straight from prefill
+//   STATOR_MG_W12_FUSED_GATE_UP_BM128=1  : BM128 split-col fused gate_up_swiglu MXF4 prefill kernel
+inline constexpr const char* kMgW12BatchTreeEnv          = "STATOR_MG_W12_BATCH_TREE";
+inline constexpr const char* kMgNoW12BatchTreeEnv        = "STATOR_NO_MG_W12_BATCH_TREE";
+inline constexpr const char* kMgW12PrefillFirstTokEnv    = "STATOR_MG_W12_PREFILL_FIRST_TOK";
+inline constexpr const char* kMgNoW12PrefillFirstTokEnv  = "STATOR_NO_MG_W12_PREFILL_FIRST_TOK";
+inline constexpr const char* kMgW12FusedGateUpBm128Env   = "STATOR_MG_W12_FUSED_GATE_UP_BM128";
+inline constexpr const char* kMgNoW12FusedGateUpBm128Env = "STATOR_NO_MG_W12_FUSED_GATE_UP_BM128";
+inline constexpr uint32_t    kBatchTreeStepVerify        = 8;  // GraphKey::step_kind of cross-slot batched tree verify
+inline constexpr uint32_t    kBatchTreeStepCommit        = 9;  // ... of cross-slot batched tree KV commit
+static_assert(kBatchTreeStepVerify > kMgDfStepIngest && kBatchTreeStepCommit > kBatchTreeStepVerify,
+              "batch tree GraphKey::step_kind must not collide with 0..7");
 static_assert(kTreeRows <= kn::kMgVerifyMxf4MaxRows, "the W4A4 verify GEMMs cover a 64-row tree pass");
 static_assert(kTreeRows == 4u * kRows && kTreeRows == kn::kMgW4fPassRows, "tree pass = ONE kM64 quad-m16 W4A16 pass");
 static_assert(kMgDfMaxTreeNodes <= kTreeRows, "the drafter's smart tree fits the tree verify rows");
@@ -323,6 +342,20 @@ inline constexpr uint32_t kTreePinSlots  = 8u;
 inline constexpr uint64_t kTreePinStride = (uint64_t(sizeof(TreeIn)) + 63u) & ~uint64_t{63u};
 static_assert(kTreePinStride >= sizeof(TreeIn) && kTreePinStride % 64u == 0u && kTreePinStride % alignof(TreeIn) == 0u,
               "64 B-aligned TreeIn slots");
+
+// Wave 12 cross-slot batched tree metadata block (c >= 2, up to 4 slots, R_total <= 64): ONE async H2D per verify /
+// commit. meta[i] is 8 B-aligned for mg_tree_*_exact / mma; ids[0 .. R_total) is the concatenated embedding input.
+struct BatchTreeIn {
+    MgTreeMetaDev meta[kMgBatchTreeMaxSlots];
+    int32_t       ids[kTreeRows];
+};
+static_assert(std::is_trivially_copyable_v<BatchTreeIn> && alignof(MgTreeMetaDev) >= 8u &&
+                  (sizeof(MgTreeMetaDev) % 8u) == 0u,
+              "BatchTreeIn is a POD with 8 B-aligned MgTreeMetaDev elements");
+inline constexpr uint64_t kBatchTreePinStride = (uint64_t(sizeof(BatchTreeIn)) + 63u) & ~uint64_t{63u};
+static_assert(kBatchTreePinStride >= sizeof(BatchTreeIn) && kBatchTreePinStride % 64u == 0u &&
+                  kBatchTreePinStride % alignof(BatchTreeIn) == 0u,
+              "64 B-aligned BatchTreeIn slots");
 
 enum class Head : uint8_t { None = 0, Greedy = 1, Logits = 2 };
 
@@ -804,6 +837,10 @@ struct MuseGlimmerEngine::Impl {
     bool                w10_rope_rows              = false;  // !STATOR_NO_MG_W10_ROPE_FUSE (same bits either way)
     bool                g12_prefill_attn_gate_fuse = false;  // g12_prefill_attn_fast && !STATOR_NO_MG_G12_PREFILL_ATTN_GATE_FUSE
     bool                g13_adaptive_r16           = false;  // adaptive_tree32 && STATOR_MG_G13_ADAPTIVE_R16 && !NO_
+    // Wave 12 opt-in routing (latched ONCE in create(); cross-checked by tp_check_peer word 9 bits 29..31; default OFF):
+    bool                w12_batch_tree             = false;  // !tp && tree_verify && STATOR_MG_W12_BATCH_TREE && !NO_
+    bool                w12_prefill_first_tok      = false;  // STATOR_MG_W12_PREFILL_FIRST_TOK && !NO_
+    bool                w12_fused_gate_up_bm128    = false;  // mxf4_prefill && STATOR_MG_W12_FUSED_GATE_UP_BM128 && !NO_
     MgAdaptiveBudgetCfg adap_budget_cfg{};                   // STATOR_MG_G13_R16_MS / STATOR_MG_G13_R32_MS (defaults 49/54)
     // Wave G5b routing (latched ONCE in create(); cross-checked by tp_check_peer word 9 bits 23 / 24):
     bool     comb31_v2           = false;  // tree_verify && mg_comb31_v2_latched() (=> MgTreeBuildOptions::comb31_v2)
@@ -815,11 +852,14 @@ struct MuseGlimmerEngine::Impl {
     uint32_t tree_nodes          = kTreeRows;  // tree node budget (STATOR_MG_TREE_NODES, [1, 64]; buffers keep kTreeRows)
     uint32_t xrows               = kRows;  // exact-pass row capacity: kTreeRows with tree_verify, else kRows
     uint32_t tree_pin_slot       = 0u;     // next md.tree ring slot (upload_tree; wraps mod kTreePinSlots)
+    uint32_t batch_tree_pin_slot = 0u;     // next md.batch_tree ring slot (upload_batch_tree; wraps mod kTreePinSlots)
     uint64_t graph_captures = 0, graph_launches = 0;
+    uint64_t batch_tree_steps = 0, batch_tree_slots_total = 0;
+    uint32_t batch_tree_graph_captures = 0;
     // STATOR_MG_PROFILE accumulators (ms; reset after every summary line).
     struct Prof {
-        uint64_t steps = 0, tree_steps = 0, smart_steps = 0, hybrid_steps = 0, chain_steps = 0, tokens = 0, drafts = 0,
-                 accepted = 0;
+        uint64_t steps = 0, tree_steps = 0, batch_tree_steps = 0, smart_steps = 0, hybrid_steps = 0, chain_steps = 0,
+                 tokens = 0, drafts = 0, accepted = 0;
         // Wave G7b: non-chain64 tree steps: sums of tree.n_nodes / tree.k; adaptive32 steps with >= 1 graft node.
         uint64_t tree_nodes_sum = 0, tree_k_sum = 0, graft_steps = 0;
         double   draft = 0.0, verify = 0.0, commit = 0.0, ingest = 0.0;
@@ -846,12 +886,14 @@ struct MuseGlimmerEngine::Impl {
         CudaBuffer spec_k, spec_v;    // DFlash-2 deferred SWA commit: [num_swa][xrows][KDl] BF16 each
         CudaBuffer spec_fk, spec_fv;  // tree verify deferred paged commit: [num_full][kTreeRows = 64][KDl] BF16 each
         CudaBuffer tree;              // TreeIn (tree_verify)
+        CudaBuffer batch_tree;        // BatchTreeIn (w12_batch_tree)
         CudaBuffer lin_tree;          // MgTreeMetaDev: linear causal meta of the exact pass (tree_attn_mma)
     } sc;
     struct Pinned {
         CudaBuffer step, pids, am, logits, sample_out;
-        CudaBuffer tree;      // TreeIn staging ring: kTreePinSlots x kTreePinStride (tree_verify)
-        CudaBuffer lin_tree;  // MgTreeMetaDev staging (tree_attn_mma)
+        CudaBuffer tree;        // TreeIn staging ring: kTreePinSlots x kTreePinStride (tree_verify)
+        CudaBuffer batch_tree;  // BatchTreeIn staging ring: kTreePinSlots x kBatchTreePinStride (w12_batch_tree)
+        CudaBuffer lin_tree;    // MgTreeMetaDev staging (tree_attn_mma)
         CudaBuffer dprobs;  // DFlash-2 Mode B one-hot draft distributions [kMaxTokensPerStep - 1][V] F32
     } md;
     CudaBuffer kv_pool;   // [num_full][K | V][pages_total, pt, Hkv_l, 128] BF16
@@ -869,12 +911,13 @@ struct MuseGlimmerEngine::Impl {
         uint32_t             gen = 0;
         uint64_t             seed = 0;
         RequestMetrics       m;
-        Clock::time_point    t0, t_dec;
+        MgReqTiming          timing;
         bool                 decoding = false;
         uint32_t             prefill_done = 0;
-        uint32_t             prefill_end = 0;  // prompt_len - 1: the last prompt token is the first decode row
+        uint32_t             prefill_end = 0;  // prompt_len - 1 (default) or prompt_len (prefill_first_tok)
         uint32_t             chunk = 0;
         bool                 exact_prefill = false;
+        bool                 prefill_first_tok = false;
         bool                 done = false;
         bool                 cancel_latched = false;
         bool                 events = true;
@@ -997,6 +1040,10 @@ struct MuseGlimmerEngine::Impl {
             MGE_TRY(alloc(uint64_t(mc.num_full_layers) * kTreeRows * KDl * 2u, &sc.spec_fv));
             MGE_TRY(alloc(sizeof(TreeIn), &sc.tree));
             MGE_TRY(alloc_pinned(uint64_t(kTreePinSlots) * kTreePinStride, &md.tree));  // ring (upload_tree)
+        }
+        if (w12_batch_tree) {
+            MGE_TRY(alloc(sizeof(BatchTreeIn), &sc.batch_tree));
+            MGE_TRY(alloc_pinned(uint64_t(kTreePinSlots) * kBatchTreePinStride, &md.batch_tree));
         }
         if (tree_attn_mma) {  // 256 B-aligned device block (>= the 8 B MgTreeMetaDev alignment)
             MGE_TRY(alloc(sizeof(MgTreeMetaDev), &sc.lin_tree));
@@ -1609,7 +1656,14 @@ struct MuseGlimmerEngine::Impl {
                                      r0, n, &am, gate_up_need_x(lw)));
         PAct ad;
         bool gu_fused = false;
-        if (g12_prefill_gate_up && am.q.scratch != nullptr && am.q.layout.k == D) {
+        if (w12_fused_gate_up_bm128 && am.q.scratch != nullptr && am.q.layout.k == D) {
+            const Status gst =
+                kn::mg_nvfp4_prefill_mxf4_gate_up_swiglu_bm128(cs(), am.q, w4(lw.mlp_gate), w4(lw.mlp_up), mgp);
+            if (!unsupported(gst)) {
+                MGE_TRY(gst);
+                gu_fused = true;
+            }
+        } else if (g12_prefill_gate_up && am.q.scratch != nullptr && am.q.layout.k == D) {
             const Status gst = kn::mg_nvfp4_prefill_mxf4_gate_up_swiglu(cs(), am.q, w4(lw.mlp_gate), w4(lw.mlp_up), mgp);
             if (!unsupported(gst)) {
                 MGE_TRY(gst);
@@ -2257,14 +2311,195 @@ struct MuseGlimmerEngine::Impl {
     // path[j] >= j and path[j] > every row < j already written: an ascending in-place copy never reads a row it
     // overwrote (comb64 trees — mg_tree_build_comb64 appends every node after its parent — AND general smart trees).
     Status compact_tree_taps(const int32_t* path, uint32_t n) {
+        return compact_tree_taps_from(0u, path, n);
+    }
+
+    // Same as compact_tree_taps, reading from slice offset `row_off`: src = row_off + path[j] > j for all k > j, and
+    // j < row_stride <= next_slice.row_off, so iterating batches in ascending row_off order never aliases live taps.
+    Status compact_tree_taps_from(uint32_t row_off, const int32_t* path, uint32_t n) {
         if (!taps_on || !sc.taps.valid()) return Status::Ok();
         const uint64_t rb = uint64_t(df_T) * D * 2u;
         for (uint32_t j = 0; j < n; ++j) {
-            const uint32_t src = static_cast<uint32_t>(path[j]);
+            const uint32_t src = row_off + static_cast<uint32_t>(path[j]);
             if (src == j) continue;
             MGE_TRY(stream->copy_d2d_async(sc.taps.view(uint64_t(j) * rb, rb), sc.taps.view(uint64_t(src) * rb, rb), rb));
         }
         return Status::Ok();
+    }
+
+    // =================================================================================================================
+    // Wave 12 Cross-Slot Batched Tree Verify (c >= 2, tp == 1, T == 0, DFlash; STATOR_MG_W12_BATCH_TREE=1)
+    // =================================================================================================================
+    const MgTreeMetaDev* batch_tree_meta(uint32_t bi) const noexcept {
+        return dptr<const MgTreeMetaDev>(sc.batch_tree,
+                                         offsetof(BatchTreeIn, meta) + uint64_t(bi) * sizeof(MgTreeMetaDev));
+    }
+
+    Status upload_batch_tree(const MgBatchTreeLayout& lay, const MgSpecTree* trees, const MgTreeAccept* accs) {
+        static_assert(kTreePinSlots >= 4u, "unsynchronized upload_batch_tree needs >= 4 pinned slots");
+        BatchTreeIn* const bti = reinterpret_cast<BatchTreeIn*>(
+            static_cast<uint8_t*>(md.batch_tree.host_ptr) +
+            uint64_t(batch_tree_pin_slot++ % kTreePinSlots) * kBatchTreePinStride);
+        std::memset(bti, 0, sizeof(BatchTreeIn));
+        for (uint32_t bi = 0u; bi < lay.n_slots; ++bi) {
+            bti->meta[bi] = trees[bi].meta;
+            if (accs != nullptr) {
+                if (accs[bi].n_emit > 0u) {
+                    mg_tree_meta_set_commit(&bti->meta[bi], accs[bi]);
+                } else {
+                    bti->meta[bi].n_commit = 0;
+                }
+            } else {
+                const uint32_t off = lay.slices[bi].row_off;
+                const uint32_t nn  = lay.slices[bi].n_nodes;
+                for (uint32_t r = 0u; r < nn; ++r) bti->ids[off + r] = trees[bi].ids[r];
+            }
+        }
+        return stream->copy_h2d_async(sc.batch_tree.view(0, sizeof(BatchTreeIn)), bti, sizeof(BatchTreeIn));
+    }
+
+    // ONE shared R_total <= 64 trunk pass over B_batch in [2, 4] slots: dense linears / norms / SwiGLU / lm_head stream
+    // weights 1x instead of B_batch x, while per-slot QK-norm/RoPE and tree attention operate on each slot's disjoint
+    // [off_i, off_i + row_stride) slice and KV cache. Every op is rows-exact => bit-identical to solo tree verify.
+    Status enqueue_batch_tree_verify(const MgBatchTreeLayout& lay) {
+        const uint32_t       R      = lay.total_rows;
+        const cudaStream_t   s      = cs();
+        const int32_t*       ids    = dptr<const int32_t>(sc.batch_tree, offsetof(BatchTreeIn, ids));
+        uint16_t*            h      = dptr<uint16_t>(sc.h);
+        uint16_t*            x      = dptr<uint16_t>(sc.x);
+        uint16_t*            q      = dptr<uint16_t>(sc.q);
+        uint16_t*            g      = dptr<uint16_t>(sc.g);
+        uint16_t*            at     = dptr<uint16_t>(sc.attn);
+        uint16_t*            mgp    = dptr<uint16_t>(sc.mg);
+        uint16_t*            mup    = dptr<uint16_t>(sc.mu);
+        void*                o      = dptr<void>(sc.o);
+        float*               part   = dptr<float>(sc.partial);
+        const uint64_t       pbytes = sc.partial.size;
+        const float*         inv    = rope_any ? dptr<const float>(sc.inv_freq) : nullptr;
+        const float          eps    = mc.rms_norm_eps;
+
+        MGE_TRY(kn::mg_embed_nvfp4_exact(s, ids, w4(w->embed), h, R, 0, true, eps));
+        PAct ax;
+        PAct ah{};
+        MGE_TRY(qkvg_act_from_norm(h, w->layers[0].input_norm.dev_ptr<const uint16_t>(), x, R, &ax));
+        for (uint32_t l = 0; l < L; ++l) {
+            const MgLayerWeights& lw   = w->layers[l];
+            const bool            full = mc.is_full(l);
+            const uint32_t        li   = static_cast<uint32_t>(full ? mc.full_index[l] : mc.swa_index[l]);
+            uint16_t* const       k    = full ? spec_fkv(0u, li) : spec_kv(0u, li);
+            uint16_t* const       v    = full ? spec_fkv(1u, li) : spec_kv(1u, li);
+            MGE_TRY(verify_qkvg(ax, lw, q, k, v, g));
+            const bool rope = mc.uses_rope(l);
+            for (uint32_t bi = 0u; bi < lay.n_slots; ++bi) {
+                const MgBatchTreeSlice& sl  = lay.slices[bi];
+                const MgTreeMetaDev*    tm  = batch_tree_meta(bi);
+                uint16_t* const         qi  = q + uint64_t(sl.row_off) * QDl;
+                uint16_t* const         ki  = k + uint64_t(sl.row_off) * KDl;
+                uint16_t* const         vi  = v + uint64_t(sl.row_off) * KDl;
+                uint16_t* const         gi  = g + uint64_t(sl.row_off) * QDl;
+                uint16_t* const         ati = at + uint64_t(sl.row_off) * QDl;
+                MGE_TRY(kn::mg_tree_qk_norm_rope_exact(s, qi, ki, qi, ki, rope ? inv : nullptr, sl.row_stride, Hql,
+                                                       Hkvl, head_dim, tm, rope, mc.qk_scale_factor, 1.0f, eps));
+                bool done = false;
+                if (full) {
+                    if (tree_attn_mma) {
+                        const Status st = kn::mg_full_attn_tree_mma(s, qi, ki, vi, paged(li, sl.slot), ati, part,
+                                                                    pbytes, sl.row_stride, Hql, Hkvl, head_dim, tm,
+                                                                    sm_scale, gi);
+                        if (!unsupported(st)) {
+                            MGE_TRY(st);
+                            done = true;
+                        }
+                    }
+                    if (!done) {
+                        MGE_TRY(kn::mg_full_attn_tree_exact(s, qi, ki, vi, paged(li, sl.slot), ati, part, pbytes,
+                                                            sl.row_stride, Hql, Hkvl, head_dim, tm, sm_scale, gi));
+                    }
+                } else {
+                    const MgSlotState& sst = *slots[sl.slot];
+                    uint16_t* const    kr  = sst.plane(li, 0).dev_ptr<uint16_t>();
+                    uint16_t* const    vr  = sst.plane(li, 1).dev_ptr<uint16_t>();
+                    if (tree_attn_mma) {
+                        const Status mst = kn::mg_swa_attn_tree_mma(s, qi, ki, vi, kr, vr, ati, part, pbytes,
+                                                                    sl.row_stride, Hql, Hkvl, head_dim, cap, win, tm,
+                                                                    sm_scale, gi);
+                        if (!unsupported(mst)) {
+                            MGE_TRY(mst);
+                            done = true;
+                        }
+                    }
+                    if (!done) {
+                        MGE_TRY(kn::mg_swa_attn_tree_exact(s, qi, ki, vi, kr, vr, ati, part, pbytes, sl.row_stride, Hql,
+                                                           Hkvl, head_dim, cap, win, tm, sm_scale, gi));
+                    }
+                }
+            }
+            PAct aa;
+            MGE_TRY(verify_act(at, QDl, R, &aa));
+            MGE_TRY(verify_linear(aa, lw.o, o, odt));
+            PAct am;
+            MGE_TRY(allreduce_o_res_norm(R, lw.post_attn_norm, lw.pre_ff_norm, true, true, &am, gate_up_w4a4_sure(lw),
+                                         use_w4a16_gate_up(R)));
+            MGE_TRY(verify_gate_up(am, lw, mgp, mup));
+            PAct ad;
+            MGE_TRY(verify_act(mgp, Il, R, &ad));
+            MGE_TRY(verify_linear(ad, lw.mlp_down, o, odt));
+            const bool       last      = l + 1u == L;
+            const BufferView next_w    = last ? w->final_norm : w->layers[l + 1u].input_norm;
+            const bool       fuse_head = last && g11_head_quant_fuse;
+            MGE_TRY(allreduce_o_res_norm(R, lw.post_ff_norm, next_w, !last, true,
+                                         last ? (fuse_head ? &ah : nullptr) : &ax,
+                                         last ? (fuse_head && w4a4_sure(w->lm_head))
+                                              : qkvg_w4a4_sure(w->layers[l + 1u]),
+                                         !last && use_w4a16_qkvg(R)));
+            MGE_TRY(tap_hook(l, R));
+        }
+        return enqueue_head_greedy(0, R, g11_head_quant_fuse ? &ah : nullptr);
+    }
+
+    Status enqueue_batch_tree_commit(const MgBatchTreeLayout& lay, const bool* active_mask, cudaStream_t s) {
+        for (uint32_t bi = 0u; bi < lay.n_slots; ++bi) {
+            if (active_mask != nullptr && !active_mask[bi]) continue;
+            const MgBatchTreeSlice& sl = lay.slices[bi];
+            const MgTreeMetaDev*    tm = batch_tree_meta(bi);
+            const MgSlotState&      st = *slots[sl.slot];
+            for (uint32_t l = 0; l < L; ++l) {
+                if (mc.is_full(l)) {
+                    const uint32_t fi = static_cast<uint32_t>(mc.full_index[l]);
+                    MGE_TRY(kn::mg_tree_kv_commit_paged_exact(s, spec_fkv(0u, fi) + uint64_t(sl.row_off) * KDl,
+                                                              spec_fkv(1u, fi) + uint64_t(sl.row_off) * KDl,
+                                                              paged(fi, sl.slot), sl.row_stride, Hkvl, head_dim, tm));
+                } else {
+                    const uint32_t si = static_cast<uint32_t>(mc.swa_index[l]);
+                    MGE_TRY(kn::mg_tree_kv_commit_swa_exact(s, spec_kv(0u, si) + uint64_t(sl.row_off) * KDl,
+                                                            spec_kv(1u, si) + uint64_t(sl.row_off) * KDl,
+                                                            st.plane(si, 0).dev_ptr<uint16_t>(),
+                                                            st.plane(si, 1).dev_ptr<uint16_t>(), sl.row_stride, Hkvl,
+                                                            head_dim, cap, tm));
+                }
+            }
+        }
+        return Status::Ok();
+    }
+
+    Status run_batch_tree_graph(uint32_t kind, const MgBatchTreeLayout& lay, const std::function<Status()>& fn) {
+        if (!df_graphs || !lay.graph_eligible) return fn();
+        GraphKey key{};
+        key.step_kind    = static_cast<uint8_t>(kind);
+        key.rows         = static_cast<uint16_t>(lay.total_rows);
+        key.batch_bucket = lay.slot_mask;
+        key.spec_mode    = static_cast<uint8_t>(SpecMode::DFlash);
+        key.flags        = static_cast<uint8_t>(lay.n_slots);
+        if (stream->has_graph(key)) {
+            ++graph_launches;
+            return stream->launch_graph(key);
+        }
+        if (!mg_batch_tree_may_capture(df_graphs, lay.graph_eligible, batch_tree_graph_captures)) {
+            return fn();  // strict cap reached: stay eager rather than growing the non-evicting graph pool
+        }
+        ++batch_tree_graph_captures;
+        ++graph_captures;
+        return stream->capture_and_launch(key, fn);
     }
 
     void prof_report() {
@@ -2272,10 +2507,11 @@ struct MuseGlimmerEngine::Impl {
         const uint64_t tn = prof.tree_steps - prof.chain_steps;  // non-chain64 tree steps (tree_nodes_sum / tree_k_sum)
         const double   nt = tn > 0u ? double(tn) : 1.0;
         std::fprintf(stderr,
-                     "[muse_glimmer prof] rank %u: %llu spec steps (%llu tree, %llu smart, %llu hybrid, %llu chain64) "
-                     "draft %.3f verify %.3f commit %.3f ingest %.3f ms/step | %.2f tok/step, %.1f%% drafts accepted "
-                     "| avgR %.1f avgK %.1f gsteps %llu\n",
+                     "[muse_glimmer prof] rank %u: %llu spec steps (%llu tree, %llu batch_tree, %llu smart, "
+                     "%llu hybrid, %llu chain64) draft %.3f verify %.3f commit %.3f ingest %.3f ms/step | "
+                     "%.2f tok/step, %.1f%% drafts accepted | avgR %.1f avgK %.1f gsteps %llu\n",
                      rank, static_cast<unsigned long long>(prof.steps), static_cast<unsigned long long>(prof.tree_steps),
+                     static_cast<unsigned long long>(prof.batch_tree_steps),
                      static_cast<unsigned long long>(prof.smart_steps),
                      static_cast<unsigned long long>(prof.hybrid_steps),
                      static_cast<unsigned long long>(prof.chain_steps),
@@ -2406,7 +2642,9 @@ struct MuseGlimmerEngine::Impl {
         if (a.done) return;
         a.done = true;
         a.m.completion_tokens = a.gen;
-        if (a.gen > 0u) a.m.decode_ms = ms_since(a.t_dec);
+        a.timing.on_finish(a.gen, now_ns());
+        a.m.prompt_ms = a.timing.prompt_ms;
+        a.m.decode_ms = a.timing.decode_ms;
         if (a.slot != UINT32_MAX) {
             release_slot(a.slot);
             a.slot = UINT32_MAX;
@@ -2427,6 +2665,10 @@ struct MuseGlimmerEngine::Impl {
 
     // Emit one token; true when the request finished.
     bool emit(Active& a, int32_t tok) {
+        if (a.gen == 0u) {
+            a.timing.on_emit(0u, now_ns());
+            a.m.prompt_ms = a.timing.prompt_ms;
+        }
         a.toks.push_back(tok);
         a.gen += 1u;
         {
@@ -2456,7 +2698,7 @@ struct MuseGlimmerEngine::Impl {
 
     bool admit_begin(Active&& in) {
         Active a = std::move(in);
-        a.t0 = Clock::now();
+        a.timing.on_admit(now_ns());
         a.prompt_len = static_cast<uint32_t>(a.req.prompt_tokens.size());
         a.m.prompt_tokens = a.prompt_len;
         {
@@ -2478,7 +2720,8 @@ struct MuseGlimmerEngine::Impl {
         a.slot = slot;
         a.toks = a.req.prompt_tokens;
         a.toks.reserve(size_t(a.prompt_len) + std::min<uint32_t>(a.req.sampling.max_tokens, cfg.max_model_len) + 1u);
-        a.prefill_end = a.prompt_len - 1u;
+        a.prefill_first_tok = w12_prefill_first_tok;
+        a.prefill_end = a.prefill_first_tok ? a.prompt_len : (a.prompt_len - 1u);
         a.prefill_done = 0;
         if (a.chunk == 0u) a.chunk = chunk_rows;
         a.exact_prefill = a.exact_prefill || cfg.strict_rows_exact;
@@ -2488,11 +2731,14 @@ struct MuseGlimmerEngine::Impl {
         return true;
     }
 
-    // One prefill chunk (rows [prefill_done, min(prefill_done + chunk, prompt_len - 1))). Sets decoding when done.
+    // One prefill chunk (rows [prefill_done, min(prefill_done + chunk, prefill_end))). Sets decoding when done.
+    // Under w12_prefill_first_tok (opt-in): prefill_end == prompt_len and token 0 is emitted directly from row P - 1.
     Status prefill_step(Active& a) {
         MgSlotState& st = *slots[a.slot];
+        uint32_t last_n = 0u;
         if (a.prefill_done < a.prefill_end) {
             const uint32_t n = std::min(a.chunk, a.prefill_end - a.prefill_done);
+            last_n = n;
             if (st.cursor.seq_len != a.prefill_done) return Status::Err(ErrorCode::InvalidArgument, "muse_glimmer: prefill cursor");
             // DFlash-2: only the drafter window before the first anchor (position prefill_end) is ingested.
             const uint32_t df_lo =
@@ -2510,9 +2756,24 @@ struct MuseGlimmerEngine::Impl {
             a.prefill_done += n;
             if (a.prefill_done < a.prefill_end) return Status::Ok();
         }
+        if (a.prefill_first_tok && last_n > 0u) {
+            if (a.req.sampling.max_tokens == 0u) {
+                finish(a, FinishReason::Length, {});
+                return Status::Ok();
+            }
+            const uint32_t last_x_row = mg_prefill_last_x_row(last_n, a.exact_prefill, kRows);
+            int32_t tok = -1;
+            if (needs_full_logits(a)) {
+                MGE_TRY(enqueue_head_logits(last_x_row, 1u));
+                MGE_TRY(sample_full(a, a.prompt_len - 1u, &tok));
+            } else {
+                MGE_TRY(enqueue_head_greedy(last_x_row, 1u));
+                MGE_TRY(read_greedy(1u, &tok));
+            }
+            if (emit(a, tok)) return Status::Ok();
+        }
+        a.timing.on_prefill_enqueue_done();
         a.decoding = true;
-        a.m.prompt_ms = ms_since(a.t0);
-        a.t_dec = Clock::now();
         return Status::Ok();
     }
 
@@ -3244,6 +3505,7 @@ struct MuseGlimmerEngine::Impl {
         if (o.verify_rows > 0u) {
             // Prompt[0, P - R) prefilled, then ONE exact pass over the last R rows (rows-exact G0 check).
             const uint32_t R = std::min(o.verify_rows, P);
+            r.prefill_first_tok = false;
             r.prefill_end = P - R;
             while (s.ok() && !r.done && !r.decoding) s = prefill_step(r);
             if (s.ok()) s = run_exact(r.slot, prompt.data() + (P - R), R, P - R, Head::Logits);
@@ -3262,6 +3524,7 @@ struct MuseGlimmerEngine::Impl {
             }
         } else if (o.token_by_token != 0u && o.record_prompt_logits != 0u) {
             // Every prompt row as its own exact R = 1 pass with the logits head.
+            r.prefill_first_tok = false;
             out->prompt_logits.resize(size_t(P) * V);
             for (uint32_t p = 0; p < P && s.ok(); ++p) {
                 s = run_exact(r.slot, prompt.data() + p, 1u, p, Head::Logits);
@@ -3272,7 +3535,12 @@ struct MuseGlimmerEngine::Impl {
             }
             r.prefill_done = r.prefill_end;
         } else {
+            if (o.keep_logits != 0u) {
+                r.prefill_first_tok = false;
+                r.prefill_end = P - 1u;
+            }
             while (s.ok() && !r.done && !r.decoding) s = prefill_step(r);
+            for (size_t i = P; s.ok() && i < r.toks.size(); ++i) out->tokens.push_back(r.toks[i]);
             bool       first   = true;
             const bool spec    = o.use_spec != 0u && df != nullptr;
             uint64_t   base[3] = {};
@@ -3501,7 +3769,8 @@ struct MuseGlimmerEngine::Impl {
         // hybrid_tree_v2 24 (both ranks must build the same tree from the same wire data; hybrid_tree_v2 also adds the
         // bundle hybrid data) | Wave G6b adaptive_tree32 25 (same tree from the same wire data on both ranks; also
         // adds the bundle hybrid data) | Wave G8b hybrid_w4a16_q_only 26 (replicated activations => both ranks must
-        // route q | k | v | gate / gate_up alike). Bits [27, 32) are unused.
+        // route q | k | v | gate / gate_up alike) | Wave G11 g11_quant_pad 27 / g11_head_quant_fuse 28 |
+        // Wave 12 w12_prefill_first_tok 29 / w12_batch_tree 30 / w12_fused_gate_up_bm128 31.
         // Word 10 (Wave G7b adaptive32 knobs; 11 bits do not fit word 9's 6 spare ones): min_spine [0, 5) | graft_cap
         // [5, 10) | exact_chain_gain 10 | sharp_cont 11 — the same tree from the same wire data on both ranks. 0 when
         // adaptive_tree32 is off (the knobs are unused => unrelated env differences never refuse a launch).
@@ -3536,7 +3805,8 @@ struct MuseGlimmerEngine::Impl {
                                 (hybrid_w4a16_guq ? 0x400000u : 0u) | (comb31_v2 ? 0x800000u : 0u) |
                                 (hybrid_tree_v2 ? 0x1000000u : 0u) | (adaptive_tree32 ? 0x2000000u : 0u) |
                                 (hybrid_w4a16_q_only ? 0x4000000u : 0u) | (g11_quant_pad ? 0x8000000u : 0u) |
-                                (g11_head_quant_fuse ? 0x10000000u : 0u);
+                                (g11_head_quant_fuse ? 0x10000000u : 0u) | (w12_prefill_first_tok ? 0x20000000u : 0u) |
+                                (w12_batch_tree ? 0x40000000u : 0u) | (w12_fused_gate_up_bm128 ? 0x80000000u : 0u);
         const uint32_t mine[kN] = {kTpMagic, V, D, L, mc.num_q_heads, Rmax, chunk_rows, cfg.max_model_len,
                                    static_cast<uint32_t>(slots.size()) | (graphs_on ? 0x10000u : 0u) |
                                        (df_graphs ? 0x20000u : 0u) | (w4a16_mma ? 0x40000u : 0u) |
@@ -3563,7 +3833,8 @@ struct MuseGlimmerEngine::Impl {
                                                "verify terms / tree node budget / hybrid_tree / commit_overlap / "
                                                "drafter W4A4 body / head / NVFP4 kp / roce_quant_fuse / fp8_ar / "
                                                "hybrid_w4a16_guq / comb31_v2 / hybrid_tree_v2 / adaptive_tree32 / "
-                                               "hybrid_w4a16_q_only / g11_quant_pad / g11_head_quant_fuse)",
+                                               "hybrid_w4a16_q_only / g11_quant_pad / g11_head_quant_fuse / "
+                                               "w12_prefill_first_tok / w12_batch_tree / w12_fused_gate_up_bm128)",
                                                "adaptive32 knobs (STATOR_MG_ADAP_MIN_SPINE / GRAFT_CAP / EXACT_CHAIN / "
                                                "SHARP_CONT)",
                                                "build fingerprint"};
@@ -3627,6 +3898,282 @@ struct MuseGlimmerEngine::Impl {
         if (!s.ok()) lead_fail(a, s.message);
     }
 
+    // Wave 12: Cross-slot batched tree verify for one group of 2..4 greedy DFlash slots (tp == 1).
+    void batch_tree_verify_group(const MgBatchTreeGroup& grp, const std::vector<uint32_t>& elig,
+                                 const std::vector<uint32_t>& elig_k, std::vector<uint8_t>* batched_done) {
+        double            ph[4] = {};
+        Clock::time_point pt    = profile_on ? Clock::now() : Clock::time_point{};
+        const auto        lap   = [&](uint32_t idx) -> Status {
+            if (!profile_on) return Status::Ok();
+            const Status            s   = stream->synchronize();
+            const Clock::time_point now = Clock::now();
+            ph[idx] += std::chrono::duration<double, std::milli>(now - pt).count();
+            pt = now;
+            return s;
+        };
+        uint32_t   r_slots[kMgBatchTreeMaxSlots] = {};
+        uint32_t   r_aidx[kMgBatchTreeMaxSlots]  = {};
+        uint32_t   r_nodes[kMgBatchTreeMaxSlots] = {};
+        uint32_t   r_k[kMgBatchTreeMaxSlots]     = {};
+        uint32_t   r_P[kMgBatchTreeMaxSlots]     = {};
+        MgSpecTree r_trees[kMgBatchTreeMaxSlots];
+        uint32_t   n_ready = 0u;
+
+        for (uint32_t gi = 0u; gi < grp.count; ++gi) {
+            const uint32_t aidx = elig[grp.indices[gi]];
+            Active&        a    = active[aidx];
+            if (a.done || !a.decoding || a.slot == UINT32_MAX) continue;
+            const uint32_t slot   = a.slot;
+            const uint32_t P      = slots[slot]->cursor.seq_len;
+            const int32_t  anchor = a.toks.back();
+            const uint32_t k_plan = std::min(elig_k[grp.indices[gi]], grp.slot_budget - 1u);
+            if (k_plan == 0u) continue;
+            MgDFlashProposal prop{};
+            const Status     ps = df->propose(*stream, slot, anchor, P, k_plan, &prop, true);
+            if (!ps.ok()) {
+                lead_fail(a, ps.message);
+                continue;
+            }
+            const uint32_t k = std::min(prop.k, k_plan);
+            if (k == 0u) continue;
+            bool vocab_ok = true;
+            for (uint32_t i = 0u; i < k; ++i) {
+                if (prop.ids[i] < 0 || static_cast<uint32_t>(prop.ids[i]) >= V) vocab_ok = false;
+            }
+            if (!vocab_ok) {
+                lead_fail(a, "muse_glimmer dflash: draft token out of vocab");
+                continue;
+            }
+            MgSpecTree         tr{};
+            bool               built = false;
+            MgTreeBuildOptions bo{};
+            bo.max_nodes = grp.slot_budget;
+            bo.vocab     = V;
+            bo.comb31_v2 = comb31_v2 ? int8_t{1} : int8_t{0};
+            bo.adaptive  = adap;
+            if (smart_tree && prop.has_tree && prop.tree_n_nodes >= 2u && prop.tree_n_nodes <= grp.slot_budget &&
+                prop.tree_n_nodes <= kMgDfMaxTreeNodes && prop.tree_max_depth >= 1u && prop.tree_max_depth <= k) {
+                MgSpecTree gt{};
+                if (mg_tree_build_general(anchor, prop.tree_n_nodes, prop.tree_ids, prop.tree_parents,
+                                          static_cast<int32_t>(P), &gt, bo)
+                        .ok() &&
+                    gt.max_depth >= 1u && gt.max_depth <= k && gt.k == gt.max_depth) {
+                    tr    = gt;
+                    built = true;
+                }
+            }
+            if (!built && (adaptive_tree32 || hybrid_tree_v2 || hybrid_tree)) {
+                MgSuffixGraft                  gr[kMgMaxSuffixGrafts] = {};
+                mg_df_detail::SuffixMultiMatch mm[kMgMaxSuffixGrafts];
+                uint32_t                       ng   = 0u;
+                const uint32_t                 gmax = std::min<uint32_t>(k, remaining(a) - 1u);
+                if (df_suffix && gmax > 0u) {
+                    const uint32_t found = df->suffix_candidates(a.toks, gmax, kMgMaxSuffixGrafts, mm);
+                    for (uint32_t s = 0u; s < found && ng < kMgMaxSuffixGrafts; ++s) {
+                        const uint32_t gl = std::min(mm[s].n, gmax);
+                        if (gl == 0u) continue;
+                        gr[ng].match_depth = 0;
+                        gr[ng].ids         = mm[s].ids;
+                        gr[ng].len         = gl;
+                        ++ng;
+                    }
+                }
+                MgSpecTree ht{};
+                Status     hs = Status::Ok();
+                if (adaptive_tree32) {
+                    hs = mg_tree_build_adaptive32(anchor, prop.ids, k, prop.probs, prop.alt_ids, prop.alt_probs,
+                                                  prop.alt2_ids, prop.alt3_ids, gr, ng, static_cast<int32_t>(P), &ht,
+                                                  bo);
+                } else if (hybrid_tree_v2) {
+                    hs = mg_tree_build_hybrid_v2(anchor, prop.ids, k, prop.alt_ids, prop.alt2_ids, prop.alt3_ids, gr,
+                                                 ng, static_cast<int32_t>(P), &ht, bo);
+                } else {
+                    hs = mg_tree_build_hybrid64(anchor, prop.ids, k, prop.probs, prop.alt_ids, prop.alt_probs,
+                                                prop.alt2_ids, prop.alt3_ids, gr, ng, static_cast<int32_t>(P), &ht, bo);
+                }
+                const bool depth_ok = adaptive_tree32 ? (ht.k >= 1u && ht.k <= kMgDfMaxK)
+                                                      : (ht.k >= k && ht.k <= kMgDfMaxK);
+                if (hs.ok() && depth_ok && ht.n_nodes >= 1u && ht.n_nodes <= grp.slot_budget) {
+                    tr    = ht;
+                    built = true;
+                }
+            }
+            if (!built) {
+                MgSpecTree ct{};
+                if (mg_tree_build_comb64(anchor, prop.ids, k, prop.alt_ids, prop.alt2_ids, prop.alt3_ids,
+                                         static_cast<int32_t>(P), &ct, bo)
+                        .ok() &&
+                    ct.k == k && ct.n_nodes >= 1u && ct.n_nodes <= grp.slot_budget) {
+                    tr    = ct;
+                    built = true;
+                }
+            }
+            if (!built) {
+                MgTreeBuildOptions co{};
+                co.max_nodes = grp.slot_budget;
+                co.vocab     = V;
+                if (mg_tree_build_chain64(anchor, prop.ids, k, static_cast<int32_t>(P), &tr, co).ok() &&
+                    tr.n_nodes >= 1u && tr.n_nodes <= grp.slot_budget) {
+                    built = true;
+                }
+            }
+            if (!built) continue;
+            r_slots[n_ready] = slot;
+            r_aidx[n_ready]  = aidx;
+            r_nodes[n_ready] = tr.n_nodes;
+            r_k[n_ready]     = k;
+            r_P[n_ready]     = P;
+            r_trees[n_ready] = tr;
+            ++n_ready;
+        }
+
+        if (n_ready < 2u) return;  // fewer than 2 drafted: serial lead_decode handles them cleanly
+        (void)lap(0u);
+
+        MgBatchTreeLayout lay{};
+        if (!mg_pack_batch_tree_layout(r_slots, r_aidx, r_nodes, n_ready, grp.slot_budget, &lay)) return;
+
+        MgSpecTree trees_ord[kMgBatchTreeMaxSlots];
+        uint32_t   k_ord[kMgBatchTreeMaxSlots]  = {};
+        uint32_t   kd_ord[kMgBatchTreeMaxSlots] = {};
+        uint32_t   P_ord[kMgBatchTreeMaxSlots]  = {};
+        for (uint32_t bi = 0u; bi < lay.n_slots; ++bi) {
+            const uint32_t sl = lay.slices[bi].slot;
+            for (uint32_t r = 0u; r < n_ready; ++r) {
+                if (r_slots[r] == sl) {
+                    trees_ord[bi] = r_trees[r];
+                    k_ord[bi]     = r_k[r];
+                    kd_ord[bi]    = std::max(r_k[r], r_trees[r].k);
+                    P_ord[bi]     = r_P[r];
+                    break;
+                }
+            }
+            (*batched_done)[lay.slices[bi].active_idx] = 1u;
+        }
+        batch_tree_steps += 1u;
+        batch_tree_slots_total += lay.n_slots;
+
+        auto fail_all = [&](const std::string& msg) {
+            for (uint32_t bi = 0u; bi < lay.n_slots; ++bi) {
+                Active& a = active[lay.slices[bi].active_idx];
+                if (!a.done) lead_fail(a, msg);
+            }
+        };
+
+        for (uint32_t bi = 0u; bi < lay.n_slots; ++bi) {
+            const Status os = open_verify_rows(slots[lay.slices[bi].slot]->cursor, kd_ord[bi] + 1u);
+            if (!os.ok()) {
+                fail_all(os.message);
+                return;
+            }
+        }
+
+        Status vs = upload_batch_tree(lay, trees_ord, nullptr);
+        if (vs.ok()) {
+            vs = run_batch_tree_graph(kBatchTreeStepVerify, lay,
+                                      [this, lay]() { return enqueue_batch_tree_verify(lay); });
+        }
+        int32_t tgt_all[kTreeRows] = {};
+        if (vs.ok()) vs = read_greedy(lay.total_rows, tgt_all);
+        if (!vs.ok()) {
+            fail_all(vs.message);
+            return;
+        }
+        (void)lap(1u);
+
+        MgTreeAccept accs[kMgBatchTreeMaxSlots]     = {};
+        uint32_t     emitted[kMgBatchTreeMaxSlots]  = {};
+        bool         survived[kMgBatchTreeMaxSlots] = {};
+        uint32_t     n_survived                     = 0u;
+        uint64_t     sum_emitted = 0u, sum_drafts = 0u, sum_acc = 0u, sum_nodes = 0u, sum_k = 0u;
+        for (uint32_t bi = 0u; bi < lay.n_slots; ++bi) {
+            const MgBatchTreeSlice& sl = lay.slices[bi];
+            Active&                 a  = active[sl.active_idx];
+            MgSlotState&            st = *slots[sl.slot];
+            const uint32_t ne =
+                mg_tree_accept_greedy(trees_ord[bi], tgt_all + sl.row_off, kd_ord[bi] + 1u, &accs[bi], nullptr, 0u);
+            bool tok_ok = ne > 0u && ne <= kd_ord[bi] + 1u && ne <= kMgTreeMaxEmit;
+            for (uint32_t j = 0u; tok_ok && j < ne; ++j) {
+                tok_ok = accs[bi].out_ids[j] >= 0 && static_cast<uint32_t>(accs[bi].out_ids[j]) < V;
+            }
+            if (!tok_ok) {
+                accs[bi].n_emit = 0u;
+                lead_fail(a, "muse_glimmer dflash: inconsistent batch tree verify outcome");
+                continue;
+            }
+            const uint32_t n_acc = ne - 1u;
+            {
+                std::lock_guard<std::mutex> lk(state_mu);
+                metrics.spec_drafts_total += 1u;
+                metrics.spec_draft_tokens_total += k_ord[bi];
+                metrics.spec_accepted_total += n_acc;
+            }
+            a.m.spec_proposed += k_ord[bi];
+            a.m.spec_accepted += n_acc;
+            a.m.spec_steps += 1u;
+            emitted[bi] = mg_df_detail::emit_block(accs[bi].out_ids, n_acc, [&](int32_t t) {
+                st.cursor.seq_len += 1u;
+                return emit(a, t);
+            });
+            sum_emitted += emitted[bi];
+            sum_drafts += k_ord[bi];
+            sum_acc += n_acc;
+            sum_nodes += trees_ord[bi].n_nodes;
+            sum_k += trees_ord[bi].k;
+            if (a.done) {
+                accs[bi].n_emit = 0u;
+                survived[bi]    = false;
+            } else {
+                accs[bi].n_emit = emitted[bi];
+                survived[bi]    = true;
+                ++n_survived;
+            }
+        }
+
+        if (n_survived > 0u) {
+            Status cst = upload_batch_tree(lay, trees_ord, accs);
+            if (cst.ok()) {
+                if (n_survived == lay.n_slots) {
+                    cst = run_batch_tree_graph(kBatchTreeStepCommit, lay,
+                                               [this, lay]() { return enqueue_batch_tree_commit(lay, nullptr, cs()); });
+                } else {
+                    cst = enqueue_batch_tree_commit(lay, survived, cs());
+                }
+            }
+            if (!cst.ok()) {
+                for (uint32_t bi = 0u; bi < lay.n_slots; ++bi) {
+                    if (survived[bi]) lead_fail(active[lay.slices[bi].active_idx], cst.message);
+                }
+                return;
+            }
+            (void)lap(2u);
+            for (uint32_t bi = 0u; bi < lay.n_slots; ++bi) {
+                if (!survived[bi]) continue;
+                const MgBatchTreeSlice& sl  = lay.slices[bi];
+                Status                  sst = slots[sl.slot]->cursor.commit_open(emitted[bi]);
+                if (sst.ok()) sst = compact_tree_taps_from(sl.row_off, accs[bi].path_nodes, emitted[bi]);
+                if (sst.ok()) sst = df->ingest(*stream, sl.slot, P_ord[bi], emitted[bi], 0u);
+                if (!sst.ok()) lead_fail(active[sl.active_idx], sst.message);
+            }
+            (void)lap(3u);
+        }
+        if (profile_on) {
+            prof.steps += 1u;
+            prof.tree_steps += 1u;
+            prof.batch_tree_steps += 1u;
+            prof.tree_nodes_sum += sum_nodes;
+            prof.tree_k_sum += sum_k;
+            prof.tokens += sum_emitted;
+            prof.drafts += sum_drafts;
+            prof.accepted += sum_acc;
+            prof.draft += ph[0];
+            prof.verify += ph[1];
+            prof.commit += ph[2];
+            prof.ingest += ph[3];
+            if (prof.steps >= kProfileEvery) prof_report();
+        }
+    }
+
     void worker_loop() {
         for (;;) {
             std::vector<Pending> admit_now;
@@ -3661,7 +4208,7 @@ struct MuseGlimmerEngine::Impl {
                 a.seq_id = next_seq_id++;
                 a.seed = armature::resolve_request_seed(a.req.sampling, a.req.request_id);
                 if (cancel_flag_set(a)) {
-                    a.t0 = Clock::now();
+                    a.timing.on_admit(now_ns());
                     {
                         std::lock_guard<std::mutex> lk(state_mu);
                         metrics.requests_running += 1u;
@@ -3682,7 +4229,38 @@ struct MuseGlimmerEngine::Impl {
                 lead_prefill(a);
                 break;
             }
+            std::vector<uint8_t> batched_done;
+            if (w12_batch_tree && !tp && df != nullptr && tree_verify && spec_rt.load(std::memory_order_relaxed)) {
+                std::vector<uint32_t> elig;
+                std::vector<uint32_t> elig_k;
+                elig.reserve(active.size());
+                elig_k.reserve(active.size());
+                for (size_t i = 0; i < active.size(); ++i) {
+                    const Active& a = active[i];
+                    if (a.done || !a.decoding || a.slot == UINT32_MAX || cancel_flag_set(a)) continue;
+                    const SamplingParams& sp = a.req.sampling;
+                    if (sp.temperature > 0.0f || !sp.logit_bias.empty()) continue;
+                    if (remaining(a) < 2u || df->slot_kv_len(a.slot) != slots[a.slot]->cursor.seq_len) continue;
+                    TpSpecWire   plan{};
+                    TpSuffixWire sw{};
+                    build_spec_plan(a, &plan, &sw);
+                    if (plan.n == 0u || (plan.flags & 1u) != 0u) continue;  // suffix bypass stays on serial path
+                    elig.push_back(static_cast<uint32_t>(i));
+                    elig_k.push_back(plan.n);
+                }
+                if (elig.size() >= 2u) {
+                    std::vector<MgBatchTreeGroup> groups;
+                    mg_plan_batch_tree_groups(static_cast<uint32_t>(elig.size()), tree_nodes, &groups);
+                    if (!groups.empty()) {
+                        batched_done.assign(active.size(), 0u);
+                        for (const MgBatchTreeGroup& grp : groups) {
+                            batch_tree_verify_group(grp, elig, elig_k, &batched_done);
+                        }
+                    }
+                }
+            }
             for (size_t i = 0; i < active.size(); ++i) {
+                if (i < batched_done.size() && batched_done[i] != 0u) continue;
                 Active& a = active[i];
                 if (a.done || !a.decoding) continue;
                 lead_decode(a);
@@ -3947,6 +4525,11 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
     I.g12_prefill_attn_gate_fuse = I.g12_prefill_attn_fast && kn::mg_prefill_attn_gate_fuse_enabled();
     I.w10_quant_opt              = !mg_w10_killed(std::getenv(kMgNoW10QuantOptEnv));
     I.w10_rope_rows              = !mg_w10_killed(std::getenv(kMgNoW10RopeFuseEnv));
+    //   Wave 12 opt-ins (all default OFF; kill switches win; batch_tree disabled under hybrid W4A16 to preserve G1):
+    I.w12_batch_tree = !I.tp && I.tree_verify && !I.hybrid_w4a16_guq && !I.hybrid_w4a16_q_only &&
+                       env_flag(kMgW12BatchTreeEnv) && !env_flag(kMgNoW12BatchTreeEnv);
+    I.w12_prefill_first_tok   = env_flag(kMgW12PrefillFirstTokEnv) && !env_flag(kMgNoW12PrefillFirstTokEnv);
+    I.w12_fused_gate_up_bm128 = I.mxf4_prefill && env_flag(kMgW12FusedGateUpBm128Env) && !env_flag(kMgNoW12FusedGateUpBm128Env);
     //   The R = 1 GEMV head is not the W4A4 head: R = 1 decode must take the same lm_head + argmax as R = 2..64 verify.
     if (I.verify_mxf4) I.lmhead_r1_gemv = false;
     //   commit || ingest: only tree steps overlap (aux stream + events of `ovl`, created here when prefill_overlap did
@@ -4073,7 +4656,8 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
                      "hybrid_tree=%d commit_overlap=%d df_mxf4_body=%d df_mxf4_head=%d df_kp_nvfp4=%d "
                      "roce_quant_fuse=%d fp8_ar=%d hybrid_w4a16_guq=%d hybrid_w4a16_q_only=%d comb31_v2=%d "
                      "hybrid_tree_v2=%d adaptive_tree32=%d g11_quant_pad=%d g11_head_quant_fuse=%d "
-                     "g12_qkvg=%d g12_gate_up=%d g12_attn_fast=%d g12_attn_gate=%d g13_adap_r16=%d w10_quant_opt=%d w10_rope_rows=%d chunk=%u%s\n",
+                     "g12_qkvg=%d g12_gate_up=%d g12_attn_fast=%d g12_attn_gate=%d g13_adap_r16=%d w10_quant_opt=%d "
+                     "w10_rope_rows=%d w12_batch_tree=%d w12_pf_first_tok=%d w12_gu_bm128=%d chunk=%u%s\n",
                      I.rank, I.W, int(I.w4a16_mma), int(I.decode_fused), int(I.fused_lmhead), int(I.lmhead_r1_gemv),
                      int(I.bf16_ar), int(I.mxf4_prefill), I.mxf4_terms, int(I.prefill_fused_quant),
                      int(I.gqa_prefill_attn), int(I.graphs_on), int(I.df_on), int(I.df_graphs), int(I.tree_verify),
@@ -4084,7 +4668,8 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
                      int(I.hybrid_tree_v2), int(I.adaptive_tree32), int(I.g11_quant_pad), int(I.g11_head_quant_fuse),
                      int(I.g12_prefill_qkvg), int(I.g12_prefill_gate_up), int(I.g12_prefill_attn_fast),
                      int(I.g12_prefill_attn_gate_fuse), int(I.g13_adaptive_r16), int(I.w10_quant_opt),
-                     int(I.w10_rope_rows), I.chunk_rows, adap_s);
+                     int(I.w10_rope_rows), int(I.w12_batch_tree), int(I.w12_prefill_first_tok),
+                     int(I.w12_fused_gate_up_bm128), I.chunk_rows, adap_s);
     }
     *out = std::move(e);
     return Status::Ok();
@@ -4276,6 +4861,9 @@ MgEngineReport MuseGlimmerEngine::report() const noexcept {
     r.cuda_graphs_on = I.graphs_on;
     r.graph_captures = I.graph_captures;
     r.graph_launches = I.graph_launches;
+    r.batch_tree_steps = I.batch_tree_steps;
+    r.batch_tree_slots_total = I.batch_tree_slots_total;
+    r.batch_tree_graph_captures = I.batch_tree_graph_captures;
     return r;
 }
 

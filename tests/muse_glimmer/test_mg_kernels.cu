@@ -31,6 +31,7 @@
 // Exit code: 0 = pass, 1 = failure, 77 = no CUDA device (the CPU section still runs and can fail with 1).
 
 #include "models/muse_glimmer/kernels/mg_kernels.hpp"
+#include "models/muse_glimmer/kernels/mg_prefill_mxf4.hpp"
 #include "models/muse_glimmer/mg_constants.hpp"
 
 #include <cublasLt.h>
@@ -1569,6 +1570,42 @@ int main() {
 
     test_guards();
     test_attrs();
+    // Wave 12 BM128 split-col fused gate_up_swiglu GPU numerical oracle vs unfused gate_up + glu_quant (sm_120+).
+    if (mg_nvfp4_prefill_mxf4_device_ok()) {
+        section("Wave 12: BM128 split-col fused gate_up_swiglu oracle");
+        for (uint32_t T : {1u, 2u}) {
+            const uint32_t M = 130u, N = 256u, K = 256u;
+            DBuf<uint16_t> x(size_t(M) * K);
+            for (size_t i = 0; i < x.n; ++i) x.p[i] = f2bf(float(g_rng.normal() * 0.6));
+            const uint64_t sb = mg_nvfp4_prefill_mxf4_scratch_bytes(M, K, T);
+            const uint64_t qb = mg_nvfp4_prefill_mxf4_scratch_bytes(M, N, T);
+            DBuf<uint8_t>  scr(sb), q_bm(qb), q_ref(qb);
+            MgMxf4Rows     a{}, r_bm{}, r_ref{};
+            DBuf<uint8_t>  wg(size_t(N) * K / 2u), sbg(size_t(N) * K / 16u);
+            DBuf<uint8_t>  wu(size_t(N) * K / 2u), sbu(size_t(N) * K / 16u);
+            for (size_t i = 0; i < wg.n; ++i) {
+                wg.p[i] = static_cast<uint8_t>(g_rng.below(256u));
+                wu.p[i] = static_cast<uint8_t>(g_rng.below(256u));
+            }
+            for (size_t i = 0; i < sbg.n; ++i) {
+                sbg.p[i] = static_cast<uint8_t>(0x28u + g_rng.below(24u));
+                sbu.p[i] = static_cast<uint8_t>(0x28u + g_rng.below(24u));
+            }
+            const MgNvfp4Weight Wg{wg.p, sbg.p, 0.5f, N, K};
+            const MgNvfp4Weight Wu{wu.p, sbu.p, 0.6f, N, K};
+            DBuf<uint16_t>      obm(size_t(M) * N), rg(size_t(M) * N), ru(size_t(M) * N);
+            const bool          ok =
+                mg_nvfp4_prefill_mxf4_quant_rows(g_s, x.p, M, K, T, scr.p, sb, &a).ok() &&
+                mg_nvfp4_prefill_mxf4_gate_up_swiglu_bm128(g_s, a, Wg, Wu, obm.p).ok() &&
+                mg_nvfp4_prefill_mxf4_quant_rows(g_s, obm.p, M, N, T, q_bm.p, qb, &r_bm).ok() &&
+                mg_nvfp4_prefill_mxf4_gemm(g_s, a, Wg, rg.p, DType::BF16).ok() &&
+                mg_nvfp4_prefill_mxf4_gemm(g_s, a, Wu, ru.p, DType::BF16).ok() &&
+                mg_swiglu_mxf4_quant_rows(g_s, rg.p, ru.p, M, N, T, q_ref.p, qb, &r_ref).ok() &&
+                sync_ok("w12 gate_up_bm128 oracle") && r_bm.layout.total == r_ref.layout.total &&
+                std::memcmp(q_bm.p, q_ref.p, static_cast<size_t>(r_ref.layout.total)) == 0;
+            report(ok, "bm128 gate_up_swiglu + quant T=%u: 0-bit identical to unfused gate_up + glu_quant", T);
+        }
+    }
     bench_w4a16();
 
     (void)cudaStreamDestroy(g_s);

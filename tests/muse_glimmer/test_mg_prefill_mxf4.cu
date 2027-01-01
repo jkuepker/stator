@@ -1623,6 +1623,106 @@ void test_qkvg_and_gate_up_swiglu(bool do_bench) {
     }
 }
 
+void test_w12_gate_up_swiglu_bm128(bool do_bench) {
+    section("Wave 12: BM128 split-col fused gate_up_swiglu (0-bit oracle vs unfused gate_up + glu_quant)");
+    struct Case {
+        uint32_t M, N, K, T;
+    };
+    const Case cases[] = {
+        {1u, 64u, 64u, 1u},        // K % 128 != 0 (kGKt=1), single row
+        {37u, 63u, 128u, 1u},      // odd N < 64, partial M, kGKt=2
+        {129u, 193u, 256u, 2u},    // odd N > 128, multi-BM128 tile, T=2
+        {130u, 256u, 6656u, 1u},   // MG-1.5 D=6656 (kGKt=2), 2 BM128 tiles, N%64==0
+        {257u, 512u, 6656u, 2u},   // MG-1.5 D=6656, 3 BM128 tiles, T=2
+    };
+    for (const Case& c : cases) {
+        DBuf<uint16_t> x(size_t(c.M) * c.K);
+        fill_x(x.p, x.n, 0.8);
+        const uint64_t sbytes = mg_nvfp4_prefill_mxf4_scratch_bytes(c.M, c.K, c.T);
+        DBuf<uint8_t>  scr(sbytes);
+        MgMxf4Rows     a{};
+        if (!st_ok(mg_nvfp4_prefill_mxf4_quant_rows(g_s, x.p, c.M, c.K, c.T, scr.p, sbytes, &a), "w12 quant a")) return;
+        DBuf<uint8_t> wg(size_t(c.N) * c.K / 2u), sbg(size_t(c.N) * c.K / 16u);
+        DBuf<uint8_t> wu(size_t(c.N) * c.K / 2u), sbu(size_t(c.N) * c.K / 16u);
+        fill_w(wg.p, sbg.p, c.N, c.K, false);
+        fill_w(wu.p, sbu.p, c.N, c.K, false);
+        const MgNvfp4Weight Wg{wg.p, sbg.p, 0.55f, c.N, c.K};
+        const MgNvfp4Weight Wu{wu.p, sbu.p, 0.65f, c.N, c.K};
+
+        DBuf<uint16_t> out_bm128(size_t(c.M) * c.N);
+        DBuf<uint16_t> ref_g(size_t(c.M) * c.N), ref_u(size_t(c.M) * c.N), ref_bf(size_t(c.M) * c.N);
+        if (!st_ok(mg_nvfp4_prefill_mxf4_gate_up_swiglu_bm128(g_s, a, Wg, Wu, out_bm128.p), "w12 bm128") ||
+            !st_ok(mg_nvfp4_prefill_mxf4_gemm(g_s, a, Wg, ref_g.p, DType::BF16), "w12 ref gate") ||
+            !st_ok(mg_nvfp4_prefill_mxf4_gemm(g_s, a, Wu, ref_u.p, DType::BF16), "w12 ref up") ||
+            !st_ok(mg_swiglu_exact(g_s, ref_g.p, ref_u.p, ref_bf.p, c.M, c.N), "w12 ref swiglu") || !sync_ok("w12 bf16"))
+            return;
+        const bool bf16_eq = std::memcmp(out_bm128.p, ref_bf.p, out_bm128.bytes()) == 0;
+        report(bf16_eq, "bm128 gate_up_swiglu M=%u N=%u K=%u T=%u: 0-bit == unfused gate_up + swiglu", c.M, c.N, c.K,
+               c.T);
+
+        // When N is MXF4-quantizable (N >= 64, N % 64 == 0), also verify 0-bit exact MXF4 scratch match vs unfused
+        // gate_up + mg_swiglu_mxf4_quant_rows!
+        if (c.N >= 64u && (c.N % 64u) == 0u) {
+            const uint64_t qbytes = mg_nvfp4_prefill_mxf4_scratch_bytes(c.M, c.N, c.T);
+            DBuf<uint8_t>  q_bm128(qbytes), q_ref(qbytes);
+            MgMxf4Rows     r_bm128{}, r_ref{};
+            if (!st_ok(mg_nvfp4_prefill_mxf4_quant_rows(g_s, out_bm128.p, c.M, c.N, c.T, q_bm128.p, qbytes, &r_bm128),
+                       "w12 quant bm128") ||
+                !st_ok(mg_swiglu_mxf4_quant_rows(g_s, ref_g.p, ref_u.p, c.M, c.N, c.T, q_ref.p, qbytes, &r_ref),
+                       "w12 ref glu_quant") ||
+                !sync_ok("w12 quant"))
+                return;
+            const bool q_eq = r_bm128.layout.total == r_ref.layout.total &&
+                              std::memcmp(q_bm128.p, q_ref.p, static_cast<size_t>(r_ref.layout.total)) == 0;
+            report(q_eq, "bm128 gate_up_swiglu + quant M=%u N=%u K=%u T=%u: 0-bit == unfused gate_up + glu_quant", c.M,
+                   c.N, c.K, c.T);
+        }
+    }
+    if (do_bench) {
+        cudaEvent_t e0 = nullptr, e1 = nullptr;
+        if (cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess) {
+            const uint32_t D = 6656u, Il = 9984u;
+            for (uint32_t M : {1024u, 2048u}) {
+                DBuf<uint16_t> x(size_t(M) * D);
+                fill_x(x.p, x.n, 0.8);
+                const uint64_t sbytes = mg_nvfp4_prefill_mxf4_scratch_bytes(M, D, 1u);
+                const uint64_t qbytes = mg_nvfp4_prefill_mxf4_scratch_bytes(M, Il, 1u);
+                DBuf<uint8_t>  scr(sbytes), qscr(qbytes);
+                MgMxf4Rows     a{}, ad{};
+                if (!st_ok(mg_nvfp4_prefill_mxf4_quant_rows(g_s, x.p, M, D, 1u, scr.p, sbytes, &a), "w12 bench quant"))
+                    break;
+                DBuf<uint8_t>  wg(size_t(Il) * D / 2u), sbg(size_t(Il) * D / 16u);
+                DBuf<uint8_t>  wu(size_t(Il) * D / 2u), sbu(size_t(Il) * D / 16u);
+                DBuf<uint16_t> mgp(size_t(M) * Il), mup(size_t(M) * Il);
+                const MgNvfp4Weight Wg{wg.p, sbg.p, 0.5f, Il, D}, Wu{wu.p, sbu.p, 0.6f, Il, D};
+                float ms_unfused = 0.0f, ms_bm128 = 0.0f;
+                (void)cudaEventRecord(e0, g_s);
+                for (int i = 0; i < 5; ++i) {
+                    (void)mg_nvfp4_prefill_mxf4_gemm(g_s, a, Wg, mgp.p, DType::BF16);
+                    (void)mg_nvfp4_prefill_mxf4_gemm(g_s, a, Wu, mup.p, DType::BF16);
+                    (void)mg_swiglu_mxf4_quant_rows(g_s, mgp.p, mup.p, M, Il, 1u, qscr.p, qbytes, &ad);
+                }
+                (void)cudaEventRecord(e1, g_s);
+                (void)cudaEventSynchronize(e1);
+                (void)cudaEventElapsedTime(&ms_unfused, e0, e1);
+                (void)cudaEventRecord(e0, g_s);
+                for (int i = 0; i < 5; ++i) {
+                    (void)mg_nvfp4_prefill_mxf4_gate_up_swiglu_bm128(g_s, a, Wg, Wu, mgp.p);
+                    (void)mg_nvfp4_prefill_mxf4_quant_rows(g_s, mgp.p, M, Il, 1u, qscr.p, qbytes, &ad);
+                }
+                (void)cudaEventRecord(e1, g_s);
+                (void)cudaEventSynchronize(e1);
+                (void)cudaEventElapsedTime(&ms_bm128, e0, e1);
+                std::printf("  bench gate_up_bm128 M=%u D=%u Il=%u T=1: unfused %.4f ms vs bm128 %.4f ms (%.2fx)\n", M,
+                            D, Il, double(ms_unfused) / 5.0, double(ms_bm128) / 5.0,
+                            double(ms_unfused) / double(ms_bm128));
+            }
+            (void)cudaEventDestroy(e0);
+            (void)cudaEventDestroy(e1);
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1711,6 +1811,7 @@ int main(int argc, char** argv) {
     test_guards();
     test_rows_zero_and_256x3();
     test_qkvg_and_gate_up_swiglu(do_bench);
+    test_w12_gate_up_swiglu_bm128(do_bench);
     section("resource audit");
     test_attrs();
     if (do_bench && lt != nullptr) bench(lt);
