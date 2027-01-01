@@ -19,6 +19,7 @@
 #include "stator/types.hpp"
 
 #include "server/cli_parse.hpp"
+#include "server/safetensors_ids.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -185,48 +186,13 @@ std::vector<int32_t> make_synthetic_prompt(uint32_t n_tokens, uint64_t seed, uin
     return ids;
 }
 
-// Minimal pure-C++20 `.safetensors` reader extracting `ids_0`, `ids_1`, ... (I32) from golden bundles.
+// `ids_0`, `ids_1`, ... (I32) of a golden `.safetensors` file.
 std::vector<std::vector<int32_t>> read_golden_prompt_ids(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) throw std::runtime_error("Failed to open golden safetensors: " + path);
-    uint64_t hlen = 0;
-    in.read(reinterpret_cast<char*>(&hlen), sizeof(hlen));
-    if (!in || hlen == 0 || hlen > (64ULL << 20)) {
-        throw std::runtime_error("Invalid safetensors header length in " + path);
-    }
-    std::string hdr(static_cast<size_t>(hlen), '\0');
-    in.read(hdr.data(), static_cast<std::streamsize>(hlen));
-    if (!in) throw std::runtime_error("Truncated safetensors header in " + path);
-    const uint64_t base = sizeof(hlen) + hlen;
-
     std::vector<std::vector<int32_t>> prompts;
-    for (uint32_t idx = 0;; ++idx) {
-        const std::string key = "\"ids_" + std::to_string(idx) + "\"";
-        const size_t kpos = hdr.find(key);
-        if (kpos == std::string::npos) break;
-        const size_t opos = hdr.find("\"data_offsets\"", kpos);
-        const size_t br_open = (opos == std::string::npos) ? std::string::npos : hdr.find('[', opos);
-        const size_t comma = (br_open == std::string::npos) ? std::string::npos : hdr.find(',', br_open);
-        const size_t br_close = (comma == std::string::npos) ? std::string::npos : hdr.find(']', comma);
-        if (br_close == std::string::npos) throw std::runtime_error("Malformed data_offsets for " + key);
-        const std::string_view hv(hdr);
-        uint64_t               a = 0, b = 0;
-        if (!cli::parse_json_u64(hv.substr(br_open + 1, comma - br_open - 1), &a) ||
-            !cli::parse_json_u64(hv.substr(comma + 1, br_close - comma - 1), &b)) {
-            throw std::runtime_error("Malformed data_offsets for " + key);
-        }
-        // The upper bound on `b` keeps `base + a` representable as a (signed) stream offset.
-        if (b < a || (b - a) > (1ULL << 30) || (b - a) % sizeof(int32_t) != 0 ||
-            b > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) - base) {
-            throw std::runtime_error("Implausible tensor extent for " + key);
-        }
-        std::vector<int32_t> ids(static_cast<size_t>((b - a) / sizeof(int32_t)));
-        in.seekg(static_cast<std::streamoff>(base + a));
-        in.read(reinterpret_cast<char*>(ids.data()), static_cast<std::streamsize>(ids.size() * sizeof(int32_t)));
-        if (!in) throw std::runtime_error("Truncated tensor payload for " + key);
-        prompts.push_back(std::move(ids));
-    }
-    if (prompts.empty()) throw std::runtime_error("No ids_0.. tensors found in " + path);
+    std::string                       err;
+    if (!cli::read_safetensors_prompt_ids(in, &prompts, &err)) throw std::runtime_error(err + " in " + path);
     return prompts;
 }
 

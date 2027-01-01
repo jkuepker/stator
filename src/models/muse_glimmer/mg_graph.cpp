@@ -2830,10 +2830,10 @@ struct MuseGlimmerEngine::Impl {
             }
             return Status::Ok();
         }
-        tap_clip_first     = c2r1_tap_clip ? mg_c2r1_tap_first_row(pos0, df_lo) : 0u;
-        const Status pf_st = run_prefill(slot, ids, n, pos0);
-        tap_clip_first     = 0u;
-        MGE_TRY(pf_st);
+        {
+            const MgTapClipScope clip(tap_clip_first, c2r1_tap_clip ? mg_c2r1_tap_first_row(pos0, df_lo) : 0u);
+            MGE_TRY(run_prefill(slot, ids, n, pos0));
+        }
         if (pf_prof_active) {
             MGE_TRY(stream->synchronize());
             pf_prof_t = Clock::now();
