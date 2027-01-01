@@ -13,7 +13,10 @@
 #include "stator/cuda_ctx.hpp"
 #include "stator/types.hpp"
 
+#include <algorithm>
 #include <cstdint>
+#include <span>
+#include <string>
 
 namespace stator::qwen4 {
 
@@ -25,9 +28,51 @@ struct PleWeights {
     uint32_t         head_dim   = 0;
     uint32_t         num_heads  = 0;
     uint32_t         embed_dim  = 0;
+    uint32_t         vocab_size = 0;       // 0 => unchecked upper bound (negative ids are still OOB)
     float            scale      = 0.0f;
     PleHashConsts35b consts{};
 };
+
+// Defense-in-depth token-ID bounds check for host PLE gathers (negative ids are always OOB; when vocab_size > 0,
+// ids >= vocab_size are also OOB).
+constexpr bool ple_token_in_bounds(int32_t tok, uint32_t vocab_size) noexcept {
+    if (tok < 0) return false;
+    return vocab_size == 0u || static_cast<uint32_t>(tok) < vocab_size;
+}
+
+// Validates prompt length (1 <= len <= max_model_len) and token IDs (0 <= tok < vocab_size) before touching host or
+// device buffers in eval_prompt_logprobs / debug_forward.
+inline Status qwen4_validate_token_ids(std::span<const int32_t> ids, uint32_t vocab_size, uint32_t max_model_len,
+                                       const char* ctx) {
+    const std::string prefix = (ctx != nullptr && ctx[0] != '\0') ? std::string(ctx) : std::string("qwen4");
+    if (ids.empty()) return Status::Err(ErrorCode::InvalidArgument, prefix + ": empty prompt");
+    if (ids.size() > static_cast<size_t>(max_model_len)) {
+        return Status::Err(ErrorCode::ContextOverflow, prefix + ": prompt exceeds max_model_len");
+    }
+    if (vocab_size == 0u) return Status::Err(ErrorCode::FormatError, prefix + ": invalid vocab_size 0");
+    for (int32_t tok : ids) {
+        if (tok < 0 || static_cast<uint32_t>(tok) >= vocab_size) {
+            return Status::Err(ErrorCode::InvalidArgument, prefix + ": token id out of range");
+        }
+    }
+    return Status::Ok();
+}
+
+// Validates a proposed draft chain in-place by truncating at the first OOB token (`tok < 0 || uint32_t(tok) >= vocab`).
+// Clamps *expected_acc (when non-null) to the truncated length.
+inline uint32_t qwen4_truncate_draft_chain(const int32_t* toks, uint32_t k, uint32_t vocab_size,
+                                           double* expected_acc = nullptr) noexcept {
+    if (toks == nullptr || k == 0u || vocab_size == 0u) {
+        if (expected_acc != nullptr) *expected_acc = 0.0;
+        return 0u;
+    }
+    uint32_t valid = 0u;
+    while (valid < k && toks[valid] >= 0 && static_cast<uint32_t>(toks[valid]) < vocab_size) ++valid;
+    if (expected_acc != nullptr && valid < k) {
+        *expected_acc = std::min(*expected_acc, static_cast<double>(valid));
+    }
+    return valid;
+}
 
 inline constexpr const char* kPleBatchDisableEnv = "STATOR_NO_Q4_W12_PLE_BATCH"; // => scalar loop (read per call)
 inline constexpr uint32_t    kPleParallelMinRows = 64; // smaller passes stay on the calling thread

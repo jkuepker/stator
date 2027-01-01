@@ -866,6 +866,7 @@ Status Qwen4Weights::load(CudaDevice& device, CudaStream& stream, const std::str
         P.head_dim   = c.ple.head_dim;
         P.num_heads  = c.ple.num_heads;
         P.embed_dim  = c.ple.embed_dim;
+        P.vocab_size = c.vocab;
         P.scale      = t->desc.scalar_scale;
         if (P.table == nullptr) return werr("PLE table has no host mapping");
         const uint8_t* ub = bundle_unwired_ptr(*I.bundle);

@@ -4447,6 +4447,7 @@ struct Qwen4Engine::Impl {
                      ? sl.morph->propose_chain_with_probs(std::span<int32_t>(out_toks, max_k),
                                                           std::span<float>(out_probs, max_k), out_acc)
                      : sl.morph->propose_chain(std::span<int32_t>(out_toks, max_k), out_acc);
+        *out_k = qwen4_truncate_draft_chain(out_toks, *out_k, V, out_acc);
         if (*out_k == 0u || !(*out_acc > 0.0)) {
             *out_k = 0u;
             sl.morph_cd.observe(/*used=*/false);
@@ -4467,6 +4468,7 @@ struct Qwen4Engine::Impl {
                      ? qwen4_morph_bypass_depth_v3(std::span<const float>(probs, k_m), k_neural, neural_accept_p(a),
                                                    bmtp.planner.verify_curve, bmtp.planner.solo_draft_ema)
                      : qwen4_morph_bypass_depth(k_m, acc, k_neural, neural_accept_p(a));
+        *out_k = qwen4_truncate_draft_chain(out_toks, *out_k, V);
         sl.morph_cd.observe(*out_k > 0u);
         return *out_k > 0u;
     }
@@ -4482,7 +4484,8 @@ struct Qwen4Engine::Impl {
         if (!r1_morph_spec_on || !sl.morph || cap == 0u || !sl.sync.can_use_mtp()) return false;
         const uint32_t max_k = std::min<uint32_t>(cap, kMaxSpecDraft);
         double morph_exp_acc = 0.0;
-        const uint32_t k_m = sl.morph->propose_chain(std::span<int32_t>(out_toks, max_k), &morph_exp_acc);
+        uint32_t k_m = sl.morph->propose_chain(std::span<int32_t>(out_toks, max_k), &morph_exp_acc);
+        k_m = qwen4_truncate_draft_chain(out_toks, k_m, V, &morph_exp_acc);
         if (k_m == 0u || !(morph_exp_acc > 0.0)) return false;
 
         const uint32_t k_neural = std::max<uint32_t>(1u, select_spec_k(a, max_k));
@@ -4565,12 +4568,14 @@ struct Qwen4Engine::Impl {
                 // stay at 3-gram while actively copying. Extend period-P suffix loops to fill `cap` drafts (LZ77).
                 const uint32_t min_g = mg_set ? prompt_lookup_min_gram_v22() : (sl.lu_active ? 3u : 4u);
                 (void)sl.drafter.propose_with(cap, min_g, lu_toks, &K_lu);
+                K_lu = qwen4_truncate_draft_chain(lu_toks, K_lu, V);
                 if (K_lu > 0u && K_lu < cap) {
                     const uint32_t period = K_lu;
                     for (uint32_t j = period; j < cap; ++j) lu_toks[j] = lu_toks[j - period];
                     K_lu = cap;
                 }
             }
+            K_lu = qwen4_truncate_draft_chain(lu_toks, K_lu, V);
             if (K_lu > 0u) {
                 const uint32_t R_lu = K_lu + 1u;
                 if (sl.sync.remaining_capacity() < R_lu) {
@@ -7796,7 +7801,9 @@ struct Qwen4Engine::Impl {
             } else if (op.kind == BatchMtpDraftOpKind::MorphFill) {
                 dtok_s[0] = a.toks.back();
                 const uint32_t oi = lay.orig_idx[s];
-                for (uint32_t j = 0u; j < K_s; ++j) dtok_s[j + 1u] = orig_morph_toks[oi][j];
+                const uint32_t safe_k = qwen4_truncate_draft_chain(orig_morph_toks[oi], K_s, V);
+                for (uint32_t j = 0u; j < safe_k; ++j) dtok_s[j + 1u] = orig_morph_toks[oi][j];
+                for (uint32_t j = safe_k; j < K_s; ++j) dtok_s[j + 1u] = mc.eos_id;
             } else {
                 slot_dp_tail[s] = draft_plan(a, /*greedy=*/true, /*want_logits=*/false);
                 if (v2 && !draft_tried) { // the first NeuralDraft op drafts every neural slot (all catch-ups are done)
@@ -8280,8 +8287,8 @@ struct Qwen4Engine::Impl {
     // the matching kPromptLogprobs command (out == nullptr / a discarded result), with the same sequence id.
     // =========================================================================================================
     Status prompt_logprobs_body(uint32_t seq, const std::vector<int32_t>& ids, uint32_t top_k, PromptLogprobsResult* out) {
+        Q4_TRY(qwen4_validate_token_ids(ids, V, cfg.max_model_len, "qwen4"));
         const uint32_t P = static_cast<uint32_t>(ids.size());
-        if (P == 0u) return Status::Err(ErrorCode::InvalidArgument, "qwen4: empty prompt");
         SequenceKVState* kv = nullptr;
         Qwen4SlotState* st = nullptr;
         uint32_t idx = 0;
@@ -8306,8 +8313,8 @@ struct Qwen4Engine::Impl {
     Status debug_forward_body(uint32_t seq, const std::vector<int32_t>& ids, const DebugForwardOptions& o,
                               DebugForwardResult* out) {
         *out = DebugForwardResult{};
+        Q4_TRY(qwen4_validate_token_ids(ids, V, cfg.max_model_len, "qwen4 debug_forward"));
         const uint32_t P = static_cast<uint32_t>(ids.size());
-        if (P == 0u) return Status::Err(ErrorCode::InvalidArgument, "qwen4 debug_forward: bad args");
         SequenceKVState* kv = nullptr;
         Qwen4SlotState* st = nullptr;
         uint32_t idx = 0;
@@ -9288,6 +9295,12 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
             }
             const auto stops = I.morph_stop_ids_for(nullptr);
             if (mtok && mtok->vocab_size_real() > 0u) {
+                if (mtok->vocab_size_real() > I.V) {
+                    return Status::Err(ErrorCode::FormatError,
+                                       "qwen4: tokenizer vocab_size_real (" +
+                                           std::to_string(mtok->vocab_size_real()) + ") exceeds model vocab_size (" +
+                                           std::to_string(I.V) + ")");
+                }
                 I.morph_vocab = armature::cache::MorphVocabTable::from_tokenizer(*mtok, stops);
             }
             I.morph_corpus = std::make_shared<armature::cache::MorphSessionCorpus>(
@@ -9471,9 +9484,8 @@ Status Qwen4Engine::submit(GenerationRequest req, TokenCallback on_event) {
 Status Qwen4Engine::eval_prompt_logprobs(const std::vector<int32_t>& ids, uint32_t top_k, PromptLogprobsResult* out) {
     if (out == nullptr) return Status::Err(ErrorCode::InvalidArgument, "qwen4: null out");
     Impl& I = *impl_;
+    Q4_TRY(qwen4_validate_token_ids(ids, I.V, I.cfg.max_model_len, "qwen4"));
     const uint32_t P = static_cast<uint32_t>(ids.size());
-    if (P == 0) return Status::Err(ErrorCode::InvalidArgument, "qwen4: empty prompt");
-    if (P > I.cfg.max_model_len) return Status::Err(ErrorCode::ContextOverflow, "qwen4: prompt exceeds max_model_len");
     if (I.tp_follower()) return Status::Err(ErrorCode::Unsupported, "qwen4 tp: prompt_logprobs runs on rank 0 only");
     const auto t0 = Clock::now();
     std::lock_guard<std::mutex> ex(I.exec_mu);
@@ -9552,9 +9564,10 @@ ServerInfo Qwen4Engine::server_info() const {
 }
 
 Status Qwen4Engine::debug_forward(const std::vector<int32_t>& ids, const DebugForwardOptions& o, DebugForwardResult* out) {
-    if (out == nullptr || ids.empty()) return Status::Err(ErrorCode::InvalidArgument, "qwen4 debug_forward: bad args");
+    if (out == nullptr) return Status::Err(ErrorCode::InvalidArgument, "qwen4 debug_forward: bad args");
     Impl& I = *impl_;
     *out = DebugForwardResult{};
+    Q4_TRY(qwen4_validate_token_ids(ids, I.V, I.cfg.max_model_len, "qwen4 debug_forward"));
     if (I.tp_follower()) return Status::Err(ErrorCode::Unsupported, "qwen4 tp: debug_forward runs on rank 0 only");
     std::lock_guard<std::mutex> ex(I.exec_mu);
     const uint32_t seq = 0x40000000u | (I.next_seq_id++ & 0x3FFFFFFFu);

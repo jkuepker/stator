@@ -20,6 +20,16 @@ namespace {
 
 Status no_table() { return Status::Err(ErrorCode::FormatError, "qwen4 weights: PLE gather: no table bound"); }
 Status bad_row() { return Status::Err(ErrorCode::FormatError, "qwen4 PLE row id out of range"); }
+Status bad_args() { return Status::Err(ErrorCode::InvalidArgument, "qwen4 PLE gather: null buffer"); }
+
+bool ple_geometry_valid(const PleWeights& p) noexcept {
+    if (p.num_heads > kPleHeads) return false;
+    if (uint64_t(p.num_heads) * uint64_t(p.head_dim) > uint64_t(p.embed_dim)) return false;
+    for (uint32_t h = 0; h < p.num_heads; ++h) {
+        if (p.consts.prime[h] == 0u) return false;
+    }
+    return true;
+}
 
 bool ple_batch_enabled() noexcept {
     const char* v = std::getenv(kPleBatchDisableEnv);
@@ -69,6 +79,8 @@ struct GatherJob {
 };
 
 // Rows [r0, r1). Row ids come first so that the copy loop can prefetch one full token (16 table rows) ahead.
+// Defense-in-depth: any row whose token id is OOB (`tok < 0 || (vocab_size > 0 && uint32_t(tok) >= vocab_size)`) is
+// zero-filled without dereferencing `p.table`.
 bool gather_range(const GatherJob& j, uint32_t r0, uint32_t r1) noexcept {
     const PleWeights& p = *j.p;
     const int32_t ctx[2] = {r0 >= 2u ? j.ids[r0 - 2u] : j.ctx[r0], r0 >= 1u ? j.ids[r0 - 1u] : j.ctx[1]};
@@ -76,11 +88,16 @@ bool gather_range(const GatherJob& j, uint32_t r0, uint32_t r1) noexcept {
 
     const uint32_t hd = p.head_dim, nh = p.num_heads;
     for (uint32_t r = r0; r < r1; ++r) {
+        if (!ple_token_in_bounds(j.ids[r], p.vocab_size)) {
+            std::memset(j.row_ids + size_t(r) * kPleHeads, 0, sizeof(uint32_t) * kPleHeads);
+            continue;
+        }
         for (uint32_t h = 0; h < nh; ++h) {
             if (j.row_ids[size_t(r) * kPleHeads + h] >= p.table_rows) return false;
         }
     }
     auto prefetch_token = [&](uint32_t r) {
+        if (!ple_token_in_bounds(j.ids[r], p.vocab_size)) return;
         for (uint32_t h = 0; h < nh; ++h) {
             const uint8_t* src = p.table + uint64_t(j.row_ids[size_t(r) * kPleHeads + h]) * hd;
             for (uint32_t b = 0; b < hd; b += 64u) __builtin_prefetch(src + b, 0, 3);
@@ -89,6 +106,10 @@ bool gather_range(const GatherJob& j, uint32_t r0, uint32_t r1) noexcept {
     if (r0 < r1) prefetch_token(r0);
     for (uint32_t r = r0; r < r1; ++r) {
         if (r + 1u < r1) prefetch_token(r + 1u);
+        if (!ple_token_in_bounds(j.ids[r], p.vocab_size)) {
+            std::memset(j.out + size_t(r) * p.embed_dim, 0, size_t(p.embed_dim) * sizeof(uint16_t));
+            continue;
+        }
         for (uint32_t h = 0; h < nh; ++h) {
             const uint8_t* src = p.table + uint64_t(j.row_ids[size_t(r) * kPleHeads + h]) * hd;
             uint16_t*      dst = j.out + size_t(r) * p.embed_dim + size_t(h) * hd;
@@ -213,6 +234,7 @@ float e4m3_to_f32(uint8_t b) noexcept {
 
 void ple_ngram_row_ids_cpu(const int32_t* ids, uint32_t rows, const int32_t ctx[2], int32_t eos,
                            const PleHashConsts35b& hc, uint32_t* out) {
+    if (rows == 0u || ids == nullptr || ctx == nullptr || out == nullptr) return;
     auto hist = [&](int64_t t) -> int32_t { return t == 0 ? ctx[0] : (t == 1 ? ctx[1] : ids[t - 2]); };
     for (uint32_t r = 0; r < rows; ++r) {
         const int64_t t = int64_t(r) + 2;
@@ -223,7 +245,8 @@ void ple_ngram_row_ids_cpu(const int32_t* ids, uint32_t rows, const int32_t ctx[
         const uint64_t m3 = m2 ^ (uint64_t(uint32_t(s2)) * hc.mult[2]);
         for (uint32_t h = 0; h < kPleHeads; ++h) {
             const uint64_t mixed = h < 8 ? m2 : m3;
-            out[size_t(r) * kPleHeads + h] = uint32_t(mixed % hc.prime[h]) + hc.off[h];
+            out[size_t(r) * kPleHeads + h] =
+                (hc.prime[h] == 0u) ? 0u : (uint32_t(mixed % hc.prime[h]) + hc.off[h]);
         }
     }
 }
@@ -231,10 +254,18 @@ void ple_ngram_row_ids_cpu(const int32_t* ids, uint32_t rows, const int32_t ctx[
 Status ple_gather_rows_scalar_cpu(const PleWeights& p, const int32_t* ids, uint32_t rows, const int32_t ctx[2],
                                   int32_t eos, uint32_t* row_scratch, uint16_t* out_bf16) {
     if (!p.present || p.table == nullptr) return no_table();
+    if (rows == 0u) return Status::Ok();
+    if (ids == nullptr || ctx == nullptr || row_scratch == nullptr || out_bf16 == nullptr) return bad_args();
+    if (!ple_geometry_valid(p)) return bad_row();
     const std::array<float, 256>& lut = e4m3_lut();
     ple_ngram_row_ids_cpu(ids, rows, ctx, eos, p.consts, row_scratch);
     const uint32_t hd = p.head_dim, nh = p.num_heads, Pd = p.embed_dim;
     for (uint32_t r = 0; r < rows; ++r) {
+        if (!ple_token_in_bounds(ids[r], p.vocab_size)) {
+            std::memset(row_scratch + size_t(r) * kPleHeads, 0, sizeof(uint32_t) * kPleHeads);
+            std::memset(out_bf16 + size_t(r) * Pd, 0, size_t(Pd) * sizeof(uint16_t));
+            continue;
+        }
         for (uint32_t h = 0; h < nh; ++h) {
             const uint32_t row = row_scratch[size_t(r) * kPleHeads + h];
             if (row >= p.table_rows) return bad_row();
@@ -250,6 +281,9 @@ Status ple_gather_rows_cpu(const PleWeights& p, const int32_t* ids, uint32_t row
                            uint32_t* row_scratch, uint16_t* out_bf16) {
     if (!ple_batch_enabled()) return ple_gather_rows_scalar_cpu(p, ids, rows, ctx, eos, row_scratch, out_bf16);
     if (!p.present || p.table == nullptr) return no_table();
+    if (rows == 0u) return Status::Ok();
+    if (ids == nullptr || ctx == nullptr || row_scratch == nullptr || out_bf16 == nullptr) return bad_args();
+    if (!ple_geometry_valid(p)) return bad_row();
     GatherJob j;
     j.p = &p; j.ids = ids; j.ctx = ctx; j.lut = scaled_lut(p.scale);
     j.row_ids = row_scratch; j.out = out_bf16; j.rows = rows; j.eos = eos;
