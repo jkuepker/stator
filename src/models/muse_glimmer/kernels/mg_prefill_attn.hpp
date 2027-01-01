@@ -178,8 +178,8 @@ Status mg_prefill_full_attn_gqa_mma(cudaStream_t stream, const uint16_t* q_bf16,
 // (cudaFuncGetAttributes): max localSizeBytes (must be 0), max numRegs, number of kernels inspected (8).
 Status mg_prefill_attn_gqa_mma_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs,
                                                      uint32_t* num_kernels);
-// Same over the 4 mg_prefill_gqa_attn_kvreuse_kernel<kPaged, kGated> instantiations (max_regs must be <= 128: 512
-// threads x 128 registers is the whole SM register file).
+// Same over the 4 mg_prefill_gqa_attn_kvreuse_kernel<kPaged, kGated> instantiations (12 warps = 384 threads/CTA:
+// REG <= 168, STACK:0 LOCAL:0).
 Status mg_prefill_attn_kvreuse_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs,
                                                      uint32_t* num_kernels);
 

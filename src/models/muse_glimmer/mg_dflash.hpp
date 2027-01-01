@@ -170,10 +170,12 @@ inline constexpr uint32_t kMgDfTopK       = 16;
 inline constexpr uint32_t kMgDfMaxTaps    = 16;
 inline constexpr uint32_t kMgDfMaxLayers  = 32;
 inline constexpr uint32_t kMgDfChunkRows  = 16;    // ingest rows per GEMV chunk (mg_nvfp4_gemv_exact R <= 16)
-inline constexpr uint32_t kMgDfStepVerify = 2;     // GraphKey::step_kind of the engine's deferred-commit spec verify
-inline constexpr uint32_t kMgDfStepCommit = 3;     // ... of the engine's post-acceptance SWA ring commit
-inline constexpr uint32_t kMgDfStepBody   = 6;     // ... of the drafter block body
-inline constexpr uint32_t kMgDfStepIngest = 7;     // ... of a <= 16-row drafter ingest
+inline constexpr uint32_t kMgDfStepVerify    = 2;  // GraphKey::step_kind of the engine's deferred-commit spec verify
+inline constexpr uint32_t kMgDfStepCommit    = 3;  // ... of the engine's post-acceptance SWA ring commit
+inline constexpr uint32_t kMgDfStepBody      = 6;  // ... of the drafter block body
+inline constexpr uint32_t kMgDfStepIngest    = 7;  // ... of a <= 16-row drafter ingest
+inline constexpr uint32_t kMgDfStepBodyBatch = 10; // ... of Round 2 batched drafter block body (c = 2..4)
+inline constexpr uint32_t kMgDfMaxBatchSlots = 4;  // max slots per propose_batch (4 x 16 = 64 rows)
 inline constexpr const char* kMgDfNoGraphsEnv = "STATOR_NO_MG_DFLASH_GRAPHS";
 inline constexpr const char* kMgDfNoSuffixEnv = "STATOR_NO_MG_DFLASH_SUFFIX";
 inline constexpr const char* kMgDfNoMmaEnv    = "STATOR_NO_MG_DFLASH_MMA";
@@ -540,6 +542,21 @@ struct MgDFlashOptions {
     bool               smart_tree         = true;     // run the best-first tree selector (engine: tree verify on)
 };
 
+// Round 2 batched propose / ingest descriptors (c = 2..4).
+struct MgDfProposeReq {
+    uint32_t slot       = 0;
+    int32_t  anchor_tok = 0;
+    uint32_t anchor_pos = 0;
+    uint32_t k_req      = 0;
+};
+
+struct MgDfIngestItem {
+    uint32_t slot     = 0;
+    uint32_t pos0     = 0;
+    uint32_t n        = 0;
+    uint32_t tap_row0 = 0;
+};
+
 class MgDFlashDrafter final {
 public:
     // `path`: drafter directory (config.json + one or more *.safetensors) or a *.safetensors file with config.json beside.
@@ -565,6 +582,11 @@ public:
     bool     kp_nvfp4_enabled() const noexcept;     // a_kp / m_kp quantized to NVFP4 at load (Wave F3; default ON)
     uint32_t mxf4_terms() const noexcept;           // body activation terms (1 | 2; 0 while the W4A4 body is off)
     uint32_t suffix_max_k() const noexcept;         // STATOR_MG_SUFFIX_MAX_K (latched at create(), 1..63)
+    bool     batch_draft_enabled() const noexcept;  // Round 2 batched propose / ingest (rollback STATOR_NO_MG_R2_BATCH_DRAFT=1)
+    bool     batch_sweep_enabled() const noexcept;  // true when batched single-sweep body_batch path is active
+    uint64_t batch_propose_calls() const noexcept;  // multi-slot propose_batch calls executed (count >= 2)
+    uint64_t batch_propose_sweeps() const noexcept; // single-sweep body_batch executions (subset of batch_propose_calls)
+    uint64_t batch_ingest_calls() const noexcept;   // multi-slot ingest_batch single-sweep executions (count >= 2)
     uint64_t graph_captures() const noexcept;
     uint64_t graph_launches() const noexcept;
 
@@ -576,6 +598,9 @@ public:
     // Ingest target tap rows [tap_row0, tap_row0 + n) of MgDFlashTarget::taps as positions [pos0, pos0 + n).
     // Requires pos0 <= slot_kv_len(slot); afterwards kv_len = pos0 + n.
     Status   ingest(CudaStream& stream, uint32_t slot, uint32_t pos0, uint32_t n, uint32_t tap_row0 = 0);
+    // Round 2: batch-ingest contiguous tap slices of `count` distinct slots in ONE fc + 5 x k|v weight sweep.
+    // items[i].tap_row0 must equal items[0].tap_row0 + sum_{j < i} items[j].n.
+    Status   ingest_batch(CudaStream& stream, const MgDfIngestItem* items, uint32_t count);
     // Prefill append: like ingest but only requires pos0 == slot_kv_len(slot) (mg_df_detail::ingest_append_ok), so the
     // rows after a skip_to can be ingested chunk by chunk. The window is checked by the next propose.
     Status   ingest_append(CudaStream& stream, uint32_t slot, uint32_t pos0, uint32_t n, uint32_t tap_row0 = 0);
@@ -588,6 +613,9 @@ public:
     // stream's next synchronize.
     Status   propose(CudaStream& stream, uint32_t slot, int32_t anchor_tok, uint32_t anchor_pos, uint32_t k_req,
                      MgDFlashProposal* out, bool need_host_pack = true);
+    // Round 2 (c = 2..4, TP = 1): propose draft blocks for `count` in [1, kMgDfMaxBatchSlots] distinct slots in ONE
+    // batched 5-layer + lm_head weight sweep (or pipelined bodies on fallback) and ONE host synchronize.
+    Status   propose_batch(CudaStream& stream, const MgDfProposeReq* reqs, uint32_t count, MgDFlashProposal* outs);
     // Gated suffix bypass over the accepted history (last token = anchor); false when disabled / no strong match.
     bool     try_suffix_propose(const std::vector<int32_t>& history, uint32_t k_max, MgDFlashProposal* out) const;
     // Same gate / k / ids as try_suffix_propose(history, min(k_max_ext, 15)), plus ext_k / ext_ids extended up to
