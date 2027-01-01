@@ -216,20 +216,22 @@ __global__ void qw4_solospec_block_moe_route_screen(const uint16_t* __restrict__
         const float*   pr   = probs + uint64_t(r) * E;
         int32_t*       rids = ids + uint64_t(r) * Ke;
         uint16_t*      rw   = weights + uint64_t(r) * Ke;
-        float          tmpw[kSoloSpecMaxDraftExp];
         float          sum  = 0.0f;
         const float    eta  = (p.eta > 0.0f) ? p.eta : 1.0f;
+        // rho^eta is recomputed in the normalisation pass (<= kSoloSpecMaxDraftExp powf) instead of being kept in a
+        // runtime-indexed local array, which would live in a 128-byte stack frame. Same inputs => same bits.
+        const auto gate_pow = [pr, eta](int32_t e) -> float {
+            const float pv = fmaxf(0.0f, pr[e]);
+            return (pv > 0.0f) ? powf(pv, eta) : 0.0f;
+        };
         for (uint32_t j = 0u; j < Ke; ++j) {
             const int32_t e = tg_shared[j];
             rids[j]         = e;
-            const float pv  = fmaxf(0.0f, pr[e]);
-            const float wv  = (pv > 0.0f) ? powf(pv, eta) : 0.0f;
-            tmpw[j]         = wv;
-            sum            += wv;
+            sum            += gate_pow(e);
         }
         if (sum > 1e-12f) {
             const float inv = 1.0f / sum;
-            for (uint32_t j = 0u; j < Ke; ++j) rw[j] = qw4_f2bf(tmpw[j] * inv);
+            for (uint32_t j = 0u; j < Ke; ++j) rw[j] = qw4_f2bf(gate_pow(tg_shared[j]) * inv);
         } else {
             const uint16_t eq = qw4_f2bf(1.0f / float(Ke));
             for (uint32_t j = 0u; j < Ke; ++j) rw[j] = eq;

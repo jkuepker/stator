@@ -72,6 +72,17 @@ __device__ __forceinline__ void qw4_unpack8(uint4 q, float* f) {
     f[6] = __uint_as_float(q.w << 16); f[7] = __uint_as_float(q.w & 0xFFFF0000u);
 }
 
+// Cursor-free ping-pong selection (Round 2 BatchMtp V2): `in` / `out` arrive as halves 0 / 1 and are swapped when the
+// per-slot cursor bit is set in the device control word. cur_flags == nullptr => the launcher's pointers verbatim.
+template <typename T>
+__device__ __forceinline__ void qw4_cursor_select(const uint32_t* cur_flags, uint32_t cur_mask, const T*& in, T*& out) {
+    if (cur_flags != nullptr && (*cur_flags & cur_mask) != 0u) {
+        const T* half0 = in;
+        in             = out;
+        out            = const_cast<T*>(half0);
+    }
+}
+
 // 4 BF16 packed in a uint2.
 __device__ __forceinline__ void qw4_unpack4(uint2 q, float* f) {
     f[0] = __uint_as_float(q.x << 16); f[1] = __uint_as_float(q.x & 0xFFFF0000u);
@@ -280,14 +291,14 @@ cudaError_t launch_rope64(cudaStream_t s, const Qw4RopeParams& p, const uint16_t
 // qw4_gdn_exact.cu
 cudaError_t launch_gdn_conv(cudaStream_t s, const Qw4GdnConvParams& p, const uint16_t* mixed,
                             const uint16_t* state_in, const uint16_t* w, uint16_t* y, uint16_t* state_out,
-                            uint8_t* tape);
+                            uint8_t* tape, const uint32_t* cur_flags = nullptr, uint32_t cur_mask = 0u);
 cudaError_t launch_ring_commit(cudaStream_t s, const Qw4RingCommitParams& p, const uint16_t* old_state,
                                const uint8_t* rows, uint16_t* new_state);
 cudaError_t launch_gdn_gates(cudaStream_t s, const Qw4GdnGatesParams& p, const uint16_t* a, const uint16_t* b,
                              const uint16_t* a_log, const uint16_t* dt_bias, float* beta, float* g);
 cudaError_t launch_gdn_recurrent(cudaStream_t s, const Qw4GdnParams& p, const uint16_t* qkv, const float* beta,
                                  const float* g, const float* state_in, float* state_out, uint16_t* out,
-                                 uint8_t* tape);
+                                 uint8_t* tape, const uint32_t* cur_flags = nullptr, uint32_t cur_mask = 0u);
 cudaError_t launch_gdn_replay(cudaStream_t s, const Qw4GdnParams& p, const uint8_t* tape, const float* state_in,
                               float* state_out);
 cudaError_t launch_gdn_chunk(cudaStream_t s, const Qw4GdnChunkParams& p, const uint16_t* qkv, const float* beta,
@@ -318,6 +329,6 @@ cudaError_t launch_ple_gate(cudaStream_t s, const Qw4PleGateParams& p, const uin
                             const uint16_t* v, uint16_t* g);
 cudaError_t launch_ple_conv(cudaStream_t s, const Qw4PleConvParams& p, const uint16_t* gn, const uint16_t* ring_in,
                             const uint16_t* w, const uint16_t* gv, uint16_t* x, uint16_t* ple_out,
-                            uint16_t* ring_out);
+                            uint16_t* ring_out, const uint32_t* cur_flags = nullptr, uint32_t cur_mask = 0u);
 
 } // namespace stator::qwen4::detail

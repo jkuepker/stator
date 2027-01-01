@@ -271,6 +271,15 @@ __global__ void qw4_head_screen_quant(const uint16_t* w, uint8_t* wq, float* sca
     }
 }
 
+// acc[chunk] += v for a runtime chunk in 0..3 with compile-time register indices only (a runtime-indexed acc[] would be
+// demoted to the local stack). The selected accumulator still sees exactly one FP64 add per call, in the same order.
+__device__ __forceinline__ void hs_chunk_add(double (&acc)[4], uint32_t chunk, double v) {
+#pragma unroll
+    for (uint32_t c = 0u; c < 4u; ++c) {
+        acc[c] = (c == chunk) ? acc[c] + v : acc[c];
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // qw4_head_screen_prep. Grid 1 x 256: reset the work block, ||x||_2 and 4-chunk ||x_c||_2 upper bounds (double
 // accumulation, rounded up via 1.001).
@@ -281,7 +290,7 @@ __global__ void qw4_head_screen_prep(Qw4HeadScreenWork* work, const uint16_t* x,
     double            s_chunk[4]  = {0.0, 0.0, 0.0, 0.0};
     for (uint32_t d = threadIdx.x; d < dim; d += 256u) {
         const double xv = hs_f2d(qw4_bf2f(x[d]));
-        s_chunk[hs_blk_chunk(d >> 4, nblk)] += xv * xv;
+        hs_chunk_add(s_chunk, hs_blk_chunk(d >> 4, nblk), xv * xv);
     }
     double s = 0.0;
 #pragma unroll
@@ -459,7 +468,7 @@ __global__ void qw4_head_screen_prep_batch(const Qw4BatchCtrl* ctrl, Qw4HeadScre
     double            s_chunk[4] = {0.0, 0.0, 0.0, 0.0};
     for (uint32_t d = threadIdx.x; d < dim; d += 256u) {
         const double xv = hs_f2d(qw4_bf2f(xb[d]));
-        s_chunk[hs_blk_chunk(d >> 4, nblk)] += xv * xv;
+        hs_chunk_add(s_chunk, hs_blk_chunk(d >> 4, nblk), xv * xv);
     }
     double s = 0.0;
 #pragma unroll
@@ -941,8 +950,8 @@ __global__ void qw4_head_screen_draft_quant(const uint16_t* w, uint8_t* wq, uint
             const double   w1   = hs_f2d(wv[8u + e]);
             const double   e0   = w0 - hs_f2d(hs_e2m1_to_f32(n0)) * dsb;
             const double   e1   = w1 - hs_f2d(hs_e2m1_to_f32(n1)) * dsb;
-            se[chunk] += e0 * e0 + e1 * e1;
-            sw[chunk] += w0 * w0 + w1 * w1;
+            hs_chunk_add(se, chunk, e0 * e0 + e1 * e1);
+            hs_chunk_add(sw, chunk, w0 * w0 + w1 * w1);
         }
     }
 
@@ -1647,6 +1656,75 @@ __global__ void qw4_head_screen_pass1_nvfp4_v21(const uint8_t* wq, const uint8_t
 // v0.9 kBucket = 16 cliff, where every warp re-read the whole 64 KiB x block through L1 (thrashed by the streaming
 // weights) for every vocabulary row.
 //
+// Per-batch-row accumulators as a recursive list of SCALAR members. Every access is resolved by template recursion, so
+// no array is ever indexed (not even by an about-to-be-unrolled loop counter) and the frame always decomposes into
+// registers: the former float acc0[kBucket] / acc1[kBucket] left kBucket * 4 B on the local stack for kBucket 2, 4, 16.
+template <uint32_t kN>
+struct HsV12Acc {
+    float             a0 = 0.0f;
+    float             a1 = 0.0f;
+    HsV12Acc<kN - 1u> next;
+};
+template <>
+struct HsV12Acc<0u> {};
+
+// Quarter `qtr` of chunk `c` against batch rows kB .. kBucket - 1 (ascending, live rows only): == the former
+// `for b { if (b < B) { a = acc[b]; for j { a = hs_fma(wf[j], xf[j], a); } acc[b] = a; } }`.
+template <uint32_t kB, uint32_t kBucket, bool kXs, bool kFirst>
+__device__ __forceinline__ void hs_v12_dot_rows(HsV12Acc<kBucket - kB>& acc, const uint4* xsrc, uint32_t nx4,
+                                                uint32_t c, uint32_t qtr, const float (&wf)[8], uint32_t B) {
+    if constexpr (kB < kBucket) {
+        if (kB < B) {
+            uint4 xv;
+            if constexpr (kXs) {
+                xv = xsrc[kB * nx4 + hs_x16_slot(c, qtr)]; // swizzled SMEM unit
+            } else {
+                xv = __ldg(&xsrc[uint64_t(kB) * nx4 + ((c << 2) | qtr)]); // linear global unit
+            }
+            float xf[8];
+            qw4_unpack8(xv, xf);
+            float a;
+            if constexpr (kFirst) {
+                a = acc.a0;
+            } else {
+                a = acc.a1;
+            }
+#pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                a = hs_fma(wf[j], xf[j], a);
+            }
+            if constexpr (kFirst) {
+                acc.a0 = a;
+            } else {
+                acc.a1 = a;
+            }
+        }
+        hs_v12_dot_rows<kB + 1u, kBucket, kXs, kFirst>(acc.next, xsrc, nx4, c, qtr, wf, B);
+    }
+}
+
+// Row epilogue: hs_add(acc0, acc1), warp reduction, s_row scale, approx store and the per-warp best key.
+template <uint32_t kB, uint32_t kBucket>
+__device__ __forceinline__ void hs_v12_finish_rows(const HsV12Acc<kBucket - kB>& acc, float* approx,
+                                                   unsigned long long (*warp_best)[kBucket], float rscale,
+                                                   uint32_t row, uint32_t vocab, uint32_t B, uint32_t warp,
+                                                   uint32_t lane) {
+    if constexpr (kB < kBucket) {
+        if (kB < B) { // block-uniform
+            const float sum = hs_warp_sum(hs_add(acc.a0, acc.a1));
+            if (lane == 0u) {
+                const float a                      = hs_mul(rscale, sum);
+                approx[uint64_t(kB) * vocab + row] = a;
+                const unsigned long long k         = qw4_hs_pack(a, row);
+                if (k > warp_best[warp][kB]) {
+                    warp_best[warp][kB] = k;
+                }
+            }
+        }
+        hs_v12_finish_rows<kB + 1u, kBucket>(acc.next, approx, warp_best, rscale, row, vocab, B, warp, lane);
+    }
+}
+
 // Row loop of qw4_head_screen_pass1_nvfp4_batch_v12 (warp per vocabulary row, grid-stride). kXs: `xsrc` is the
 // swizzled SMEM copy (plain LDS.128 at hs_x16_slot); !kXs: `xsrc` is global x read via __ldg at the linear unit. Split
 // at compile time so each instantiation issues exactly ONE kind of x load (no speculated dual loads).
@@ -1673,13 +1751,7 @@ __device__ __forceinline__ void hs_nvfp4_batch_v12_rows(const uint8_t* wq, const
         const uint32_t  row_next = row + row_step;
         const uint4*    wr       = reinterpret_cast<const uint4*>(wq + uint64_t(row) * q_stride);
         const uint16_t* sr       = reinterpret_cast<const uint16_t*>(sb + uint64_t(row) * sb_stride);
-        float           acc0[kBucket];
-        float           acc1[kBucket];
-#pragma unroll
-        for (uint32_t b = 0u; b < kBucket; ++b) {
-            acc0[b] = 0.0f;
-            acc1[b] = 0.0f;
-        }
+        HsV12Acc<kBucket> acc; // zero-initialised scalars, one (acc0, acc1) pair per batch row
         for (uint32_t c = lane; c < nchunk; c += 32u) {
             const uint4    q  = qn;
             const uint32_t s2 = sn;
@@ -1698,46 +1770,15 @@ __device__ __forceinline__ void hs_nvfp4_batch_v12_rows(const uint8_t* wq, const
             for (uint32_t qtr = 0u; qtr < 4u; ++qtr) {
                 float wf[8];
                 hs_nvfp4_dequant8_q(qp[qtr], (qtr < 2u) ? h_sb0 : h_sb1, wf);
-#pragma unroll
-                for (uint32_t b = 0u; b < kBucket; ++b) {
-                    if (b < B) {
-                        uint4 xv;
-                        if constexpr (kXs) {
-                            xv = xsrc[b * nx4 + hs_x16_slot(c, qtr)]; // swizzled SMEM unit
-                        } else {
-                            xv = __ldg(&xsrc[uint64_t(b) * nx4 + ((c << 2) | qtr)]); // linear global unit
-                        }
-                        float xf[8];
-                        qw4_unpack8(xv, xf);
-                        float a = (qtr < 2u) ? acc0[b] : acc1[b]; // compile-time indices (fully unrolled)
-#pragma unroll
-                        for (uint32_t j = 0u; j < 8u; ++j) {
-                            a = hs_fma(wf[j], xf[j], a);
-                        }
-                        if (qtr < 2u) {
-                            acc0[b] = a;
-                        } else {
-                            acc1[b] = a;
-                        }
-                    }
+                if (qtr < 2u) { // compile-time (fully unrolled)
+                    hs_v12_dot_rows<0u, kBucket, kXs, true>(acc, xsrc, nx4, c, qtr, wf, B);
+                } else {
+                    hs_v12_dot_rows<0u, kBucket, kXs, false>(acc, xsrc, nx4, c, qtr, wf, B);
                 }
             }
         }
         const float rscale = __ldg(&s_row[row]);
-#pragma unroll
-        for (uint32_t b = 0u; b < kBucket; ++b) {
-            if (b < B) {
-                const float sum = hs_warp_sum(hs_add(acc0[b], acc1[b]));
-                if (lane == 0u) {
-                    const float              a        = hs_mul(rscale, sum);
-                    approx[uint64_t(b) * vocab + row] = a;
-                    const unsigned long long k        = qw4_hs_pack(a, row);
-                    if (k > warp_best[warp][b]) {
-                        warp_best[warp][b] = k;
-                    }
-                }
-            }
-        }
+        hs_v12_finish_rows<0u, kBucket>(acc, approx, warp_best, rscale, row, vocab, B, warp, lane);
     }
 }
 

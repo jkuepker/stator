@@ -80,13 +80,15 @@ __device__ __forceinline__ uint32_t qw4_tape_b_off(uint32_t hk, uint32_t hv) { r
 // ---------------------------------------------------------------------------------------------------------------
 // qw4_gdn_conv. state_out must not alias state_in. Grid (ceil(C / 256), R) x 256. Any R (prefill uses it too).
 // ---------------------------------------------------------------------------------------------------------------
-__global__ void qw4_gdn_conv(const uint16_t* mixed, const uint16_t* state_in, const uint16_t* w, uint16_t* y, uint16_t* state_out, uint8_t* tape, Qw4GdnConvParams p) {
+__global__ void qw4_gdn_conv(const uint16_t* mixed, const uint16_t* state_in, const uint16_t* w, uint16_t* y, uint16_t* state_out, uint8_t* tape, Qw4GdnConvParams p,
+                             const uint32_t* cur_flags, uint32_t cur_mask) {
     const uint32_t ch = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t r  = blockIdx.y;
     const uint32_t C  = p.channels;
     if (ch >= C || r >= p.rows) {
         return;
     }
+    qw4_cursor_select(cur_flags, cur_mask, state_in, state_out);
     float acc = 0.0f;
 #pragma unroll
     for (uint32_t j = 0u; j < QW4_GDN_CONV_K; ++j) {
@@ -113,7 +115,8 @@ __global__ void qw4_gdn_conv(const uint16_t* mixed, const uint16_t* state_in, co
 // Row-tiled shift-register conv for rows >= 16: loads w[0..3] once per channel and slides a 3-element window.
 // Grid (ceil(C / 256), ceil(rows / 64)) x 256. 0-bit identical to qw4_gdn_conv.
 __global__ void qw4_gdn_conv_tiled(const uint16_t* mixed, const uint16_t* state_in, const uint16_t* w,
-                                   uint16_t* y, uint16_t* state_out, uint8_t* tape, Qw4GdnConvParams p) {
+                                   uint16_t* y, uint16_t* state_out, uint8_t* tape, Qw4GdnConvParams p,
+                                   const uint32_t* cur_flags, uint32_t cur_mask) {
     const uint32_t ch = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t C  = p.channels;
     if (ch >= C) {
@@ -124,6 +127,7 @@ __global__ void qw4_gdn_conv_tiled(const uint16_t* mixed, const uint16_t* state_
         return;
     }
     const uint32_t r1 = qw4_minu(r0 + kQw4ConvTileRows, p.rows);
+    qw4_cursor_select(cur_flags, cur_mask, state_in, state_out);
 
     float w0;
     float w1;
@@ -604,11 +608,13 @@ __device__ __forceinline__ void qw4_gdn_load_kq_fused8(float kraw, float qraw, f
 // ---------------------------------------------------------------------------------------------------------------
 template <uint32_t kWarps, bool kFused = false>
 __launch_bounds__(kWarps * 32u, kWarps == 8u ? 4 : 1)
-__global__ void qw4_gdn_recurrent(const uint16_t* qkv, const float* beta, const float* g, const float* state_in, float* state_out, uint16_t* out, uint8_t* tape, Qw4GdnParams p) {
+__global__ void qw4_gdn_recurrent(const uint16_t* qkv, const float* beta, const float* g, const float* state_in, float* state_out, uint16_t* out, uint8_t* tape, Qw4GdnParams p,
+                                  const uint32_t* cur_flags, uint32_t cur_mask) {
     static_assert(QW4_GDN_DK == 128u && QW4_GDN_DV == 128u, "qw4_gdn_recurrent assumes DK == DV == 128");
     static_assert(kWarps == 4u || kWarps == 8u, "kWarps must be 4 or 8");
     static_assert(!kFused || kWarps == 8u, "kFused is only defined for kWarps == 8");
     constexpr uint32_t kK = QW4_GDN_DK / kWarps;
+    qw4_cursor_select(cur_flags, cur_mask, state_in, state_out);
     __shared__ float tg_k[QW4_GDN_DK];
     __shared__ float tg_q[QW4_GDN_DK];
     __shared__ float tg_red[kFused ? 8 : 4];
@@ -741,9 +747,10 @@ __launch_bounds__(512, 1)
 __global__ void qw4_gdn_recurrent_norm_v21(const uint16_t* qkv, const float* beta, const float* g,
                                            const float* state_in, float* state_out, const uint16_t* z,
                                            const uint16_t* norm_w, uint16_t* norm_out, uint16_t* raw_out, uint8_t* tape,
-                                           Qw4GdnRecNormV21Params p) {
+                                           Qw4GdnRecNormV21Params p, const uint32_t* cur_flags, uint32_t cur_mask) {
     static_assert(QW4_GDN_DK == 128u && QW4_GDN_DV == 128u, "qw4_gdn_recurrent_norm_v21 assumes DK == DV == 128");
     constexpr uint32_t kK = QW4_GDN_DK / 8u; // 16
+    qw4_cursor_select(cur_flags, cur_mask, state_in, state_out);
 
     __shared__ float                  tg_k[QW4_GDN_DK];
     __shared__ float                  tg_q[QW4_GDN_DK];
@@ -1551,13 +1558,14 @@ __global__ void qw4_gdn_chunk_scan(const float* work, const float* state_in, flo
 // ===============================================================================================================
 cudaError_t launch_gdn_conv(cudaStream_t s, const Qw4GdnConvParams& p, const uint16_t* mixed,
                             const uint16_t* state_in, const uint16_t* w, uint16_t* y, uint16_t* state_out,
-                            uint8_t* tape) {
+                            uint8_t* tape, const uint32_t* cur_flags, uint32_t cur_mask) {
     if (p.rows >= kQw4ConvFastMinRows && !qw4_gdn_fast_disabled()) {
         qw4_gdn_conv_tiled<<<dim3(qw4_ceil_div(p.channels, 256u), qw4_ceil_div(p.rows, kQw4ConvTileRows)),
-                             dim3(256), 0, s>>>(mixed, state_in, w, y, state_out, tape, p);
+                             dim3(256), 0, s>>>(mixed, state_in, w, y, state_out, tape, p, cur_flags,
+                                                cur_mask);
     } else {
         qw4_gdn_conv<<<dim3(qw4_ceil_div(p.channels, 256u), p.rows), dim3(256), 0, s>>>(mixed, state_in, w, y,
-                                                                                         state_out, tape, p);
+                                                                                         state_out, tape, p, cur_flags, cur_mask);
     }
     return cudaGetLastError();
 }
@@ -1580,13 +1588,16 @@ bool qw4_v18_gdn_rec_v2_selected() { return !qw4_gdn_fast_disabled() && !qw4_gdn
 
 cudaError_t launch_gdn_recurrent(cudaStream_t s, const Qw4GdnParams& p, const uint16_t* qkv, const float* beta,
                                  const float* g, const float* state_in, float* state_out, uint16_t* out,
-                                 uint8_t* tape) {
+                                 uint8_t* tape, const uint32_t* cur_flags, uint32_t cur_mask) {
     if (qw4_v18_gdn_rec_v2_selected()) {
-        qw4_gdn_recurrent<8u, true><<<dim3(2, p.hv), dim3(256), 0, s>>>(qkv, beta, g, state_in, state_out, out, tape, p);
+        qw4_gdn_recurrent<8u, true><<<dim3(2, p.hv), dim3(256), 0, s>>>(qkv, beta, g, state_in, state_out, out, tape, p,
+                                                                   cur_flags, cur_mask);
     } else if (qw4_gdn_fast_disabled()) {
-        qw4_gdn_recurrent<4u><<<dim3(2, p.hv), dim3(128), 0, s>>>(qkv, beta, g, state_in, state_out, out, tape, p);
+        qw4_gdn_recurrent<4u><<<dim3(2, p.hv), dim3(128), 0, s>>>(qkv, beta, g, state_in, state_out, out, tape, p,
+                                                                   cur_flags, cur_mask);
     } else {
-        qw4_gdn_recurrent<8u><<<dim3(2, p.hv), dim3(256), 0, s>>>(qkv, beta, g, state_in, state_out, out, tape, p);
+        qw4_gdn_recurrent<8u><<<dim3(2, p.hv), dim3(256), 0, s>>>(qkv, beta, g, state_in, state_out, out, tape, p,
+                                                                   cur_flags, cur_mask);
     }
     return cudaGetLastError();
 }
@@ -1806,13 +1817,13 @@ bool gdn_recurrent_norm_v21(CudaStream& s, const GdnRecurrentNormArgs& a, Status
             a.qkv.dev_ptr<const uint16_t>(), a.beta.dev_ptr<const float>(), a.g.dev_ptr<const float>(),
             a.state_in.dev_ptr<const float>(), a.state_out.dev_ptr<float>(), a.z.dev_ptr<const uint16_t>(),
             a.norm_w.dev_ptr<const uint16_t>(), a.norm_out.dev_ptr<uint16_t>(), a.raw_out.dev_ptr<uint16_t>(),
-            tape_on ? a.tape.dev_ptr<uint8_t>() : nullptr, p);
+            tape_on ? a.tape.dev_ptr<uint8_t>() : nullptr, p, a.cursor_flags, a.cursor_mask);
     } else {
         q4d::qw4_gdn_recurrent_norm_v21<false><<<dim3(1, a.hv), dim3(512), 0, st>>>(
             a.qkv.dev_ptr<const uint16_t>(), a.beta.dev_ptr<const float>(), a.g.dev_ptr<const float>(),
             a.state_in.dev_ptr<const float>(), a.state_out.dev_ptr<float>(), a.z.dev_ptr<const uint16_t>(),
             a.norm_w.dev_ptr<const uint16_t>(), a.norm_out.dev_ptr<uint16_t>(), nullptr,
-            tape_on ? a.tape.dev_ptr<uint8_t>() : nullptr, p);
+            tape_on ? a.tape.dev_ptr<uint8_t>() : nullptr, p, a.cursor_flags, a.cursor_mask);
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {

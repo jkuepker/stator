@@ -938,7 +938,8 @@ Status Qwen4Kernels::gdn_conv(CudaStream& s, const GdnConvArgs& a) const {
     QW4_CUDA(detail::launch_gdn_conv(raw(s), p, a.mixed.dev_ptr<const uint16_t>(), a.state_in.dev_ptr<const uint16_t>(),
                                      a.w.dev_ptr<const uint16_t>(), a.y.dev_ptr<uint16_t>(),
                                      a.state_out.dev_ptr<uint16_t>(),
-                                     (a.write_tape && a.rows > 1) ? a.tape.dev_ptr<uint8_t>() : nullptr),
+                                     (a.write_tape && a.rows > 1) ? a.tape.dev_ptr<uint8_t>() : nullptr, a.cursor_flags,
+                                     a.cursor_mask),
              "gdn_conv");
     return Status::Ok();
 }
@@ -1016,7 +1017,7 @@ Status Qwen4Kernels::gdn_recurrent(CudaStream& s, const GdnRecurrentArgs& a) con
                                           a.g.dev_ptr<const float>(), a.state_in.dev_ptr<const float>(),
                                           a.state_out.dev_ptr<float>(),
                                           a.write_out ? a.out.dev_ptr<uint16_t>() : nullptr,
-                                          tape ? a.tape.dev_ptr<uint8_t>() : nullptr),
+                                          tape ? a.tape.dev_ptr<uint8_t>() : nullptr, a.cursor_flags, a.cursor_mask),
              "gdn_recurrent");
     return Status::Ok();
 }
@@ -1284,7 +1285,7 @@ Status Qwen4Kernels::ple_conv(CudaStream& s, const PleConvArgs& a) const {
     QW4_CUDA(detail::launch_ple_conv(raw(s), p, a.gn.dev_ptr<const uint16_t>(), a.ring_in.dev_ptr<const uint16_t>(),
                                      a.w.dev_ptr<const uint16_t>(), a.g.dev_ptr<const uint16_t>(),
                                      a.x.dev_ptr<uint16_t>(), a.write_ple ? a.ple_out.dev_ptr<uint16_t>() : nullptr,
-                                     a.ring_out.dev_ptr<uint16_t>()),
+                                     a.ring_out.dev_ptr<uint16_t>(), a.cursor_flags, a.cursor_mask),
              "ple_conv");
     return Status::Ok();
 }

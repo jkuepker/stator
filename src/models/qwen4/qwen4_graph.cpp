@@ -12,6 +12,7 @@
 #include "qwen4_cuda_graph.hpp"
 #include "qwen4_dflash.hpp"
 #include "qwen4_mtp_opt.hpp"
+#include "qwen4_snap_offload.hpp"
 #include "qwen4_solospec.hpp"
 #include "qwen4_state_codec.hpp"
 #include "qwen4_tp.hpp"
@@ -756,6 +757,7 @@ struct Qwen4Engine::Impl {
         CudaBuffer                                         xprev_ring; // [kDefaultMtpCatchupCap, W] BF16 device ring for lazy MTP catch-up
         bool                                               lu_active   = false;
         uint32_t                                           lu_cooldown = 0;
+        MorphQueryCooldown                                 morph_cd;   // Round 2 (r2_morph_gate_on)
     };
     std::shared_ptr<const armature::cache::MorphVocabTable> morph_vocab;
     std::shared_ptr<armature::cache::MorphSessionCorpus>    morph_corpus;
@@ -774,6 +776,10 @@ struct Qwen4Engine::Impl {
     bool     r1_batch_mtp_moe_mma_on = false; // opt-in STATOR_Q4_R1_BATCH_MTP_MOE_MMA=1 (default OFF: 0-bit exact)
     bool     r1_single_pass_snap_on  = false; // !STATOR_NO_Q4_R1_SINGLE_PASS_SNAP
     bool     r1_morph_spec_on        = false; // !STATOR_NO_Q4_R1_MORPH_SPEC
+    // Round 2, latched likewise:
+    bool     r2_snap_offload_on      = false; // !STATOR_NO_Q4_R2_SNAP_OFFLOAD
+    bool     r2_morph_gate_on        = false; // !STATOR_NO_Q4_R2_MORPH_GATE
+    bool     r2_batch_mtp_v2_on      = false; // !STATOR_NO_Q4_R2_BATCH_MTP_V2
     uint32_t batch_moe_mma_min_rows = nvfp4::kMmaMinRows; // Wave 12: 4 with STATOR_Q4_W12_MOE_MMA_B4=1 && !strict
     bool     dflash_on = false;         // SpecMode::DFlash requested (v25 external DFlash2 drafter)
     bool     dual_drafter_on = false;   // Wave 7 opt-in STATOR_Q4_DUAL_DRAFTER=1: DFlash2 <-> MTP online bandit
@@ -885,6 +891,13 @@ struct Qwen4Engine::Impl {
         CudaBuffer           mtp_yprime[kBatchMtpMaxSlots];   // BF16 [W] per batch slot
         CudaBuffer           mtp_tail_work[kBatchMtpMaxSlots];// BF16 [4, 128] per batch slot
         CudaBuffer           draft_tok;                       // pinned I32 [kBatchMtpMaxSlots, kBatchMtpDraftStride] (64B-aligned)
+        // Round 2 batched draft forward (r2_batch_mtp_v2_on); draft row i = BatchMtpDraftRows order.
+        bool                 v2_ready = false;
+        Qwen4BatchMtpRunner  draft_runner;
+        CudaBuffer           dr_chain;                        // Qw4StepCtrl [kBatchMtpMaxSlots][kMaxMtpK + 1]
+        CudaBuffer           dr_y[2];                         // BF16 [kBatchMtpMaxSlots, W]: Xprev of the next depth
+        CudaBuffer           dr_tok;                          // pinned I32 [kMaxMtpK + 1][kBatchMtpMaxSlots]
+        BatchMtpProbeGate    probe;
     } bmtp;
 
     // Round 1 Single-Pass floor64(P) Mid-Chunk Checkpoint + Async Post-Token-0 Prefix Capture.
@@ -909,6 +922,18 @@ struct Qwen4Engine::Impl {
         Qwen4StateCodec::Layout layout{};
         std::vector<int32_t>    ids;
     } pending_snap;
+
+    // Round 2 snapshot offload (r2_snap_offload_on). `armed`: mid_snap holds the floor64(P) state of a live request and
+    // nothing was staged yet. `snap_slots`: the KV slot an in-flight background job still reads.
+    struct ArmedSnap {
+        bool                                        active = false;
+        SequenceKVState*                            kv     = nullptr;
+        uint32_t                                    seq_id = 0;
+        uint32_t                                    cap_at = 0;
+        std::shared_ptr<const std::vector<int32_t>> ids; // [cap_at]
+    } armed_snap;
+    std::shared_ptr<const std::vector<int32_t>> inflight_ids; // tokens of the snapshot the background job publishes
+    SnapSlotLedger<SequenceKVState>             snap_slots;
 
     struct DeferredSnapInfo {
         bool     ready  = false;
@@ -993,7 +1018,8 @@ struct Qwen4Engine::Impl {
     std::deque<Pending>     pending;
     std::vector<Active>     active;    // worker thread only
     std::thread             worker;
-    bool                    stop_req = false;
+    bool                    stop_req  = false;
+    bool                    snap_done = false; // queue_mu: a background snapshot job finished (reap the parked slot)
     std::atomic<bool>       running{false};
     uint32_t                next_seq_id = 1;
 
@@ -1011,6 +1037,9 @@ struct Qwen4Engine::Impl {
     bool                tp_finished = false;        // rank 1: follower loop left (no restart)
     bool                tp_created  = false;        // create() completed (incl. the peer fingerprint exchange)
     std::vector<Active> tp_mirror;                  // rank 1: mirrored requests (follower thread, under exec_mu)
+
+    // Round 2 background snapshot thread. Declared last: its destructor joins before anything the job uses goes away.
+    SnapOffloadWorker   snap_worker;
 
     bool tp_leader() const noexcept { return tp && tp_rank == 0u; }
     bool tp_follower() const noexcept { return tp && tp_rank != 0u; }
@@ -1263,6 +1292,13 @@ struct Qwen4Engine::Impl {
                     Q4_TRY(alloc_dev(uint64_t(kQsaRatio) * kQsaDim * 2u, &bmtp.mtp_tail_work[s]));
                 }
                 Q4_TRY(alloc_host(uint64_t(kBatchMtpMaxSlots) * kBatchMtpDraftStride * 4u, &bmtp.draft_tok));
+                if (r2_batch_mtp_v2_on) {
+                    Q4_TRY(bmtp.draft_runner.init(*dev));
+                    Q4_TRY(alloc_dev(uint64_t(kBatchMtpMaxSlots) * kMtpChainBlockBytes, &bmtp.dr_chain));
+                    for (CudaBuffer& y : bmtp.dr_y) Q4_TRY(alloc_dev(uint64_t(kBatchMtpMaxSlots) * W * 2u, &y));
+                    Q4_TRY(alloc_host(uint64_t(kMaxMtpK + 1u) * kBatchMtpMaxSlots * 4u, &bmtp.dr_tok));
+                    bmtp.v2_ready = true;
+                }
                 bmtp.ready = true;
             }
         }
@@ -3152,6 +3188,11 @@ struct Qwen4Engine::Impl {
     // Slots / prompts
     // =========================================================================================================
     Status acquire(uint32_t seq_id, SequenceKVState** kv, Qwen4SlotState** st, uint32_t* idx) {
+        reap_parked_slot();
+        if (snap_slots.has_parked() && free_states.empty()) {
+            snap_worker.wait_idle(); // the only free slot is the one the background job still reads
+            reap_parked_slot();
+        }
         Q4_TRY(mgr->acquire_slot(seq_id, kv));
         // Family states are handed out from our own free list and returned in release(), so correctness does not depend
         // on whether the manager keeps or clears SequenceKVState::family across slot reuse.
@@ -3271,6 +3312,7 @@ struct Qwen4Engine::Impl {
             }
         }
         clear_pending_snap();
+        if (!st.ok()) snap_worker.note_error(st);
         return st;
     }
 
@@ -3279,12 +3321,19 @@ struct Qwen4Engine::Impl {
         // Best-effort flush of any prior request's pending snapshot; never propagate its error to this request.
         (void)poll_or_flush_pending_snap(/*force_wait=*/true);
         const Qwen4StateCodec::MidSnapSource src = make_mid_snap_source(kv, ids, cap_at);
-        Q4_TRY(codec->mirror_qsa_keys_to_pool_async(mid_snap.snap_io, *kv, cap_at));
         Qwen4StateCodec::Layout lay{};
-        Q4_TRY(codec->stage_snapshot_d2h_async(mid_snap.snap_io, *kv, &src, cap_at, mid_snap.pinned_host.host_ptr,
-                                               mid_snap.pinned_host.size, &lay));
         uint64_t ev = 0u;
-        Q4_TRY(mid_snap.snap_stream->record_event(&ev));
+        Status   st = codec->mirror_qsa_keys_to_pool_async(mid_snap.snap_io, *kv, cap_at);
+        if (st.ok()) {
+            st = codec->stage_snapshot_d2h_async(mid_snap.snap_io, *kv, &src, cap_at, mid_snap.pinned_host.host_ptr,
+                                                 mid_snap.pinned_host.size, &lay);
+        }
+        if (st.ok()) st = mid_snap.snap_stream->record_event(&ev);
+        if (!st.ok()) {
+            (void)mid_snap.snap_stream->synchronize(); // part of the copies may already be enqueued
+            snap_worker.note_error(st);
+            return st;
+        }
         pending_snap.active = true;
         pending_snap.kv     = kv;
         pending_snap.seq_id = seq_id;
@@ -3295,13 +3344,142 @@ struct Qwen4Engine::Impl {
         return Status::Ok();
     }
 
-    void release(uint32_t seq_id, SequenceKVState* kv, uint32_t state_idx) {
-        if (pending_snap.active && (pending_snap.kv == kv || pending_snap.seq_id == seq_id)) {
-            (void)poll_or_flush_pending_snap(/*force_wait=*/true);
+    // ---- Round 2 snapshot offload (all of these run under exec_mu) ------------------------------------------
+    bool any_decoding(const Active* except = nullptr) const {
+        for (const Active& o : active) {
+            if (&o != except && !o.done && !o.prefilling) return true;
         }
+        return false;
+    }
+
+    void arm_snap(SequenceKVState* kv, uint32_t seq_id, const int32_t* ids, uint32_t cap_at) {
+        if (armed_snap.active) snap_worker.note_drop(); // unreachable: snap_before_overwrite() ran before the pass
+        armed_snap.active = true;
+        armed_snap.kv     = kv;
+        armed_snap.seq_id = seq_id;
+        armed_snap.cap_at = cap_at;
+        armed_snap.ids    = std::make_shared<const std::vector<int32_t>>(ids, ids + cap_at);
+    }
+
+    // Stages the armed snapshot's D2H on snap_stream and hands memcpy + hash + radix / SSD insertion to snap_worker.
+    // Precondition: the worker is idle. Always disarms; errors are logged once and never reach a request.
+    void submit_armed_snap() {
+        const ArmedSnap as = std::exchange(armed_snap, ArmedSnap{});
+        if (!as.active || !mid_snap.ready || as.kv == nullptr || as.kv->family == nullptr) return;
+        reap_parked_slot(); // the previous job may have finished since the last reap
+        const Qwen4StateCodec::MidSnapSource src = make_mid_snap_source(as.kv, as.ids->data(), as.cap_at);
+        Qwen4StateCodec::Layout lay{};
+        uint64_t                ev = 0u;
+        Status st = codec->mirror_qsa_keys_to_pool_async(mid_snap.snap_io, *as.kv, as.cap_at);
+        if (st.ok()) {
+            st = codec->stage_snapshot_d2h_async(mid_snap.snap_io, *as.kv, &src, as.cap_at,
+                                                 mid_snap.pinned_host.host_ptr, mid_snap.pinned_host.size, &lay);
+        }
+        if (st.ok()) st = mid_snap.snap_stream->record_event(&ev);
+        if (!st.ok()) {
+            (void)mid_snap.snap_stream->synchronize(); // part of the copies may already be enqueued
+            snap_worker.note_error(st);
+            return;
+        }
+        // The copies read mid_snap (overwritten by the next prompt) and slot state (reset by the next owner), so let
+        // the DMA itself finish here: milliseconds, unlike the host work below.
+        st = mid_snap.snap_stream->wait_event(ev);
+        if (!st.ok()) {
+            (void)mid_snap.snap_stream->synchronize();
+            snap_worker.note_error(st);
+            return;
+        }
+        const bool queued = snap_worker.try_submit([this, as, lay]() -> Status {
+            RecurrentStateSnapshot snap;
+            Q4_TRY(cache::AlignedBuffer::allocate(lay.total, &snap.payload)); // recycled pre-faulted buffer
+            std::memcpy(snap.payload.ptr, mid_snap.pinned_host.host_ptr, static_cast<size_t>(lay.total));
+            Qwen4StateCodec::describe_snapshot(lay, as.cap_at, &snap);
+            codec->set_prebuilt_snapshot(as.kv, as.cap_at, std::move(snap));
+            const Status cs = mgr->capture_prompt_snapshot(*as.kv, *mid_snap.snap_stream, as.ids->data(), as.cap_at);
+            codec->clear_prebuilt_snapshot();
+            return cs;
+        });
+        if (!queued) {
+            snap_worker.note_drop();
+            return;
+        }
+        if (const auto ps = snap_slots.begin(as.kv)) release_now(ps->seq_id, ps->kv, ps->state_idx);
+        inflight_ids = as.ids;
+    }
+
+    // Publishes (or, if that would stall a decoding request behind a busy worker, drops) the armed snapshot.
+    void flush_armed_snap(bool decoding) {
+        switch (qwen4_snap_flush_action(armed_snap.active, snap_worker.busy(), decoding)) {
+            case SnapFlushAction::None: return;
+            case SnapFlushAction::WaitThenSubmit: snap_worker.wait_idle(); [[fallthrough]];
+            case SnapFlushAction::Submit: submit_armed_snap(); return;
+            case SnapFlushAction::Drop:
+                armed_snap = ArmedSnap{};
+                snap_worker.note_drop();
+                return;
+        }
+    }
+
+    // Before a prefill pass overwrites the mid_snap device checkpoint.
+    void snap_before_overwrite() {
+        if (r2_snap_offload_on) flush_armed_snap(any_decoding());
+        else (void)poll_or_flush_pending_snap(/*force_wait=*/true);
+    }
+
+    // Before the worker itself uses the codec's capture path (it shares the prebuilt-snapshot binding with the job).
+    void snap_wait_idle() {
+        if (r2_snap_offload_on) snap_worker.wait_idle();
+    }
+
+    // Admission: make an earlier prompt's snapshot visible to this lookup. With nobody decoding waiting is free;
+    // otherwise only wait when the new prompt really shares a resumable prefix with the unpublished one.
+    void snap_before_lookup(const int32_t* ids, uint32_t n) {
+        const bool decoding = any_decoding();
+        const auto shares   = [&](const std::shared_ptr<const std::vector<int32_t>>& o) {
+            return o != nullptr && qwen4_common_prefix(o->data(), o->size(), ids, n, kResumeGranularity) ==
+                                       kResumeGranularity;
+        };
+        if (armed_snap.active && (!decoding || shares(armed_snap.ids))) {
+            snap_worker.wait_idle();
+            submit_armed_snap();
+        }
+        if (!decoding || shares(inflight_ids)) snap_worker.wait_idle();
+        reap_parked_slot();
+    }
+
+    // Completes the release of a finished request once the background job no longer reads its pages.
+    void reap_parked_slot() {
+        if (!r2_snap_offload_on || snap_worker.busy()) return;
+        inflight_ids.reset();
+        if (const auto ps = snap_slots.reap()) release_now(ps->seq_id, ps->kv, ps->state_idx);
+    }
+
+    // Shutdown: publish what is armed, join the background thread, release the parked slot.
+    void snap_drain() {
+        if (!r2_snap_offload_on) return;
+        flush_armed_snap(/*decoding=*/false);
+        snap_worker.stop();
+        reap_parked_slot();
+    }
+
+    void release_now(uint32_t seq_id, SequenceKVState* kv, uint32_t state_idx) {
         if (kv != nullptr) kv->family = nullptr;
         free_states.push_back(state_idx);
         mgr->release_slot(seq_id);
+    }
+
+    void release(uint32_t seq_id, SequenceKVState* kv, uint32_t state_idx) {
+        if (r2_snap_offload_on) {
+            if (armed_snap.active && armed_snap.seq_id == seq_id) flush_armed_snap(any_decoding());
+            reap_parked_slot();
+            if (snap_slots.park(seq_id, kv, state_idx)) return; // still being captured: the job's end wakes the loop
+            release_now(seq_id, kv, state_idx);
+            return;
+        }
+        if (pending_snap.active && (pending_snap.kv == kv || pending_snap.seq_id == seq_id)) {
+            (void)poll_or_flush_pending_snap(/*force_wait=*/true);
+        }
+        release_now(seq_id, kv, state_idx);
     }
 
     // Prefix lookup (when enabled) -> resume cursor. State was reset by acquire(); a hit restores it.
@@ -3309,7 +3487,8 @@ struct Qwen4Engine::Impl {
         *m = PrefixMatch{};
         if (!cfg.enable_prefix_cache) return Status::Ok();
         // Best-effort flush so a previous prompt's async snapshot is visible; never fail this request on a cache miss.
-        (void)poll_or_flush_pending_snap(/*force_wait=*/true);
+        if (r2_snap_offload_on) snap_before_lookup(ids, n);
+        else (void)poll_or_flush_pending_snap(/*force_wait=*/true);
         Q4_TRY(mgr->lookup_and_restore(*kv, *stream, ids, n, m));
         std::lock_guard<std::mutex> lk(state_mu);
         metrics.prefix_cache_queries_tot += 1;
@@ -3340,7 +3519,7 @@ struct Qwen4Engine::Impl {
         if (plan.rows == 0u) return Status::Ok();
         if (plan.mid_snap_rows > 0u || (plan.end_snap && defer_snap != nullptr && mid_snap.ready)) {
             // Ensure any previous prompt's async D2H has finished before mid_snap buffers are overwritten (best-effort).
-            (void)poll_or_flush_pending_snap(/*force_wait=*/true);
+            snap_before_overwrite();
         }
         if (plan.mid_snap_rows > 0u) qwen4_r1_note_single_pass_mid_snap();
         const uint32_t end  = plan.end;
@@ -3392,7 +3571,7 @@ struct Qwen4Engine::Impl {
         }
         if (plan.snap_at != 0u) {
             if (plan.mid_snap_rows > 0u) {
-                if (defer_snap != nullptr && last) {
+                if (defer_snap != nullptr && (last || r2_snap_offload_on)) {
                     // Serving path: mid_snap already holds exact floor64(P) state; defer D2H + insert until post-tok0.
                     defer_snap->ready  = true;
                     defer_snap->cap_at = plan.snap_at;
@@ -3401,19 +3580,21 @@ struct Qwen4Engine::Impl {
                     // Synchronous path (debug_forward / non-final chunk): capture immediately from mid_snap.
                     const Qwen4StateCodec::MidSnapSource src = make_mid_snap_source(kv, ids, plan.snap_at);
                     Q4_TRY(codec->mirror_qsa_keys_to_pool(io, *kv, plan.snap_at));
+                    snap_wait_idle();
                     codec->set_mid_snap_source(&src);
                     const Status cs = mgr->capture_prompt_snapshot(*kv, *stream, ids, plan.snap_at);
                     codec->set_mid_snap_source(nullptr);
                     Q4_TRY(cs);
                 }
             } else if (plan.end_snap) {
-                if (defer_snap != nullptr && last && mid_snap.ready) {
+                if (defer_snap != nullptr && (last || r2_snap_offload_on) && mid_snap.ready) {
                     // P % 64 == 0 serving path: D2D clone into mid_snap (~0.29 ms) so decode can start immediately.
                     Q4_TRY(copy_end_state_to_mid_snap(st));
                     defer_snap->ready  = true;
                     defer_snap->cap_at = plan.snap_at;
                     defer_snap->mid_ok = true;
                 } else {
+                    snap_wait_idle();
                     Q4_TRY(codec->mirror_qsa_keys_to_pool(io, *kv, plan.snap_at));
                     Q4_TRY(mgr->capture_prompt_snapshot(*kv, *stream, ids, plan.snap_at));
                 }
@@ -4234,12 +4415,48 @@ struct Qwen4Engine::Impl {
     void morph_reset_slot(SlotLookup& sl, const Active& a, int32_t first_tok) {
         if (!r1_morph_spec_on || !sl.morph) return;
         sl.morph->reset();
+        sl.morph_cd.reset();
         const auto stops = morph_stop_ids_for(&a.req.sampling);
         sl.morph->set_stop_ids(stops);
         sl.morph->ingest_prompt(a.req.prompt_tokens);
         sl.morph->ingest_committed(std::span<const int32_t>(&first_tok, 1u));
     }
 
+    double neural_accept_p(const Active& a) const noexcept { // per-position conditional acceptance
+        return mtp_conf_depth_v19_enabled() ? double(a.confk.p_ema_q16()) / double(AdaptiveConfKTracker::kOne)
+                                            : double(a.k3.p_ema_q16()) / double(AdaptiveK3Tracker::kOne);
+    }
+
+    // Raw MorphSpec query behind the Round 2 cooldown. The caller reports the outcome through morph_cd.observe().
+    bool morph_query(SlotLookup& sl, uint32_t cap, int32_t* out_toks, uint32_t* out_k, double* out_acc) const {
+        *out_k   = 0u;
+        *out_acc = 0.0;
+        if (!r1_morph_spec_on || !sl.morph || cap == 0u || !sl.sync.can_use_mtp() || !sl.morph_cd.should_query()) {
+            return false;
+        }
+        const uint32_t max_k = std::min<uint32_t>(cap, kMaxSpecDraft);
+        *out_k = sl.morph->propose_chain(std::span<int32_t>(out_toks, max_k), out_acc);
+        if (*out_k == 0u || !(*out_acc > 0.0)) {
+            *out_k = 0u;
+            sl.morph_cd.observe(/*used=*/false);
+            return false;
+        }
+        return true;
+    }
+
+    // Round 2 gate: one armature cost-model decision (also picks how much of the chain to run).
+    bool morph_propose_v2(const Active& a, SlotLookup& sl, uint32_t cap, int32_t* out_toks, uint32_t* out_k) const {
+        uint32_t k_m = 0u;
+        double   acc = 0.0;
+        *out_k = 0u;
+        if (!morph_query(sl, cap, out_toks, &k_m, &acc)) return false;
+        const uint32_t k_neural = std::max<uint32_t>(1u, select_spec_k(a, std::min<uint32_t>(cap, kMaxSpecDraft)));
+        *out_k = qwen4_morph_bypass_depth(k_m, acc, k_neural, neural_accept_p(a));
+        sl.morph_cd.observe(*out_k > 0u);
+        return *out_k > 0u;
+    }
+
+    // Round 1 gate (rollback STATOR_NO_Q4_R2_MORPH_GATE=1).
     // Proposes a MorphSpec chain ONLY if zero-draft-cost MorphSpec beats neural MTP under ms(R) = 11.2 + 2.15 * R
     // (both MorphSpecDrafter::should_bypass_neural AND linear-chain qwen4_evaluate_morph_bypass must agree so weak
     // chains never replace strong MTP).
@@ -4324,7 +4541,8 @@ struct Qwen4Engine::Impl {
         if (greedy && has_sl && !k_test_hook && mtp_opt.enabled() && prompt_lookup_v22_enabled()) {
             SlotLookup& sl = slot_lookup[a.state_idx];
             if (r1_morph_spec_on && sl.morph) {
-                lu_from_morph = morph_propose_gated(a, sl, cap, lu_toks, &K_lu);
+                lu_from_morph = r2_morph_gate_on ? morph_propose_v2(a, sl, cap, lu_toks, &K_lu)
+                                                 : morph_propose_gated(a, sl, cap, lu_toks, &K_lu);
             } else if (sl.lu_cooldown > 0u) {
                 --sl.lu_cooldown;
             } else if (sl.sync.can_use_mtp()) {
@@ -6326,7 +6544,11 @@ struct Qwen4Engine::Impl {
         ev.finish_reason = fr;
         ev.metrics = a.m;
         ev.error_message = std::move(err);
-        if (a.kv != nullptr) release(a.seq_id, a.kv, a.state_idx);
+        // Round 2: a request that owns the armed snapshot reports completion BEFORE staging it.
+        const bool snap_owner = r2_snap_offload_on && a.kv != nullptr && armed_snap.active && armed_snap.seq_id == a.seq_id;
+        if (snap_owner && fr == FinishReason::Error) armed_snap = ArmedSnap{};
+        const bool cb_first = snap_owner && armed_snap.active;
+        if (a.kv != nullptr && !cb_first) release(a.seq_id, a.kv, a.state_idx);
         if (a.state_idx != UINT32_MAX) set_status(a.state_idx, false, 0, 0, 0);
         {
             std::lock_guard<std::mutex> lk(state_mu);
@@ -6334,6 +6556,7 @@ struct Qwen4Engine::Impl {
         }
         a.done = true;
         if (a.cb) a.cb(ev);
+        if (cb_first) release(a.seq_id, a.kv, a.state_idx);
     }
 
     // Emit one generated token; returns true when the request finished.
@@ -6422,7 +6645,11 @@ struct Qwen4Engine::Impl {
         if (!a.acquired) {
             // Flush any previous request's deferred async snapshot BEFORE acquire() increments active_slots_now
             // (prevents hitting kv_pool's >= 4 burst skip one request early and ensures radix hits are visible).
-            if (cfg.enable_prefix_cache) (void)poll_or_flush_pending_snap(/*force_wait=*/true);
+            // Round 2 only waits for it when that cannot stall a decoding request or when this prompt can resume from it.
+            if (cfg.enable_prefix_cache) {
+                if (r2_snap_offload_on) snap_before_lookup(a.req.prompt_tokens.data(), a.prompt_len);
+                else (void)poll_or_flush_pending_snap(/*force_wait=*/true);
+            }
             Status st = acquire(a.seq_id, &a.kv, &a.st, &a.state_idx);
             if (!st.ok()) {
                 a.kv = nullptr;
@@ -6465,6 +6692,10 @@ struct Qwen4Engine::Impl {
         if (!st.ok()) {
             finish(a, FinishReason::Error, {}, st.message);
             return;
+        }
+        if (r2_snap_offload_on && deferred_snap.ready && deferred_snap.mid_ok && deferred_snap.cap_at > 0u) {
+            arm_snap(a.kv, a.seq_id, a.req.prompt_tokens.data(), deferred_snap.cap_at); // staged by finish()
+            deferred_snap = DeferredSnapInfo{};
         }
         if (a.prefill_done < a.prompt_len) return;
         a.prefilling = false;
@@ -7140,6 +7371,210 @@ struct Qwen4Engine::Impl {
         return Status::Ok();
     }
 
+    // One slot's contiguous rows [off, off + rows) inside a cross-slot batched full-attention layer.
+    struct BatchAttnSeg {
+        SequenceKVState*   kv   = nullptr;
+        Qwen4SlotState*    st   = nullptr;
+        const Qw4StepCtrl* ctrl = nullptr; // device: pos0 / sparse / page table of these rows
+        uint32_t           off  = 0;
+        uint32_t           rows = 0;
+        uint32_t           pos0 = 0;
+        BufferView         tail;           // QSA tail ring read by the compressor
+        BufferView         krow_keep;      // MTP draft only: receives the raw indexer k row AND commits it into `tail`
+    };
+
+    // Full attention over R_total packed rows of several slots: shared projections / norms stream once, everything that
+    // depends on a slot's history runs per segment. Kernel for kernel the rows-exact sequence of encode_attn(d_ctrl).
+    Status encode_batch_attn(const AttnWeights& A, uint32_t f, const BatchAttnSeg* segs, uint32_t n_segs,
+                             uint32_t R_total, const BufferView& qkbuf) {
+        const uint32_t Hq = mc.num_heads, Kvh = mc.num_kv_heads, hd = mc.head_dim, ih = mc.idx_heads;
+        const uint32_t qk_w = (ih + 1u) * 128u, bg = mc.budget_groups();
+        Q4_TRY(encode_siblings(R_total, /*tc=*/false, /*allow_multi=*/true, /*allow_nvfp4_multi=*/true,
+                               {{&A.q, sc.qg.view(), 2u * Hq * hd},
+                                {&A.k, sc.kk.view(), Kvh * hd},
+                                {&A.v, sc.v.view(), Kvh * hd},
+                                {&A.idx_qk, qkbuf, qk_w}}));
+        RmsNormArgs nq{};
+        nq.x = sc.qg.view(); nq.w = A.q_norm; nq.y = sc.q.view(); nq.rows = R_total;
+        nq.n_seg = Hq; nq.seg_len = hd; nq.x_seg_stride = 2u * hd; nq.x_row_stride = 2u * Hq * hd;
+        Q4_TRY(k.rmsnorm(*stream, nq));
+        RmsNormArgs nk{};
+        nk.x = sc.kk.view(); nk.w = A.k_norm; nk.y = sc.kn.view(); nk.rows = R_total;
+        nk.n_seg = Kvh; nk.seg_len = hd;
+        Q4_TRY(k.rmsnorm(*stream, nk));
+        RmsNormArgs ni{};
+        ni.x = qkbuf; ni.w = A.idx_q_norm; ni.y = sc.qi.view(); ni.rows = R_total;
+        ni.n_seg = ih; ni.seg_len = 128u; ni.x_row_stride = qk_w;
+        Q4_TRY(k.rmsnorm(*stream, ni));
+        const FullLayerKVViews& kv = kvv[f];
+        for (uint32_t s = 0u; s < n_segs; ++s) {
+            const BatchAttnSeg& g     = segs[s];
+            const uint64_t      k_off = (uint64_t(g.off) * qk_w + uint64_t(ih) * 128u) * 2u;
+            const BufferView    k_rows = qkbuf.slice(k_off, qkbuf.size - k_off);
+            QsaCompressArgs qc{};
+            qc.k_rows = k_rows; qc.tail = g.tail; qc.w_norm = A.idx_k_norm;
+            qc.inv_freq = sc.inv_freq.view(); qc.pool = g.st->qsa_keys[f];
+            qc.pos0 = g.pos0; qc.rows = g.rows; qc.k_stride = qk_w;
+            Q4_TRY(qw4_qsa_compress_ctrl(*stream, g.ctrl, qc));
+
+            RopeArgs ro{};
+            ro.positions = sc.pos.view(); ro.inv_freq = sc.inv_freq.view(); ro.rows = g.rows;
+            ro.pos_stride = 1u; ro.sec_h = mc.mrope_section[1]; ro.sec_w = mc.mrope_section[2];
+            ro.x = sc.q.view(uint64_t(g.off) * Hq * hd * 2u); ro.y = ro.x; ro.heads = Hq; ro.head_dim = hd;
+            Q4_TRY(qw4_rope64_ctrl(*stream, g.ctrl, ro));
+            ro.x = sc.kn.view(uint64_t(g.off) * Kvh * hd * 2u); ro.y = ro.x; ro.heads = Kvh; ro.head_dim = hd;
+            Q4_TRY(qw4_rope64_ctrl(*stream, g.ctrl, ro));
+            ro.x = sc.qi.view(uint64_t(g.off) * ih * 128u * 2u); ro.y = ro.x; ro.heads = ih; ro.head_dim = 128u;
+            Q4_TRY(qw4_rope64_ctrl(*stream, g.ctrl, ro));
+
+            if (g.krow_keep.valid()) {
+                Q4_TRY(stream->copy_d2d_async(g.krow_keep, k_rows, uint64_t(kQsaDim) * 2u));
+                QsaTailCommitArgs tc{};
+                tc.k_rows = k_rows; tc.tail = g.tail; tc.pos0 = g.pos0; tc.accepted = g.rows; tc.k_stride = qk_w;
+                Q4_TRY(qw4_qsa_tail_commit_ctrl(*stream, g.ctrl, tc));
+            }
+
+            KvAppendArgs ka{};
+            ka.k = sc.kn.view(uint64_t(g.off) * Kvh * hd * 2u);
+            ka.v = sc.v.view(uint64_t(g.off) * Kvh * hd * 2u);
+            ka.page_table = g.kv->full_page_table_gpu;
+            ka.k_pool = kv.kv_cache_k; ka.v_pool = kv.kv_cache_v;
+            ka.rows = g.rows; ka.pos0 = g.pos0; ka.hk = Kvh; ka.head_dim = hd; ka.page_tokens = pt;
+            Q4_TRY(qw4_kv_append_ctrl(*stream, g.ctrl, ka));
+
+            QsaScoreArgs qs{};
+            qs.q = sc.qi.view(uint64_t(g.off) * ih * 128u * 2u); qs.pool = g.st->qsa_keys[f];
+            qs.scores = sc.scores.view(uint64_t(g.off) * Gcap * 4u);
+            qs.rows = g.rows; qs.pos0 = g.pos0; qs.n_heads = ih;
+            qs.q_row_stride = ih * 128u; qs.q_head_stride = 128u; qs.score_stride = Gcap;
+            Q4_TRY(qw4_qsa_score_ctrl(*stream, g.ctrl, qs));
+
+            QsaTopkArgs tk{};
+            tk.scores = qs.scores;
+            tk.sel = sc.sel.view(uint64_t(g.off) * bg * 4u);
+            tk.sel_count = sc.sel_count.view(uint64_t(g.off) * 4u);
+            tk.rows = g.rows; tk.pos0 = g.pos0; tk.budget_groups = bg;
+            tk.score_stride = Gcap; tk.sel_stride = bg;
+            Q4_TRY(qw4_qsa_topk_ctrl(*stream, g.ctrl, tk));
+
+            AttnArgs aa{};
+            aa.q = sc.q.view(uint64_t(g.off) * Hq * hd * 2u);
+            aa.gate = sc.qg.view(uint64_t(g.off) * 2u * Hq * hd * 2u + uint64_t(hd) * 2u);
+            aa.out = sc.attn_out.view(uint64_t(g.off) * Hq * hd * 2u);
+            aa.k_pool = kv.kv_cache_k; aa.v_pool = kv.kv_cache_v;
+            aa.page_table = g.kv->full_page_table_gpu;
+            aa.sel = tk.sel; aa.sel_count = tk.sel_count;
+            aa.rows = g.rows; aa.pos0 = g.pos0; aa.heads = Hq; aa.hk = Kvh; aa.head_dim = hd;
+            aa.page_tokens = pt; aa.q_row_stride = Hq * hd; aa.q_head_stride = hd;
+            aa.g_row_stride = 2u * Hq * hd; aa.g_head_stride = 2u * hd;
+            aa.o_row_stride = Hq * hd; aa.o_head_stride = hd; aa.sel_stride = bg; aa.sparse = true;
+            Q4_TRY(qw4_attn_decode_ctrl(*stream, g.ctrl, aa));
+        }
+        return out_proj<false>(sc.attn_out.view(), A.o, R_total, Hq * hd, /*allow_tc=*/false, false, false);
+    }
+
+    // Round 2: greedy MTP draft chains of all neural slots as ONE forward of mtp.layers.0 per depth. Row i of depth j
+    // belongs to ordered[rows.slot[i]] at position P_c + j and sees exactly the inputs of its serial chain (own Xprev /
+    // Y', tail ring, KV pages, ctrl); every shared kernel is rows-exact, so tokens and MTP state equal the serial path.
+    // Outputs, by draft row i: bmtp.dr_tok[j][i] (j = 0: anchor), bmtp.mtp_krows[i], bmtp.mtp_tail_work[i],
+    // bmtp.mtp_yprime[i] = Y' of its last depth. *done = false (nothing enqueued) => caller drafts serially.
+    Status encode_batch_mtp_draft(Active* const* ordered, const BatchMtpLayout& lay, const BatchMtpDraftRows& rows,
+                                  bool* done) {
+        *done = false;
+        const uint32_t      n = rows.n;
+        const LayerWeights& L = w->mtp.layer;
+        if (!bmtp.v2_ready || n < kBatchMtpMinSlots || rows.k_max == 0u || rows.k_max > kMaxMtpK || !L.full) {
+            return Status::Ok();
+        }
+        DraftPlan         dps[kBatchMtpMaxSlots]{};
+        Qw4StepCtrl       ctrls[kBatchMtpMaxSlots]{};
+        BatchMtpGraphDesc desc{};
+        const uint32_t    bg = mc.budget_groups();
+        desc.n_slots = static_cast<uint8_t>(n);
+        for (uint32_t i = 0u; i < n; ++i) {
+            const Active& a = *ordered[rows.slot[i]];
+            dps[i]             = draft_plan(a, /*greedy=*/true, /*want_logits=*/true);
+            dps[i].want_margin = false; // the batched path feeds the controllers without margins
+            dps[i].flags       = static_cast<uint8_t>(dps[i].flags & ~kMtpDraftFlagMargin);
+            ctrls[i]            = qw4_make_step_ctrl(lay.pos0[rows.slot[i]], 1u, bg);
+            ctrls[i].page_table = a.kv->full_page_table_gpu.dev_ptr<const int32_t>();
+            ctrls[i].reserved0  = static_cast<uint32_t>(a.toks.back());
+            desc.slot_idx[i]    = static_cast<uint16_t>(a.state_idx);
+            desc.row_count[i]   = static_cast<uint8_t>(rows.k[i]);
+            desc.cur_bits[i]    = dps[i].flags;
+        }
+        for (uint32_t f = 0u; f < kvv.size(); ++f) {
+            kvv[f] = get_full_layer_kv_views(*mgr, *ordered[rows.slot[0]]->kv, f);
+        }
+        const uint64_t row_bytes  = uint64_t(W) * 2u;
+        const uint64_t tail_bytes = uint64_t(kQsaRatio) * kQsaDim * 2u;
+        const auto     tok_view   = [&](uint32_t j, uint32_t i, uint32_t cnt) {
+            return bmtp.dr_tok.view((uint64_t(j) * kBatchMtpMaxSlots + i) * 4u, uint64_t(cnt) * 4u);
+        };
+        auto record = [&]() -> Status {
+            for (uint32_t i = 0u; i < n; ++i) {
+                const Qwen4SlotState* st = ordered[rows.slot[i]]->st;
+                Q4_TRY(stream->copy_d2d_async(bmtp.mtp_tail_work[i].view(),
+                                              st->qsa_tail.slice(uint64_t(mc.num_full()) * tail_bytes, tail_bytes),
+                                              tail_bytes));
+                Q4_TRY(stream->copy_d2d_async(bmtp.dr_y[1].view(uint64_t(i) * row_bytes, row_bytes), st->spec_xprev,
+                                              row_bytes));
+                Q4_TRY(dispatch_mtp_chain_ctrl(*stream, bmtp.draft_runner.device_ctrl(i),
+                                               bmtp.dr_chain.view(uint64_t(i) * kMtpChainBlockBytes, kMtpChainBlockBytes),
+                                               sc.mtp_pos.view(), tok_view(0u, i, 1u), rows.k[i], bg));
+            }
+            const uint32_t f = L.sub;
+            for (uint32_t j = 0u; j < rows.k_max; ++j) {
+                const uint32_t m = rows.rows_at[j];
+                Q4_TRY(encode_mtp_fuse(m, bmtp.dr_y[(j + 1u) & 1u].view(0, uint64_t(m) * row_bytes), tok_view(j, 0u, m)));
+                Q4_TRY(hc_read(L.attn_hc, 0, m, true, sc.x_in.view(), /*allow_tc=*/false));
+                BatchAttnSeg segs[kBatchMtpMaxSlots]{};
+                for (uint32_t i = 0u; i < m; ++i) {
+                    const Active& a = *ordered[rows.slot[i]];
+                    BatchAttnSeg& g = segs[i];
+                    g.kv = a.kv; g.st = a.st; g.off = i; g.rows = 1u; g.pos0 = lay.pos0[rows.slot[i]] + j;
+                    g.ctrl = bmtp.dr_chain.view(uint64_t(i) * kMtpChainBlockBytes).dev_ptr<const Qw4StepCtrl>() + j;
+                    g.tail = bmtp.mtp_tail_work[i].view();
+                    g.krow_keep = bmtp.mtp_krows[i].view(uint64_t(j) * kQsaDim * 2u, uint64_t(kQsaDim) * 2u);
+                }
+                Q4_TRY(encode_batch_attn(L.attn, f, segs, m, m, sc.qk.view()));
+                Q4_TRY(hc_read(L.mlp_hc, 0, m, true, sc.x_in.view(), /*allow_tc=*/false));
+                PassReq mp{};
+                mp.rows = m; mp.mode = Mode::MtpDraft;
+                Q4_TRY(encode_moe<false>(mp, L, UINT32_MAX));
+                Q4_TRY(stream->copy_d2d_async(bmtp.dr_y[j & 1u].view(0, uint64_t(m) * row_bytes), sc.X.view(),
+                                              uint64_t(m) * row_bytes));
+                for (uint32_t i = 0u; i < m; ++i) {
+                    if (rows.k[i] != j + 1u) continue; // last depth of this row: keep Y' for the deferred tail row
+                    Q4_TRY(stream->copy_d2d_async(bmtp.mtp_yprime[i].view(), sc.X.view(uint64_t(i) * row_bytes),
+                                                  row_bytes));
+                }
+                Q4_TRY(hc_read(w->mtp.mixer, 0, m, false, sc.h.view(), /*allow_tc=*/false));
+                // The draft heads are single-row kernels: one launch per slot.
+                for (uint32_t i = 0u; i < m; ++i) {
+                    const DraftPlan& dp   = dps[i];
+                    const BufferView h    = sc.h.view(uint64_t(i) * D * 2u, uint64_t(D) * 2u);
+                    const BufferView next = tok_view(j + 1u, i, 1u);
+                    if (dp.use_nvfp4) {
+                        Q4_TRY(qw4_head_screen_draft_nvfp4(*stream, head_screen, h, next, dp.shortlist_n, BufferView{},
+                                                           dp.fit_grid, dp.fused_head));
+                    } else if (dp.use_screen) {
+                        Q4_TRY(qw4_head_screen_candidates(*stream, head_screen, w->lm_head, h, next));
+                    } else {
+                        const BufferView dl = sc.draft_logits.view(0, uint64_t(V) * 4u);
+                        Q4_TRY(gemv(h, w->lm_head, dl, 1, V, D, false, /*out_f32=*/true));
+                        SamplingParams g;
+                        Q4_TRY(st_dispatch_sample_greedy(*stream, sampler_params(dl, next, 1, g, 0, 0)));
+                    }
+                }
+            }
+            return Status::Ok();
+        };
+        Q4_TRY(bmtp.draft_runner.run_step(*stream, desc, ctrls, n, record, graphs_on() && mtp_chain_graph_v18_enabled()));
+        *done = true;
+        return Status::Ok();
+    }
+
     void decode_batch_mtp(std::vector<Active*>& candidates) {
         std::vector<Active*> live;
         live.reserve(candidates.size());
@@ -7171,12 +7606,51 @@ struct Qwen4Engine::Impl {
         }
 
         const uint32_t B = static_cast<uint32_t>(live.size());
+        const bool     v2 = r2_batch_mtp_v2_on && bmtp.v2_ready;
         const uint32_t neural_k_cap = (B == 2u) ? 5u : kBatchMtpDefaultK;
         BatchMtpSlotSpec specs[kBatchMtpMaxSlots]{};
         bool    orig_morph[kBatchMtpMaxSlots]{};
         double  orig_morph_acc[kBatchMtpMaxSlots]{};
         double  orig_neural_p[kBatchMtpMaxSlots]{};
         int32_t orig_morph_toks[kBatchMtpMaxSlots][kMaxSpecDraft]{};
+        bool    probing = false; // v2: this step overrides a payoff decline to refresh the acceptance EMAs
+        uint32_t v2_k[kBatchMtpMaxSlots]{};
+        if (v2) {
+            BatchMtpSlotInput in[kBatchMtpV2MaxSlots]{};
+            static_assert(kBatchMtpV2MaxSlots == kBatchMtpMaxSlots && kBatchMtpV2MaxK <= kBatchMtpDefaultK);
+            for (uint32_t i = 0u; i < B; ++i) {
+                Active&        a      = *live[i];
+                const uint32_t P_c    = a.kv->seq_len;
+                const uint32_t room   = cfg.max_model_len > P_c + 1u ? cfg.max_model_len - P_c - 1u : 0u;
+                const uint32_t budget = remaining_tokens(a);
+                in[i].cap      = std::min({room, spec_k, budget > 0u ? budget - 1u : 0u});
+                in[i].neural_p = neural_accept_p(a);
+                if (prompt_lookup_v22_enabled() && a.state_idx < slot_lookup.size()) {
+                    (void)morph_query(slot_lookup[a.state_idx], in[i].cap, orig_morph_toks[i], &in[i].morph_k,
+                                      &in[i].morph_expected_acc);
+                }
+            }
+            BatchMtpDepthPlan dpl = qwen4_plan_batch_mtp_depths(in, B, Qwen4BatchDecodeRunner::bucket_of(B));
+            for (uint32_t i = 0u; i < B; ++i) {
+                if (in[i].morph_k > 0u) {
+                    slot_lookup[live[i]->state_idx].morph_cd.observe(dpl.use && dpl.from_morph[i]);
+                }
+            }
+            probing = bmtp.probe.decide(dpl.use);
+            if (probing) {
+                dpl = qwen4_probe_batch_mtp_depths(in, B);
+                qwen4_r2_note_batch_probe();
+            }
+            if (!dpl.use) {
+                decode_batch(live);
+                return;
+            }
+            for (uint32_t i = 0u; i < B; ++i) {
+                v2_k[i]           = dpl.k[i];
+                orig_morph[i]     = dpl.from_morph[i];
+                orig_morph_acc[i] = in[i].morph_expected_acc;
+            }
+        }
         for (uint32_t i = 0u; i < B; ++i) {
             Active& a = *live[i];
             const uint32_t P_c    = a.kv->seq_len;
@@ -7187,8 +7661,9 @@ struct Qwen4Engine::Impl {
                                         ? double(a.confk.p_ema_q16()) / double(AdaptiveConfKTracker::kOne)
                                         : double(a.k3.p_ema_q16()) / double(AdaptiveK3Tracker::kOne);
             orig_neural_p[i] = p_ema;
-            uint32_t k_want  = cap > 0u ? select_spec_k(a, std::min<uint32_t>(cap, neural_k_cap)) : 0u;
-            if (r1_morph_spec_on && a.state_idx < slot_lookup.size() && prompt_lookup_v22_enabled() && cap > 0u) {
+            uint32_t k_want  = v2 ? v2_k[i]
+                                  : (cap > 0u ? select_spec_k(a, std::min<uint32_t>(cap, neural_k_cap)) : 0u);
+            if (!v2 && r1_morph_spec_on && a.state_idx < slot_lookup.size() && prompt_lookup_v22_enabled() && cap > 0u) {
                 uint32_t k_m  = 0u;
                 double   macc = 0.0;
                 if (morph_propose_gated(a, slot_lookup[a.state_idx], cap, orig_morph_toks[i], &k_m, &macc) && k_m > 0u) {
@@ -7222,11 +7697,13 @@ struct Qwen4Engine::Impl {
             payoff_slots[s].morph_expected_acc = orig_morph_acc[oi];
             payoff_slots[s].neural_p_ema       = orig_neural_p[oi];
         }
-        const BatchMtpPayoffDecision payoff =
-            qwen4_evaluate_batch_mtp_payoff(payoff_slots, B, Qwen4BatchDecodeRunner::bucket_of(B));
-        if (!payoff.use_batch_mtp) {
-            decode_batch(live);
-            return;
+        if (!v2) { // v2 decided above on the same latency curve
+            const BatchMtpPayoffDecision payoff =
+                qwen4_evaluate_batch_mtp_payoff(payoff_slots, B, Qwen4BatchDecodeRunner::bucket_of(B));
+            if (!payoff.use_batch_mtp) {
+                decode_batch(live);
+                return;
+            }
         }
 
         // ---- 1. Race-free phased drafting: 1a) ALL catch-up flushes -> 1b) host MorphSpec fills -> 1c) GPU chains -
@@ -7254,6 +7731,11 @@ struct Qwen4Engine::Impl {
         const BatchMtpDraftPlan dplan = plan_batch_mtp_draft_phases(B, lay.k_draft, used_morph, needs_catchup);
         bool      any_gpu_draft = false;
         DraftPlan slot_dp_tail[kBatchMtpMaxSlots]{};
+        // Draft-output buffer index per batch slot (bmtp.mtp_krows / mtp_yprime / mtp_tail_work): the slot itself on the
+        // serial path, the draft row on the batched one (its graph key does not know about non-drafting slots).
+        uint32_t                dbuf[kBatchMtpMaxSlots] = {0u, 1u, 2u, 3u};
+        const BatchMtpDraftRows drows = plan_batch_mtp_draft_rows(B, lay.k_draft, used_morph);
+        bool                    draft_tried = false, draft_batched = false;
         for (uint32_t op_i = 0u; op_i < dplan.count; ++op_i) {
             const BatchMtpDraftOp op  = dplan.ops[op_i];
             const uint32_t        s   = op.slot;
@@ -7274,9 +7756,22 @@ struct Qwen4Engine::Impl {
                 const uint32_t oi = lay.orig_idx[s];
                 for (uint32_t j = 0u; j < K_s; ++j) dtok_s[j + 1u] = orig_morph_toks[oi][j];
             } else {
+                slot_dp_tail[s] = draft_plan(a, /*greedy=*/true, /*want_logits=*/false);
+                if (v2 && !draft_tried) { // the first NeuralDraft op drafts every neural slot (all catch-ups are done)
+                    draft_tried = true;
+                    if (const Status bs = encode_batch_mtp_draft(ordered, lay, drows, &draft_batched); !bs.ok()) {
+                        fail_all(bs);
+                        return;
+                    }
+                    if (draft_batched) {
+                        qwen4_r2_note_batch_draft();
+                        for (uint32_t i = 0u; i < drows.n; ++i) dbuf[drows.slot[i]] = i;
+                        any_gpu_draft = true;
+                    }
+                }
+                if (draft_batched) continue;
                 for (uint32_t f = 0u; f < kvv.size(); ++f) kvv[f] = get_full_layer_kv_views(*mgr, *a.kv, f);
                 const DraftPlan dp_rows = draft_plan(a, /*greedy=*/true, /*want_logits=*/true);
-                slot_dp_tail[s]         = draft_plan(a, /*greedy=*/true, /*want_logits=*/false);
                 bool chain_done = false;
                 if (const Status cs = encode_mtp_chain_graph(a, K_s, P_c, a.toks.back(), dp_rows,
                                                              mtp_draft_fast_v19_enabled(), &chain_done,
@@ -7343,6 +7838,13 @@ struct Qwen4Engine::Impl {
                 return;
             }
         }
+        if (draft_batched) {
+            const auto* dr = static_cast<const int32_t*>(bmtp.dr_tok.host_ptr);
+            for (uint32_t i = 0u; i < drows.n; ++i) {
+                int32_t* dtok_s = bmtp_dtok_base + size_t(drows.slot[i]) * kBatchMtpDraftStride;
+                for (uint32_t j = 0u; j <= drows.k[i]; ++j) dtok_s[j] = dr[size_t(j) * kBatchMtpMaxSlots + i];
+            }
+        }
 
         // ---- 2. Pack contiguous per-slot rows + CPU PLE gather + Qw4StepCtrl[B] -----------------------------------
         const uint32_t R_total = lay.total_rows;
@@ -7374,6 +7876,7 @@ struct Qwen4Engine::Impl {
             }
             ctrls[s] = qw4_make_step_ctrl(lay.pos0[s], R_s, mc.budget_groups());
             ctrls[s].page_table = a.kv->full_page_table_gpu.dev_ptr<const int32_t>();
+            if (v2) ctrls[s].flags |= qw4_ctrl_cursor_flags(lay.gdn_cur[s], lay.conv_cur[s], lay.ple_cur[s]);
         }
         if (mc.ple.present) {
             const Status hst = stream->copy_h2d_async(sc.ple_e[0].view(), sc.ple_host[0].host_ptr,
@@ -7393,7 +7896,13 @@ struct Qwen4Engine::Impl {
         const bool use_moe_mma = r1_batch_mtp_moe_mma_on && !cfg.strict_rows_exact && R_total >= nvfp4::kMmaMinRows;
         const uint8_t gflags = static_cast<uint8_t>((use_screen ? 1u : 0u) | (use_moe_mma ? 2u : 0u) |
                                                     ((multi_gemv_enabled() && nvfp4::vec16_enabled()) ? 4u : 0u));
-        const BatchMtpGraphDesc gdesc = make_batch_mtp_graph_desc(lay, gflags);
+        const BatchMtpGraphDesc gdesc =
+            v2 ? make_batch_mtp_graph_desc_v2(lay, gflags) : make_batch_mtp_graph_desc(lay, gflags);
+        // v2: the graph binds halves (0 = in, 1 = out) and the kernels swap them from Qw4StepCtrl::flags.
+        const auto in_half = [&](uint32_t cur) { return v2 ? 0u : cur; };
+        const auto cursor_flags = [&](uint32_t s) -> const uint32_t* {
+            return v2 ? &bmtp.runner.device_ctrl(s)->flags : nullptr; // device address, never dereferenced here
+        };
 
         auto record_bmtp = [&]() -> Status {
             EmbedArgs ea{};
@@ -7402,8 +7911,7 @@ struct Qwen4Engine::Impl {
             Q4_TRY(k.embed_hc_init(*stream, ea));
 
             const uint32_t Hv = mc.lin_v_heads, Hk = mc.lin_k_heads, C = mc.gdn_conv_dim();
-            const uint32_t Hq = mc.num_heads, Kvh = mc.num_kv_heads, hd = mc.head_dim, ih = mc.idx_heads;
-            const uint32_t qk_w = (ih + 1u) * 128u, bg = mc.budget_groups();
+            const uint32_t qk_w = (mc.idx_heads + 1u) * 128u;
             const uint64_t cs = uint64_t(3u) * C * 2u, ss = uint64_t(Hv) * 128u * 128u * 4u;
             const uint32_t trb = gdn_tape_row_bytes(Hk, Hv);
 
@@ -7433,11 +7941,13 @@ struct Qwen4Engine::Impl {
                         Qwen4SlotState* st_s  = ordered[s]->st;
                         PleConvArgs ca{};
                         ca.gn       = sc.ple_gn.view(uint64_t(off_s) * W * 2u);
-                        ca.ring_in  = st_s->ple_ring[lay.ple_cur[s]];
+                        ca.ring_in  = st_s->ple_ring[in_half(lay.ple_cur[s])];
                         ca.w        = P.conv;
                         ca.g        = sc.ple_g.view(uint64_t(off_s) * W * 2u);
                         ca.x        = sc.X.view(uint64_t(off_s) * W * 2u);
-                        ca.ring_out = st_s->ple_ring[lay.ple_cur[s] ^ 1u];
+                        ca.ring_out = st_s->ple_ring[in_half(lay.ple_cur[s]) ^ 1u];
+                        ca.cursor_flags = cursor_flags(s);
+                        ca.cursor_mask  = kQw4CtrlFlagPleCur;
                         ca.rows     = R_s;
                         ca.channels = W;
                         Q4_TRY(k.ple_conv(*stream, ca));
@@ -7462,10 +7972,12 @@ struct Qwen4Engine::Impl {
                                      : BufferView{};
                         GdnConvArgs ca{};
                         ca.mixed     = sc.mixed.view(uint64_t(off_s) * C * 2u);
-                        ca.state_in  = st_s->gdn_conv[lay.conv_cur[s]].slice(L.sub * cs, cs);
+                        ca.state_in  = st_s->gdn_conv[in_half(lay.conv_cur[s])].slice(L.sub * cs, cs);
                         ca.w         = G.conv;
                         ca.y         = sc.conv_out.view(uint64_t(off_s) * C * 2u);
-                        ca.state_out = st_s->gdn_conv[lay.conv_cur[s] ^ 1u].slice(L.sub * cs, cs);
+                        ca.state_out = st_s->gdn_conv[in_half(lay.conv_cur[s]) ^ 1u].slice(L.sub * cs, cs);
+                        ca.cursor_flags = cursor_flags(s);
+                        ca.cursor_mask  = kQw4CtrlFlagConvCur;
                         ca.rows      = R_s;
                         ca.channels  = C;
                         if (R_s > 1u) {
@@ -7474,8 +7986,8 @@ struct Qwen4Engine::Impl {
                         }
                         Q4_TRY(k.gdn_conv(*stream, ca));
 
-                        const BufferView S_in  = st_s->gdn_state[lay.gdn_cur[s]].slice(L.sub * ss, ss);
-                        const BufferView S_out = st_s->gdn_state[lay.gdn_cur[s] ^ 1u].slice(L.sub * ss, ss);
+                        const BufferView S_in  = st_s->gdn_state[in_half(lay.gdn_cur[s])].slice(L.sub * ss, ss);
+                        const BufferView S_out = st_s->gdn_state[in_half(lay.gdn_cur[s]) ^ 1u].slice(L.sub * ss, ss);
                         fp8row::GdnRecurrentNormArgs rn{};
                         rn.qkv = sc.conv_out.view(uint64_t(off_s) * C * 2u);
                         rn.beta = sc.beta.view(uint64_t(off_s) * Hv * 4u);
@@ -7486,6 +7998,8 @@ struct Qwen4Engine::Impl {
                         rn.norm_out = sc.gnorm.view(uint64_t(off_s) * Hv * 128u * 2u);
                         rn.rows = R_s; rn.hv = Hv; rn.hk = Hk; rn.norm_eps = GatedNormArgs{}.eps;
                         rn.write_raw_out = false;
+                        rn.cursor_flags = cursor_flags(s);
+                        rn.cursor_mask  = kQw4CtrlFlagGdnCur;
                         if (R_s > 1u) {
                             rn.write_tape = true; rn.tape = tape; rn.tape_row_bytes = trb;
                         }
@@ -7496,6 +8010,7 @@ struct Qwen4Engine::Impl {
                             ra.qkv = rn.qkv; ra.beta = rn.beta; ra.g = rn.g; ra.state_in = S_in; ra.state_out = S_out;
                             ra.out = sc.gout.view(uint64_t(off_s) * Hv * 128u * 2u);
                             ra.rows = R_s; ra.hv = Hv; ra.hk = Hk; ra.write_out = true;
+                            ra.cursor_flags = rn.cursor_flags; ra.cursor_mask = rn.cursor_mask;
                             if (R_s > 1u) {
                                 ra.write_tape = true; ra.tape = tape; ra.tape_row_bytes = trb;
                             }
@@ -7511,84 +8026,14 @@ struct Qwen4Engine::Impl {
                     const uint32_t     f     = L.sub;
                     const AttnWeights& A     = L.attn;
                     const BufferView   qkbuf = bmtp.qk_keep.view(uint64_t(f) * kBatchMtpMaxTotalRows * qk_w * 2u);
-                    Q4_TRY(encode_siblings(R_total, /*tc=*/false, /*allow_multi=*/true, /*allow_nvfp4_multi=*/true,
-                                           {{&A.q, sc.qg.view(), 2u * Hq * hd},
-                                            {&A.k, sc.kk.view(), Kvh * hd},
-                                            {&A.v, sc.v.view(), Kvh * hd},
-                                            {&A.idx_qk, qkbuf, qk_w}}));
-                    RmsNormArgs nq{};
-                    nq.x = sc.qg.view(); nq.w = A.q_norm; nq.y = sc.q.view(); nq.rows = R_total;
-                    nq.n_seg = Hq; nq.seg_len = hd; nq.x_seg_stride = 2u * hd; nq.x_row_stride = 2u * Hq * hd;
-                    Q4_TRY(k.rmsnorm(*stream, nq));
-                    RmsNormArgs nk{};
-                    nk.x = sc.kk.view(); nk.w = A.k_norm; nk.y = sc.kn.view(); nk.rows = R_total;
-                    nk.n_seg = Kvh; nk.seg_len = hd;
-                    Q4_TRY(k.rmsnorm(*stream, nk));
-                    RmsNormArgs ni{};
-                    ni.x = qkbuf; ni.w = A.idx_q_norm; ni.y = sc.qi.view(); ni.rows = R_total;
-                    ni.n_seg = ih; ni.seg_len = 128u; ni.x_row_stride = qk_w;
-                    Q4_TRY(k.rmsnorm(*stream, ni));
-                    const FullLayerKVViews& kv = kvv[f];
+                    BatchAttnSeg segs[kBatchMtpMaxSlots]{};
                     for (uint32_t s = 0u; s < B; ++s) {
-                        const uint32_t     off_s    = lay.cu_seqlens[s], R_s = lay.row_count[s];
-                        Qwen4SlotState*    st_s     = ordered[s]->st;
-                        const Qw4StepCtrl* d_ctrl_s = bmtp.runner.device_ctrl(s);
-                        const BufferView   tail_s   = st_s->qsa_tail.slice(f * tail_bytes, tail_bytes);
-                        const uint64_t     k_off    = (uint64_t(off_s) * qk_w + uint64_t(ih) * 128u) * 2u;
-                        const BufferView   k_rows_s = qkbuf.slice(k_off, qkbuf.size - k_off);
-                        QsaCompressArgs qc{};
-                        qc.k_rows = k_rows_s; qc.tail = tail_s; qc.w_norm = A.idx_k_norm;
-                        qc.inv_freq = sc.inv_freq.view(); qc.pool = st_s->qsa_keys[f];
-                        qc.pos0 = lay.pos0[s]; qc.rows = R_s; qc.k_stride = qk_w;
-                        Q4_TRY(qw4_qsa_compress_ctrl(*stream, d_ctrl_s, qc));
-
-                        RopeArgs ro{};
-                        ro.positions = sc.pos.view(); ro.inv_freq = sc.inv_freq.view(); ro.rows = R_s;
-                        ro.pos_stride = 1u; ro.sec_h = mc.mrope_section[1]; ro.sec_w = mc.mrope_section[2];
-                        ro.x = sc.q.view(uint64_t(off_s) * Hq * hd * 2u); ro.y = ro.x; ro.heads = Hq; ro.head_dim = hd;
-                        Q4_TRY(qw4_rope64_ctrl(*stream, d_ctrl_s, ro));
-                        ro.x = sc.kn.view(uint64_t(off_s) * Kvh * hd * 2u); ro.y = ro.x; ro.heads = Kvh; ro.head_dim = hd;
-                        Q4_TRY(qw4_rope64_ctrl(*stream, d_ctrl_s, ro));
-                        ro.x = sc.qi.view(uint64_t(off_s) * ih * 128u * 2u); ro.y = ro.x; ro.heads = ih; ro.head_dim = 128u;
-                        Q4_TRY(qw4_rope64_ctrl(*stream, d_ctrl_s, ro));
-
-                        KvAppendArgs ka{};
-                        ka.k = sc.kn.view(uint64_t(off_s) * Kvh * hd * 2u);
-                        ka.v = sc.v.view(uint64_t(off_s) * Kvh * hd * 2u);
-                        ka.page_table = ordered[s]->kv->full_page_table_gpu;
-                        ka.k_pool = kv.kv_cache_k; ka.v_pool = kv.kv_cache_v;
-                        ka.rows = R_s; ka.pos0 = lay.pos0[s]; ka.hk = Kvh; ka.head_dim = hd; ka.page_tokens = pt;
-                        Q4_TRY(qw4_kv_append_ctrl(*stream, d_ctrl_s, ka));
-
-                        QsaScoreArgs qs{};
-                        qs.q = sc.qi.view(uint64_t(off_s) * ih * 128u * 2u); qs.pool = st_s->qsa_keys[f];
-                        qs.scores = sc.scores.view(uint64_t(off_s) * Gcap * 4u);
-                        qs.rows = R_s; qs.pos0 = lay.pos0[s]; qs.n_heads = ih;
-                        qs.q_row_stride = ih * 128u; qs.q_head_stride = 128u; qs.score_stride = Gcap;
-                        Q4_TRY(qw4_qsa_score_ctrl(*stream, d_ctrl_s, qs));
-
-                        QsaTopkArgs tk{};
-                        tk.scores = qs.scores;
-                        tk.sel = sc.sel.view(uint64_t(off_s) * bg * 4u);
-                        tk.sel_count = sc.sel_count.view(uint64_t(off_s) * 4u);
-                        tk.rows = R_s; tk.pos0 = lay.pos0[s]; tk.budget_groups = bg;
-                        tk.score_stride = Gcap; tk.sel_stride = bg;
-                        Q4_TRY(qw4_qsa_topk_ctrl(*stream, d_ctrl_s, tk));
-
-                        AttnArgs aa{};
-                        aa.q = sc.q.view(uint64_t(off_s) * Hq * hd * 2u);
-                        aa.gate = sc.qg.view(uint64_t(off_s) * 2u * Hq * hd * 2u + uint64_t(hd) * 2u);
-                        aa.out = sc.attn_out.view(uint64_t(off_s) * Hq * hd * 2u);
-                        aa.k_pool = kv.kv_cache_k; aa.v_pool = kv.kv_cache_v;
-                        aa.page_table = ordered[s]->kv->full_page_table_gpu;
-                        aa.sel = tk.sel; aa.sel_count = tk.sel_count;
-                        aa.rows = R_s; aa.pos0 = lay.pos0[s]; aa.heads = Hq; aa.hk = Kvh; aa.head_dim = hd;
-                        aa.page_tokens = pt; aa.q_row_stride = Hq * hd; aa.q_head_stride = hd;
-                        aa.g_row_stride = 2u * Hq * hd; aa.g_head_stride = 2u * hd;
-                        aa.o_row_stride = Hq * hd; aa.o_head_stride = hd; aa.sel_stride = bg; aa.sparse = true;
-                        Q4_TRY(qw4_attn_decode_ctrl(*stream, d_ctrl_s, aa));
+                        BatchAttnSeg& g = segs[s];
+                        g.kv = ordered[s]->kv; g.st = ordered[s]->st; g.ctrl = bmtp.runner.device_ctrl(s);
+                        g.off = lay.cu_seqlens[s]; g.rows = lay.row_count[s]; g.pos0 = lay.pos0[s];
+                        g.tail = g.st->qsa_tail.slice(f * tail_bytes, tail_bytes);
                     }
-                    Q4_TRY(out_proj<false>(sc.attn_out.view(), A.o, R_total, Hq * hd, /*allow_tc=*/false, false, false));
+                    Q4_TRY(encode_batch_attn(A, f, segs, B, R_total, qkbuf));
                 }
                 Q4_TRY(hc_read(L.mlp_hc, 0, R_total, true, sc.x_in.view(), /*allow_tc=*/false));
                 PassReq mp{};
@@ -7701,6 +8146,15 @@ struct Qwen4Engine::Impl {
             }
         }
 
+        if (probing) {
+            uint32_t acc = 0u, prop = 0u;
+            for (uint32_t s = 0u; s < B; ++s) {
+                acc += accepted_s[s];
+                prop += lay.k_draft[s];
+            }
+            bmtp.probe.observe_probe(acc, prop);
+        }
+
         // ---- 5. Per-slot MTP QSA tail commit & deferred K_s KV-completion row (safe: all spec_xprev already saved) -
         for (uint32_t s = 0u; s < B; ++s) {
             if (used_morph[s] || lay.k_draft[s] == 0u) continue;
@@ -7712,12 +8166,12 @@ struct Qwen4Engine::Impl {
             const uint32_t  nc  = n_commit_s[s];
             Status ms = Status::Ok();
             if (accepted_s[s] == K_s) {
-                ms = stream->copy_d2d_async(sc.mtp_yprime[(K_s - 1u) & 1u].view(), bmtp.mtp_yprime[s].view(),
+                ms = stream->copy_d2d_async(sc.mtp_yprime[(K_s - 1u) & 1u].view(), bmtp.mtp_yprime[dbuf[s]].view(),
                                             uint64_t(W) * 2u);
-                if (ms.ok()) ms = stream->copy_d2d_async(sc.mtp_tail_work.view(), bmtp.mtp_tail_work[s].view(), tail_bytes);
+                if (ms.ok()) ms = stream->copy_d2d_async(sc.mtp_tail_work.view(), bmtp.mtp_tail_work[dbuf[s]].view(), tail_bytes);
                 if (ms.ok()) {
                     ms = stream->copy_d2d_async(sc.mtp_krows.view(0, uint64_t(K_s) * kQsaDim * 2u),
-                                                bmtp.mtp_krows[s].view(0, uint64_t(K_s) * kQsaDim * 2u),
+                                                bmtp.mtp_krows[dbuf[s]].view(0, uint64_t(K_s) * kQsaDim * 2u),
                                                 uint64_t(K_s) * kQsaDim * 2u);
                 }
                 if (ms.ok()) ms = dispatch_mtp_write_pos(*stream, sc.mtp_pos.view(), K_s, P_c);
@@ -7740,7 +8194,7 @@ struct Qwen4Engine::Impl {
                 }
             } else {
                 QsaTailCommitArgs mt{};
-                mt.k_rows   = bmtp.mtp_krows[s].view();
+                mt.k_rows   = bmtp.mtp_krows[dbuf[s]].view();
                 mt.tail     = st->qsa_tail.slice(uint64_t(mc.num_full()) * tail_bytes, tail_bytes);
                 mt.pos0     = P_c;
                 mt.accepted = nc;
@@ -8356,13 +8810,14 @@ struct Qwen4Engine::Impl {
             bool                 idle = false;
             {
                 std::unique_lock<std::mutex> lk(queue_mu);
-                const auto has_work = [&] { return stop_req || !pending.empty() || !active.empty(); };
+                const auto has_work = [&] { return stop_req || snap_done || !pending.empty() || !active.empty(); };
                 if (tp_leader()) {
                     idle = !queue_cv.wait_for(lk, kTpHeartbeat, has_work); // TP: keep rank 1's channel alive
                 } else {
                     queue_cv.wait(lk, has_work);
                 }
                 if (stop_req) break;
+                snap_done = false;
                 const size_t cap = std::min<size_t>(states.size(), kMaxDecodeBatch);
                 while (!idle && !pending.empty() && active.size() + admit_now.size() < cap) {
                     admit_now.push_back(std::move(pending.front()));
@@ -8372,7 +8827,8 @@ struct Qwen4Engine::Impl {
                 metrics.requests_waiting = pending.size();
             }
             std::lock_guard<std::mutex> ex(exec_mu);
-            (void)poll_or_flush_pending_snap(/*force_wait=*/false);
+            if (r2_snap_offload_on) reap_parked_slot();
+            else (void)poll_or_flush_pending_snap(/*force_wait=*/false);
             if (idle) {
                 tp_heartbeat();
                 continue;
@@ -8547,10 +9003,14 @@ Qwen4Engine::Qwen4Engine() : impl_(std::make_unique<Impl>()) { v22_register_engi
 Qwen4Engine::~Qwen4Engine() {
     v22_unregister_engine(this);
     stop();
-    if (impl_) (void)impl_->poll_or_flush_pending_snap(/*force_wait=*/true);
+    if (impl_) {
+        (void)impl_->poll_or_flush_pending_snap(/*force_wait=*/true);
+        impl_->snap_drain();
+    }
     if (impl_) impl_->tp_shutdown(); // TP rank 0 never started (eval-only use): release rank 1 all the same
     if (impl_ && impl_->stream) {
         impl_->bmtp.runner.invalidate(impl_->stream.get());
+        impl_->bmtp.draft_runner.invalidate(impl_->stream.get());
         impl_->batch_runner.invalidate(*impl_->stream);
         impl_->graph_runner.invalidate(*impl_->stream);
         (void)reset_l2_persistence(*impl_->stream);
@@ -8605,6 +9065,18 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     I.r1_batch_mtp_moe_mma_on = I.r1_batch_mtp_on && !cfg_in.strict_rows_exact && qw4_env_flag_set(kBatchMtpMoeMmaEnv);
     I.r1_single_pass_snap_on  = I.cfg.enable_prefix_cache && !I.tp && !qw4_env_flag_set(kSinglePassSnapDisableEnv);
     I.r1_morph_spec_on        = I.mtp_on && !qw4_env_flag_set(kMorphSpecDisableEnv);
+    I.r2_snap_offload_on      = I.r1_single_pass_snap_on && !qw4_env_flag_set(kSnapOffloadDisableEnv);
+    I.r2_morph_gate_on        = I.r1_morph_spec_on && !qw4_env_flag_set(kMorphGateV2DisableEnv);
+    I.r2_batch_mtp_v2_on      = I.r1_batch_mtp_on && !qw4_env_flag_set(kBatchMtpV2DisableEnv);
+    if (I.r2_snap_offload_on) {
+        I.snap_worker.set_on_done([impl = &I] {
+            {
+                std::lock_guard<std::mutex> lk(impl->queue_mu);
+                impl->snap_done = true;
+            }
+            impl->queue_cv.notify_all();
+        });
+    }
     I.batch_moe_mma_min_rows = (!cfg_in.strict_rows_exact && qw4_env_flag_set(nvfp4::kMoeMmaB4EnableEnv))
                                    ? nvfp4::kMmaMinRowsB4
                                    : nvfp4::kMmaMinRows;
@@ -8911,6 +9383,7 @@ void Qwen4Engine::stop() {
     {
         std::lock_guard<std::mutex> ex(I.exec_mu);
         (void)I.poll_or_flush_pending_snap(/*force_wait=*/true);
+        I.snap_drain();
     }
     // TP rank 0: the worker is joined (no command can race), so Shutdown is the last thing rank 1 receives.
     I.tp_shutdown();

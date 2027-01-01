@@ -75,9 +75,12 @@ __global__ void qw4_solospec_lora_a_mma(const uint16_t* __restrict__ x, const ui
     } else {
         for (uint32_t k = lane; k < p.k_in; k += 32u) {
             const float af = qw4_bf2f(ar[k]);
-            for (uint32_t r = 0u; r < nr; ++r) {
-                const uint16_t* xr = x + uint64_t(p.row_start + r0 + r) * p.k_in;
-                acc[r]             = fmaf(qw4_bf2f(xr[k]), af, acc[r]);
+#pragma unroll
+            for (uint32_t r = 0u; r < kTileR; ++r) { // constant indices only: acc[] stays in registers (no stack)
+                if (r < nr) {
+                    const uint16_t* xr = x + uint64_t(p.row_start + r0 + r) * p.k_in;
+                    acc[r]             = fmaf(qw4_bf2f(xr[k]), af, acc[r]);
+                }
             }
         }
     }
@@ -123,29 +126,38 @@ __global__ void qw4_solospec_lora_b_add_mma(const float* __restrict__ tmp, const
             float bf[8];
             qw4_unpack8(__ldg(&bv[i]), bf);
             const uint32_t rk0 = i << 3;
-            for (uint32_t r = 0u; r < nr; ++r) {
-                const float* tr = t0 + uint64_t(r) * p.rank + rk0;
 #pragma unroll
-                for (uint32_t j = 0u; j < 8u; ++j) {
-                    acc[r] = fmaf(tr[j], bf[j], acc[r]);
+            for (uint32_t r = 0u; r < kTileR; ++r) { // constant indices only: acc[] stays in registers (no stack)
+                if (r < nr) {
+                    const float* tr = t0 + uint64_t(r) * p.rank + rk0;
+#pragma unroll
+                    for (uint32_t j = 0u; j < 8u; ++j) {
+                        acc[r] = fmaf(tr[j], bf[j], acc[r]);
+                    }
                 }
             }
         }
     } else {
         for (uint32_t rk = lane; rk < p.rank; rk += 32u) {
             const float bf = qw4_bf2f(br[rk]);
-            for (uint32_t r = 0u; r < nr; ++r) {
-                acc[r] = fmaf(t0[uint64_t(r) * p.rank + rk], bf, acc[r]);
+#pragma unroll
+            for (uint32_t r = 0u; r < kTileR; ++r) {
+                if (r < nr) {
+                    acc[r] = fmaf(t0[uint64_t(r) * p.rank + rk], bf, acc[r]);
+                }
             }
         }
     }
 
-    for (uint32_t r = 0u; r < nr; ++r) {
-        const float s = qw4_warp_sum(acc[r]);
-        if (lane == 0u) {
-            uint16_t*   outp = y + uint64_t(p.row_start + r0 + r) * p.n_out + n;
-            const float cur  = qw4_bf2f(*outp);
-            *outp            = qw4_f2bf(fmaf(p.scale, s, cur));
+#pragma unroll
+    for (uint32_t r = 0u; r < kTileR; ++r) {
+        if (r < nr) { // warp-uniform
+            const float s = qw4_warp_sum(acc[r]);
+            if (lane == 0u) {
+                uint16_t*   outp = y + uint64_t(p.row_start + r0 + r) * p.n_out + n;
+                const float cur  = qw4_bf2f(*outp);
+                *outp            = qw4_f2bf(fmaf(p.scale, s, cur));
+            }
         }
     }
 }

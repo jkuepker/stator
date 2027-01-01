@@ -34,6 +34,16 @@ struct Qw4BatchCtrl; // defined in models/qwen4/qwen4_batch_decode.hpp
 // Qw4StepCtrl
 // ---------------------------------------------------------------------------------------------------------------
 inline constexpr uint32_t kQw4CtrlFlagPleFromHistory = 1u; // derive PLE ctx0/ctx1 from token_history[pos0 - 2 .. pos0 - 1]
+// Round 2 cursor-free BatchMtp V2: ping-pong cursors of the slot, read on the device by gdn_conv / gdn_recurrent /
+// gdn_recurrent_norm_v21 / ple_conv through their cursor_flags argument (== &Qw4StepCtrl::flags).
+inline constexpr uint32_t kQw4CtrlFlagGdnCur  = 1u << 4;
+inline constexpr uint32_t kQw4CtrlFlagConvCur = 1u << 5;
+inline constexpr uint32_t kQw4CtrlFlagPleCur  = 1u << 6;
+
+inline constexpr uint32_t qw4_ctrl_cursor_flags(uint32_t gdn_cur, uint32_t conv_cur, uint32_t ple_cur) noexcept {
+    return ((gdn_cur & 1u) != 0u ? kQw4CtrlFlagGdnCur : 0u) | ((conv_cur & 1u) != 0u ? kQw4CtrlFlagConvCur : 0u) |
+           ((ple_cur & 1u) != 0u ? kQw4CtrlFlagPleCur : 0u);
+}
 
 struct alignas(64) Qw4StepCtrl {
     uint32_t pos0;        // absolute position of row 0 (row r sits at pos0 + r)

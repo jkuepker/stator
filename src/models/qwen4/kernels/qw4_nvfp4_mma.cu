@@ -1158,7 +1158,8 @@ __global__ void qw4_nvfp4_moe_mma_fp4_bm32(const uint16_t* asrc, const uint8_t* 
 }
 
 template <bool kGateUp>
-__launch_bounds__(256, 3)
+// (256, 2) => <= 128 registers / thread: the (256, 3) budget (<= 80) spilled 8..16 B to the local stack.
+__launch_bounds__(256, 2)
 __global__ void qw4_nvfp4_moe_mma_fp4_bm64(const uint16_t* asrc, const uint8_t* w0, const uint8_t* sb0,
                                            const float* st0, const uint8_t* w1, const uint8_t* sb1, const float* st1,
                                            const uint32_t* offsets, const uint32_t* n_tiles, const uint32_t* tile_e,
@@ -2208,7 +2209,8 @@ __global__ void qw4_nvfp4_moe_mma_fp4_preq_bm32(const uint32_t* xq, const float*
 }
 
 template <bool kGateUp>
-__launch_bounds__(256, 3)
+// (256, 2) => <= 128 registers / thread: the (256, 3) budget (<= 80) spilled 8..16 B to the local stack.
+__launch_bounds__(256, 2)
 __global__ void qw4_nvfp4_moe_mma_fp4_preq_bm64(const uint32_t* xq, const float* s_row_in, const uint8_t* w0,
                                                 const uint8_t* sb0, const float* st0, const uint8_t* w1,
                                                 const uint8_t* sb1, const float* st1, const uint32_t* offsets,

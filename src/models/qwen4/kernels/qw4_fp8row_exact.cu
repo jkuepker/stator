@@ -441,9 +441,12 @@ __global__ void qw4_fp8row_gemv(const uint16_t* x, const uint8_t* w, const float
     }
     if (lane == 0u) {
         const float rs = __ldg(&row_scale[n]);
-#pragma unroll 1
-        for (uint32_t r = 0u; r < R; ++r) {
-            qw4f_gemv_store(n, r, __fmul_rn(sums[r], rs), y, hc_x, hc_inj, p);
+        // Fully unrolled so sums[] is only ever indexed by compile-time constants (registers, no local stack frame).
+#pragma unroll
+        for (uint32_t r = 0u; r < QW4_MAX_ROWS; ++r) {
+            if (r < R) {
+                qw4f_gemv_store(n, r, __fmul_rn(sums[r], rs), y, hc_x, hc_inj, p);
+            }
         }
     }
 }
@@ -553,9 +556,12 @@ __global__ void qw4_fp8row_gemv_bigk(const uint16_t* x, const uint8_t* w, const 
     }
     if (lane == 0u) {
         const float rs = __ldg(&row_scale[n]);
-#pragma unroll 1
-        for (uint32_t r = 0u; r < R; ++r) {
-            qw4f_gemv_store(n, r, __fmul_rn(sums[r], rs), y, hc_x, hc_inj, p);
+        // Fully unrolled so sums[] is only ever indexed by compile-time constants (registers, no local stack frame).
+#pragma unroll
+        for (uint32_t r = 0u; r < QW4_MAX_ROWS; ++r) {
+            if (r < R) {
+                qw4f_gemv_store(n, r, __fmul_rn(sums[r], rs), y, hc_x, hc_inj, p);
+            }
         }
     }
 }
