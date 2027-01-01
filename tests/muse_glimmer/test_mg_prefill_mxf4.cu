@@ -956,8 +956,19 @@ void test_r3_reg_norm_quant() {
             return;
         const double h_err = bf16_rel_l2(h_reg.p, h_ref.p, h_ref.n);
         const double x_err = bf16_rel_l2(x_reg.p, x_ref.p, x_ref.n);
-        const bool   same_nox = std::memcmp(h_reg.p, h_reg2.p, h_reg.bytes()) == 0 &&
-                                std::memcmp(s_reg.p, s_reg2.p, sbytes) == 0;
+        const MgMxf4Layout& lg = ag.layout;
+        bool same_nox = std::memcmp(h_reg.p, h_reg2.p, h_reg.bytes()) == 0 && ag2.layout.total == lg.total;
+        for (uint32_t r = 0u; same_nox && r < lg.rows_padded; ++r) {
+            const uint64_t row_bytes = uint64_t(lg.nkt) * lg.terms * 32u;
+            if (std::memcmp(s_reg.p + lg.q_off + uint64_t(r) * lg.q_row_bytes,
+                            s_reg2.p + lg.q_off + uint64_t(r) * lg.q_row_bytes, row_bytes) != 0)
+                same_nox = false;
+        }
+        same_nox = same_nox &&
+                   std::memcmp(s_reg.p + lg.s_off, s_reg2.p + lg.s_off,
+                               static_cast<size_t>(uint64_t(lg.nkt) * lg.s_kt_bytes)) == 0 &&
+                   std::memcmp(s_reg.p + lg.r_off, s_reg2.p + lg.r_off,
+                               static_cast<size_t>(uint64_t(lg.rows_padded) * 4u)) == 0;
         // Verify padded rows [M, rows_padded) are strictly zeroed in s_reg (matching s_ref).
         bool pad_ok = ag.layout.total == ar.layout.total && ag.layout.rows_padded == ar.layout.rows_padded;
         for (uint32_t r = c.M; pad_ok && r < ag.layout.rows_padded; ++r) {
