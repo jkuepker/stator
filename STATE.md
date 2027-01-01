@@ -261,6 +261,7 @@
 - Merged swarm `sta-bench-cli` (`83283b6`): Follow up on all pending tasks
 - Merged swarm `sta-dsv41-opt` (`3ec059f`): Tweet each verified engine with stats and graphics
 - Merged swarm `sta-c2-r1` (`1613815`): Conduct three round performance and security reviews
+- Merged swarm `sta-r2` (`5943ec0`): Conduct three round performance and security reviews
 
 ## Qwen4 SoloSpec (Phase 1 + Phase 2 pilot, merged alongside DFlash2)
 - `SpecMode::SoloSpec = 6` (`DFlash = 5`): self-speculative LoRA block-diffusion drafter + tree verify; `0`-bit `T=0` parity with plain decode.
