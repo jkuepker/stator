@@ -324,4 +324,194 @@ private:
 
 static_assert(std::is_final_v<Qwen4BatchDecodeRunner>, "Qwen4BatchDecodeRunner must be final (AGENTS.md §3.1)");
 
+// ===============================================================================================================
+// Round 1 Cross-Slot Batched MTP Verify (c = 2..4 greedy slots, rollback STATOR_NO_Q4_R1_BATCH_MTP=1).
+//
+// Packs B in [2, 4] active greedy decoding slots into one contiguous R_total <= 16 row batch (each slot s owns
+// [cu_seqlens[s], cu_seqlens[s + 1]) with R_s = 1 + K_s <= 8 rows), so all dense / shared-expert / lm_head weights
+// stream ONCE across all slots while keeping routed MoE strictly rows-exact (`nvfp4_moe_exact_chunked`, 0-bit
+// identical to c = 1 spec=off; opt-in `STATOR_Q4_R1_BATCH_MTP_MOE_MMA=1` enables grouped MoE MMA for A/B sweeps).
+// Per-slot GDN / PLE / QSA attention read dynamic pos0 / sparse / page_table from device Qw4StepCtrl[B] refreshed
+// via one async H2D copy outside graph capture; bounded LRU graph cache (cap 32) evicts the least-recently-used
+// `cudaGraphExec_t` without ever invalidating c == 1 graphs.
+// ===============================================================================================================
+inline constexpr const char* kBatchMtpDisableEnv   = "STATOR_NO_Q4_R1_BATCH_MTP";
+inline constexpr uint32_t    kBatchMtpMinSlots     = 2u;
+inline constexpr uint32_t    kBatchMtpMaxSlots     = 4u;
+inline constexpr uint32_t    kBatchMtpMaxTotalRows = kMaxBatchDecode; // 16
+inline constexpr uint32_t    kBatchMtpDefaultK     = 3u;              // B=2..4 => up to R_total = 16
+inline constexpr uint32_t    kBatchMtpDraftStride  = 16u;             // 64 B cache-line aligned int32 stride (>= 9)
+inline constexpr uint32_t    kBatchMtpGraphCap     = 32u;             // bounded LRU graph cache capacity
+inline constexpr uint8_t     kBatchMtpStepKind     = 8u;              // distinct from 0..7 (decode/verify/draft/batch/commit/chain/dflash)
+
+static_assert(kBatchMtpDraftStride >= kMaxTokensPerStep + 1u && (kBatchMtpDraftStride * sizeof(int32_t)) % 64u == 0u,
+              "kBatchMtpDraftStride must fit anchor+drafts and be 64-byte cache-line aligned");
+
+struct BatchMtpSlotSpec {
+    uint32_t slot_idx = 0;
+    uint32_t pos0     = 0;
+    uint32_t k_draft  = 0;
+    uint32_t gdn_cur  = 0;
+    uint32_t conv_cur = 0;
+    uint32_t ple_cur  = 0;
+};
+
+struct BatchMtpLayout {
+    uint32_t n_slots    = 0;
+    uint32_t total_rows = 0;
+    uint32_t slot_idx[kBatchMtpMaxSlots]{};
+    uint32_t orig_idx[kBatchMtpMaxSlots]{}; // index into caller's input array before canonical slot_idx sort
+    uint32_t pos0[kBatchMtpMaxSlots]{};
+    uint32_t k_draft[kBatchMtpMaxSlots]{};
+    uint32_t row_count[kBatchMtpMaxSlots]{};
+    uint32_t cu_seqlens[kBatchMtpMaxSlots + 1u]{};
+    uint32_t row_to_slot[kBatchMtpMaxTotalRows]{};
+    uint32_t row_pos[kBatchMtpMaxTotalRows]{};
+    uint32_t gdn_cur[kBatchMtpMaxSlots]{};
+    uint32_t conv_cur[kBatchMtpMaxSlots]{};
+    uint32_t ple_cur[kBatchMtpMaxSlots]{};
+    bool     valid = false;
+};
+
+// Pure host planner: sorts specs canonically by slot_idx ascending (rejecting duplicates / invalid counts),
+// clamps per-slot k_draft to [0, kMaxTokensPerStep - 1] and trims largest k_drafts round-robin so total_rows
+// fits `max_total_rows` (<= kBatchMtpMaxTotalRows), and populates disjoint contiguous slices.
+BatchMtpLayout plan_batch_mtp_layout(const BatchMtpSlotSpec* specs, uint32_t n_slots,
+                                     uint32_t max_total_rows = kBatchMtpMaxTotalRows) noexcept;
+
+// Independent greedy chain verification for one slot inside a packed batch verify pass.
+// `dtok_slot` has length k_draft + 1 ([0] = anchor, [1..k_draft] = drafts); `mb_slot` has length k_draft + 1
+// (exact greedy targets for rows [0..k_draft]). Returns n_commit = accepted + 1 and writes emitted tokens.
+uint32_t batch_mtp_verify_slot_chain(const int32_t* dtok_slot, const int32_t* mb_slot, uint32_t k_draft,
+                                     uint32_t* out_accepted, int32_t* out_emitted) noexcept;
+
+// Pure phase-ordering planner for BatchMtp drafting: enforces that ALL catch-up flushes (which rewrite shared
+// pinned sc.mtp_ids / sc.mtp_pos) and ALL host MorphSpec draft fills run strictly BEFORE ANY GPU MTP neural
+// draft chain is enqueued (eliminating host/GPU races on shared scratch buffers).
+enum class BatchMtpDraftOpKind : uint8_t { Catchup = 0, MorphFill = 1, NeuralDraft = 2 };
+
+struct BatchMtpDraftOp {
+    BatchMtpDraftOpKind kind = BatchMtpDraftOpKind::Catchup;
+    uint32_t            slot = 0; // canonical batch slot index 0..n_slots-1
+};
+
+struct BatchMtpDraftPlan {
+    std::array<BatchMtpDraftOp, kBatchMtpMaxSlots * 2u> ops{};
+    uint32_t count = 0;
+};
+
+BatchMtpDraftPlan plan_batch_mtp_draft_phases(uint32_t n_slots, const uint32_t* k_draft, const bool* used_morph,
+                                              const bool* needs_catchup) noexcept;
+
+// Canonical key identifying a captured BatchMtp CUDA graph (independent of pos0 / sparse / page_table, which
+// live in the device Qw4StepCtrl[B] array).
+struct BatchMtpGraphDesc {
+    uint8_t  n_slots = 0;
+    uint8_t  flags   = 0;
+    uint16_t slot_idx[kBatchMtpMaxSlots]{};
+    uint8_t  row_count[kBatchMtpMaxSlots]{};
+    uint8_t  cur_bits[kBatchMtpMaxSlots]{}; // bit 0: gdn_cur, bit 1: conv_cur, bit 2: ple_cur
+
+    bool operator==(const BatchMtpGraphDesc& o) const noexcept {
+        if (n_slots != o.n_slots || flags != o.flags) return false;
+        for (uint32_t s = 0; s < n_slots; ++s) {
+            if (slot_idx[s] != o.slot_idx[s] || row_count[s] != o.row_count[s] || cur_bits[s] != o.cur_bits[s]) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+inline BatchMtpGraphDesc make_batch_mtp_graph_desc(const BatchMtpLayout& lay, uint8_t flags) noexcept {
+    BatchMtpGraphDesc d{};
+    d.n_slots = static_cast<uint8_t>(lay.n_slots);
+    d.flags   = flags;
+    for (uint32_t s = 0; s < lay.n_slots && s < kBatchMtpMaxSlots; ++s) {
+        d.slot_idx[s]  = static_cast<uint16_t>(lay.slot_idx[s]);
+        d.row_count[s] = static_cast<uint8_t>(lay.row_count[s]);
+        d.cur_bits[s]  = static_cast<uint8_t>((lay.gdn_cur[s] & 1u) | ((lay.conv_cur[s] & 1u) << 1) |
+                                              ((lay.ple_cur[s] & 1u) << 2));
+    }
+    return d;
+}
+
+// True bounded cap-32 LRU table for BatchMtp CUDA graphs (opaque `void*` exec handles so this header stays
+// pure C++20 without <cuda_runtime.h>). When full, evicts the least-recently-used entry and returns its
+// previous `exec` handle for destruction by the caller.
+class BatchMtpGraphCache final {
+public:
+    enum class Lookup : uint8_t { Hit = 0, Capture = 1, EvictAndCapture = 2 };
+
+    Lookup   lookup_or_reserve(const BatchMtpGraphDesc& desc, uint32_t* out_slot,
+                               void** out_evicted_exec = nullptr) noexcept;
+    void     set_slot_exec(uint32_t slot, void* exec) noexcept;
+    void*    slot_exec(uint32_t slot) const noexcept;
+    void     rollback_slot(uint32_t slot) noexcept;
+    void     clear() noexcept;
+
+    uint32_t size() const noexcept { return count_; }
+    uint64_t hits() const noexcept { return hits_; }
+    uint64_t captures() const noexcept { return captures_; }
+    uint64_t evictions() const noexcept { return evictions_; }
+
+private:
+    struct Entry {
+        BatchMtpGraphDesc desc{};
+        uint64_t          last_used = 0;
+        void*             exec      = nullptr;
+        bool              valid     = false;
+    };
+    std::array<Entry, kBatchMtpGraphCap> entries_{};
+    uint32_t count_     = 0;
+    uint64_t clock_     = 0;
+    uint64_t hits_      = 0;
+    uint64_t captures_  = 0;
+    uint64_t evictions_ = 0;
+};
+
+struct Qw4StepCtrl; // defined in kernels/qw4_graph_ctrl.cuh
+
+// Device Qw4StepCtrl[kBatchMtpMaxSlots] staging ring + bounded LRU graph runner for cross-slot batched MTP verify.
+class Qwen4BatchMtpRunner final {
+public:
+    static constexpr uint32_t kStagingSlots = 8;
+
+    Qwen4BatchMtpRunner() = default;
+    ~Qwen4BatchMtpRunner();
+    Qwen4BatchMtpRunner(const Qwen4BatchMtpRunner&) = delete;
+    Qwen4BatchMtpRunner& operator=(const Qwen4BatchMtpRunner&) = delete;
+
+    Status init(CudaDevice& device);
+    const Qw4StepCtrl* device_ctrl(uint32_t slot_in_batch) const noexcept;
+    Status update_ctrls_async(CudaStream& stream, const Qw4StepCtrl* ctrls, uint32_t n_slots);
+    Status run_step(CudaStream& stream, const BatchMtpGraphDesc& desc, const Qw4StepCtrl* ctrls, uint32_t n_slots,
+                    const std::function<Status()>& record_step_fn, bool allow_graphs = true);
+    void   invalidate(CudaStream* stream = nullptr) noexcept;
+
+    uint64_t graph_captures() const noexcept { return cache_.captures(); }
+    uint64_t graph_replays() const noexcept { return cache_.hits(); }
+    uint64_t graph_evictions() const noexcept { return cache_.evictions(); }
+    uint64_t eager_steps() const noexcept { return eager_steps_; }
+
+private:
+    CudaBuffer        ctrls_dev_; // Qw4StepCtrl[kBatchMtpMaxSlots]
+    CudaBuffer        staging_;   // pinned mapped ring: kStagingSlots x Qw4StepCtrl[kBatchMtpMaxSlots]
+    std::array<uint64_t, kStagingSlots> slot_event_{};
+    uint32_t          slot_used_   = 0;
+    uint32_t          next_slot_   = 0;
+    uint64_t          eager_steps_ = 0;
+    BatchMtpGraphCache cache_;
+    bool              inited_      = false;
+};
+
+static_assert(std::is_final_v<Qwen4BatchMtpRunner>, "Qwen4BatchMtpRunner must be final (AGENTS.md §3.1)");
+
+// Round 1 observability counters (atomic; read by GPU tests to verify BatchMtp and single-pass mid-snap executed).
+void     qwen4_r1_reset_counters() noexcept;
+void     qwen4_r1_note_batch_mtp_step() noexcept;
+void     qwen4_r1_note_single_pass_mid_snap() noexcept;
+uint64_t qwen4_r1_batch_mtp_steps() noexcept;
+uint64_t qwen4_r1_single_pass_mid_snaps() noexcept;
+
 } // namespace stator::qwen4

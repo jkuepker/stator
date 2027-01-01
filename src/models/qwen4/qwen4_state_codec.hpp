@@ -123,6 +123,21 @@ public:
 
     // Copy the QSA keys of every FULL page of [0, n_tokens) into the pool's index plane (before radix insertion).
     Status mirror_qsa_keys_to_pool(const StateIO& io, const SequenceKVState& slot, uint32_t n_tokens) const;
+    // Same without trailing `io.sync(io.ctx)` (for async post-token-0 staging on a secondary stream).
+    Status mirror_qsa_keys_to_pool_async(const StateIO& io, const SequenceKVState& slot, uint32_t n_tokens) const;
+
+    // ---- Round 1 single-pass floor64(P) mid-chunk checkpoint + async capture hooks -----------------------------
+    // Device checkpoint captured mid-pass at row `floor64(P)` (D2D ~0.29 ms) so [0..P) runs in ONE 40-layer pass
+    // and token 0 is emitted before the 64+ MB D2H / radix-insert / SSD-write runs asynchronously.
+    struct MidSnapSource {
+        const SequenceKVState* slot       = nullptr;
+        uint32_t               prompt_len = 0;
+        BufferView             gdn_state;
+        BufferView             gdn_conv;
+        BufferView             qsa_tail;
+        BufferView             ple_ring;
+        int32_t                ple_ctx[2] = {0, 0};
+    };
 
     // ---- pure layout / validation (static, no state; the unit-testable core) -------------------------------------
     struct Layout {
@@ -141,18 +156,89 @@ public:
     // Fill `snap` section table + identity for a payload laid out as `L` (does not touch payload bytes).
     static void   describe_snapshot(const Layout& L, uint32_t prompt_len, RecurrentStateSnapshot* snap);
 
+    // Enqueue async D2H of all 5 snapshot sections into a caller-owned pinned buffer (no `io.sync`).
+    // When `mid_src != nullptr` and matches (&slot, prompt_len), sections 0..3 read from `mid_src` (device checkpoint
+    // at floor64(P)); section 4 (PKVS) reads [L.base .. prompt_len) from `slot` (append-only, untouched by tail rows).
+    Status stage_snapshot_d2h_async(const StateIO& io, const SequenceKVState& slot, const MidSnapSource* mid_src,
+                                    uint32_t prompt_len, void* dst_pinned, uint64_t dst_bytes,
+                                    Layout* out_layout = nullptr) const;
+
+    // Bind a mid-pass checkpoint source for a synchronous `capture_io` call (clears after use or via nullptr).
+    void set_mid_snap_source(const MidSnapSource* src) noexcept { mid_snap_src_ = src; }
+    // Bind a prebuilt snapshot (copied out of pinned staging after async D2H completed) so `KVCacheManager::capture_prompt_snapshot`
+    // inserts it into RAM/SSD without repeating D2H or synchronizing the compute stream.
+    void set_prebuilt_snapshot(const SequenceKVState* slot, uint32_t prompt_len, RecurrentStateSnapshot&& snap) noexcept;
+    void clear_prebuilt_snapshot() noexcept;
+
 private:
     uint32_t kv_layers() const noexcept { return cfg_.num_full() + (mtp_ ? 1u : 0u); }
     bool     pool_bound() const noexcept { return mgr_ != nullptr || pool_fn_ != nullptr; }
     FullLayerKVViews pool_views(const SequenceKVState& slot, uint32_t layer) const;
 
-    Qwen4Config           cfg_;
-    uint32_t              page_tokens_ = 256;
-    bool                  mtp_         = false;
-    const KVCacheManager* mgr_         = nullptr;
-    PoolViewsFn           pool_fn_     = nullptr;
-    void*                 pool_ctx_    = nullptr;
+    Qwen4Config            cfg_;
+    uint32_t               page_tokens_         = 256;
+    bool                   mtp_                 = false;
+    const KVCacheManager*  mgr_                 = nullptr;
+    PoolViewsFn            pool_fn_             = nullptr;
+    void*                  pool_ctx_            = nullptr;
+    const MidSnapSource*   mid_snap_src_        = nullptr;
+    const SequenceKVState* prebuilt_slot_       = nullptr;
+    uint32_t               prebuilt_prompt_len_ = 0;
+    RecurrentStateSnapshot prebuilt_snap_{};
 };
+
+// ---------------------------------------------------------------------------------------------------------------
+// Round 1 single-pass floor64(P) prefill planner (rollback STATOR_NO_Q4_R1_SINGLE_PASS_SNAP=1, latched at init).
+// Pure host function tested across P = 1..8192, 64n, 64n+-1, cold/warm/partial-hit resume cursors.
+// ---------------------------------------------------------------------------------------------------------------
+inline constexpr const char* kSinglePassSnapDisableEnv = "STATOR_NO_Q4_R1_SINGLE_PASS_SNAP";
+
+struct PrefillPassPlan {
+    uint32_t start         = 0;
+    uint32_t end           = 0;
+    uint32_t rows          = 0;
+    uint32_t snap_at       = 0;     // floor64(P) captured by this pass, or 0 if none
+    uint32_t mid_snap_rows = 0;     // > 0 iff snap_at lies strictly inside (start, end): mid_snap_rows = snap_at - start
+    bool     end_snap      = false; // true iff snap_at == end (state at end of pass is the snapshot boundary)
+    bool     is_last       = false; // end == prompt_len
+};
+
+inline PrefillPassPlan plan_single_pass_prefill(uint32_t pos, uint32_t prompt_len, uint32_t max_rows,
+                                                uint32_t pass_cap, bool capture_enabled,
+                                                bool single_pass_enabled, bool mid_snap_ready) noexcept {
+    PrefillPassPlan p{};
+    if (pos >= prompt_len || pass_cap == 0u) return p;
+    const uint32_t ns     = (prompt_len / kResumeGranularity) * kResumeGranularity;
+    const uint32_t cap_at = (capture_enabled && ns > pos) ? ns : 0u;
+    const uint32_t step   = max_rows < 1u ? 1u : (max_rows > pass_cap ? pass_cap : max_rows);
+    uint32_t       end    = (prompt_len - pos < step) ? prompt_len : (pos + step);
+
+    if (cap_at != 0u && pos < cap_at && end > cap_at) {
+        const uint32_t mid_rows = cap_at - pos;
+        const bool can_mid = single_pass_enabled && mid_snap_ready && ((pos % kResumeGranularity) == 0u) &&
+                             mid_rows >= kResumeGranularity;
+        if (can_mid) {
+            p.snap_at       = cap_at;
+            p.mid_snap_rows = mid_rows;
+            p.end_snap      = false;
+        } else {
+            end             = cap_at;
+            p.snap_at       = cap_at;
+            p.mid_snap_rows = 0u;
+            p.end_snap      = true;
+        }
+    } else if (cap_at != 0u && end == cap_at) {
+        p.snap_at       = cap_at;
+        p.mid_snap_rows = 0u;
+        p.end_snap      = true;
+    }
+
+    p.start   = pos;
+    p.end     = end;
+    p.rows    = end - pos;
+    p.is_last = (end == prompt_len);
+    return p;
+}
 
 // Per-slot buffer sizes (also used by the engine for scratch accounting and by tests).
 uint64_t gdn_state_bytes(const Qwen4Config& c) noexcept;  // ONE half: [L_gdn, Hv, 128, 128] F32
