@@ -139,25 +139,47 @@ inline bool mg_prefill_attn_gate_fuse_enabled() noexcept {
     return e == nullptr || e[0] == '\0' || (e[0] == '0' && e[1] == '\0');
 }
 
+// Round 1 KV-reuse variant (mg_prefill_gqa_attn_kvreuse_kernel, 16 warps = 256 M rows per K / V tile; default ON in the
+// engine, rollback below). Selected only when its own grid still has >= kMgGqaPrefillSmallGridCtas CTAs (TP=1 and TP=2:
+// t_rows > 752 / 1520); shorter chunks keep the 8- / 4-warp kernels. Pure function of the shape.
+inline constexpr const char* kMgNoR1AttnReuseEnv    = "STATOR_NO_MG_R1_ATTN_REUSE";
+inline constexpr uint32_t    kMgGqaKvReuseWarps     = 16;
+inline constexpr uint32_t    kMgGqaKvReuseSmemBytes = 256u * 256u + 2u * 64u * kMgGqaPrefillSmemRowBytes + 64u;
+inline bool mg_prefill_attn_kv_reuse_enabled() noexcept {
+    const char* e = std::getenv(kMgNoR1AttnReuseEnv);
+    return e == nullptr || e[0] == '\0' || (e[0] == '0' && e[1] == '\0');
+}
+constexpr bool mg_prefill_gqa_attn_kv_reuse_selected(uint32_t t_rows, uint32_t q_heads, uint32_t kv_heads) noexcept {
+    if (kv_heads == 0u || q_heads % kv_heads != 0u) return false;
+    const uint64_t flat = uint64_t(t_rows) * (q_heads / kv_heads);
+    return (flat + 255u) / 256u * kv_heads >= kMgGqaPrefillSmallGridCtas;
+}
+
 // Fast-math GQA-grouped chunked prefill sliding-window attention with optional fused output gate (BF16).
 // Uses SM121 MUFU ex2.approx.ftz.f32 and rcp.approx.ftz.f32; gate_bf16 (if non-null) must be 16-byte aligned and
-// must not alias q_bf16.
+// must not alias q_bf16. kv_reuse: allow the Round 1 KV-reuse kernel (latched once at engine init).
 Status mg_prefill_swa_attn_gqa_mma(cudaStream_t stream, const uint16_t* q_bf16, const uint16_t* k_chunk_bf16,
                                    const uint16_t* v_chunk_bf16, const uint16_t* k_ring_bf16,
                                    const uint16_t* v_ring_bf16, uint16_t* out_bf16, uint32_t chunk_len,
                                    int32_t hist_len, uint32_t num_q_heads, uint32_t num_kv_heads, uint32_t head_dim,
                                    uint32_t ring_cap, uint32_t window = kMgSlidingWindow,
-                                   float softmax_scale = kMgSoftmaxScale, const uint16_t* gate_bf16 = nullptr);
+                                   float softmax_scale = kMgSoftmaxScale, const uint16_t* gate_bf16 = nullptr,
+                                   bool kv_reuse = false);
 
 // Fast-math GQA-grouped chunked prefill full causal attention over paged BF16 KV with optional fused output gate.
 Status mg_prefill_full_attn_gqa_mma(cudaStream_t stream, const uint16_t* q_bf16, const MgPagedKv& kv,
                                     uint16_t* out_bf16, uint32_t chunk_len, int32_t pos0, uint32_t num_q_heads,
                                     uint32_t num_kv_heads, uint32_t head_dim, float softmax_scale = kMgSoftmaxScale,
-                                    const uint16_t* gate_bf16 = nullptr);
+                                    const uint16_t* gate_bf16 = nullptr,
+                                    bool kv_reuse = false);
 
 // Test-only resource audit over the 8 mg_prefill_gqa_attn_mma_kernel<kPaged, kWarps, kGated> instantiations
 // (cudaFuncGetAttributes): max localSizeBytes (must be 0), max numRegs, number of kernels inspected (8).
 Status mg_prefill_attn_gqa_mma_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs,
+                                                     uint32_t* num_kernels);
+// Same over the 4 mg_prefill_gqa_attn_kvreuse_kernel<kPaged, kGated> instantiations (max_regs must be <= 128: 512
+// threads x 128 registers is the whole SM register file).
+Status mg_prefill_attn_kvreuse_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs,
                                                      uint32_t* num_kernels);
 
 } // namespace stator::muse_glimmer::kernels

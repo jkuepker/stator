@@ -165,15 +165,19 @@
 #include "mg_constants.hpp"
 #include "mg_dflash.hpp"
 #include "mg_kv_state.hpp"
+#include "mg_r1_helpers.hpp"
 #include "mg_tree_spec.hpp"
 #include "mg_w12_helpers.hpp"
 #include "mg_weights.hpp"
 
 #include "format/hash.hpp"
+#include "tokenizer/tokenizer_internal.hpp"
 
 #include "stator/collective.hpp"
 #include "stator/cuda_ctx.hpp"
 #include "stator/kernels.hpp"
+
+#include "armature/morph_spec.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -191,7 +195,9 @@
 #include <functional>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -315,6 +321,8 @@ inline constexpr uint32_t    kBatchTreeStepVerify        = 8;  // GraphKey::step
 inline constexpr uint32_t    kBatchTreeStepCommit        = 9;  // ... of cross-slot batched tree KV commit
 static_assert(kBatchTreeStepVerify > kMgDfStepIngest && kBatchTreeStepCommit > kBatchTreeStepVerify,
               "batch tree GraphKey::step_kind must not collide with 0..7");
+static_assert(kMgPendingTapSmall == kMgDfChunkRows, "lazy ingest replays <= 16-row segments on the 16-row path");
+static_assert(kMaxChunk + kMgTailAbsorbRows <= kn::kMgMaxPrefillRows, "an absorbed tail fits the prefill kernels");
 static_assert(kTreeRows <= kn::kMgVerifyMxf4MaxRows, "the W4A4 verify GEMMs cover a 64-row tree pass");
 static_assert(kTreeRows == 4u * kRows && kTreeRows == kn::kMgW4fPassRows, "tree pass = ONE kM64 quad-m16 W4A16 pass");
 static_assert(kMgDfMaxTreeNodes <= kTreeRows, "the drafter's smart tree fits the tree verify rows");
@@ -841,6 +849,11 @@ struct MuseGlimmerEngine::Impl {
     bool                w12_batch_tree             = false;  // !tp && tree_verify && STATOR_MG_W12_BATCH_TREE && !NO_
     bool                w12_prefill_first_tok      = false;  // STATOR_MG_W12_PREFILL_FIRST_TOK && !NO_
     bool                w12_fused_gate_up_bm128    = false;  // mxf4_prefill && STATOR_MG_W12_FUSED_GATE_UP_BM128 && !NO_
+    // Round 1 routing (latched ONCE in create(); cross-checked by tp_check_peer word 11; default ON, kill switches):
+    bool                r1_attn_reuse              = false;  // g12_prefill_attn_fast && !STATOR_NO_MG_R1_ATTN_REUSE
+    bool                r1_qkvg_bm128              = false;  // mxf4_prefill && !STATOR_NO_MG_R1_QKVG_BM128
+    bool                r1_morph                   = false;  // !tp && df && !STATOR_NO_MG_R1_MORPH_SPEC
+    uint32_t            r1_tail_absorb             = 0;      // extra rows a chunk may take (<= 64; 0 = off)
     MgAdaptiveBudgetCfg adap_budget_cfg{};                   // STATOR_MG_G13_R16_MS / STATOR_MG_G13_R32_MS (defaults 49/54)
     // Wave G5b routing (latched ONCE in create(); cross-checked by tp_check_peer word 9 bits 23 / 24):
     bool     comb31_v2           = false;  // tree_verify && mg_comb31_v2_latched() (=> MgTreeBuildOptions::comb31_v2)
@@ -927,6 +940,23 @@ struct MuseGlimmerEngine::Impl {
         GenerationRequest req;
         TokenCallback     cb;
     };
+
+    // Round 1 MorphSpec state of one slot (TP = 1; touched only under exec_mu).
+    struct MorphSlot {
+        std::unique_ptr<armature::cache::MorphSpecDrafter> d;
+        uint32_t      len        = 0;  // tokens of Active::toks ingested so far (0 => not started for this sequence)
+        uint32_t      chain_len  = 0;  // Active::toks size the cached chain was proposed for (0 => none)
+        uint32_t      chain_n    = 0;
+        double        chain_exp  = 0.0;
+        double        neural_ema = kMgNeuralAcceptPrior;  // accepted drafts per DFlash-2 step of this sequence
+        int32_t       chain[kMgTreeMaxChain] = {};
+        MgPendingTaps taps;            // verified rows the drafter has not ingested yet
+    };
+    mutable std::vector<MorphSlot>                       morph;
+    std::shared_ptr<armature::cache::MorphSessionCorpus> morph_corpus;
+    MgMorphCost                                          morph_cost{};
+    uint32_t                                             morph_share = 1;  // slots a batched tree verify would share
+    uint64_t                                             morph_bypass_steps = 0;
     mutable std::mutex      exec_mu;
     mutable std::mutex      queue_mu;
     std::condition_variable queue_cv;
@@ -980,8 +1010,8 @@ struct MuseGlimmerEngine::Impl {
         return Status::Ok();
     }
 
-    // Activation buffers hold Rmax = max(chunk_rows, xrows) rows; the per-exact-pass buffers (attention partials, argmax
-    // records, deferred step K / V) hold xrows = 64 rows when tree verify is on (else 16). The prefill-only GEMM / MXF4
+    // Activation buffers hold Rmax = max(chunk_rows + r1_tail_absorb, xrows) rows; the per-exact-pass buffers (attention
+    // partials, argmax records, deferred step K / V) hold xrows = 64 rows when tree verify is on (else 16). The prefill-only GEMM / MXF4
     // scratch exists only when prefill chunks (> 16 rows) run at all.
     Status build_scratch() {
         const uint64_t R = Rmax;
@@ -1029,7 +1059,8 @@ struct MuseGlimmerEngine::Impl {
         MGE_TRY(alloc(sizeof(StepIn), &sc.step));
         MGE_TRY(alloc(R * 4u, &sc.pids));
         MGE_TRY(alloc(uint64_t(head_dim / 2u) * 4u, &sc.inv_freq));
-        if (taps_on) MGE_TRY(alloc(uint64_t(df_T) * R * D * 2u, &sc.taps));  // interleaved [Rmax, T * D]
+        // Interleaved [Rmax, T * D]; r1_morph appends one kMgPendingTapRows-row area per slot (lazy drafter ingest).
+        if (taps_on) MGE_TRY(alloc(uint64_t(df_T) * taps_rows() * D * 2u, &sc.taps));
         if (df_on) {
             MGE_TRY(alloc(uint64_t(mc.num_swa_layers) * X * KDl * 2u, &sc.spec_k));
             MGE_TRY(alloc(uint64_t(mc.num_swa_layers) * X * KDl * 2u, &sc.spec_v));
@@ -1055,6 +1086,10 @@ struct MuseGlimmerEngine::Impl {
         MGE_TRY(alloc_pinned(uint64_t(kRows) * V * 4u, &md.logits));
         MGE_TRY(alloc_pinned(uint64_t(kRows) * 4u, &md.sample_out));
         return Status::Ok();
+    }
+
+    uint32_t taps_rows() const noexcept {
+        return Rmax + (r1_morph ? std::max<uint32_t>(1u, cfg.max_num_seqs) * kMgPendingTapRows : 0u);
     }
 
     Status init_scratch() {
@@ -1575,7 +1610,15 @@ struct MuseGlimmerEngine::Impl {
         uint16_t* const       at  = dptr<uint16_t>(sc.attn);
         const float*          inv = rope_any ? dptr<const float>(sc.inv_freq) : nullptr;
         bool qkvg_done = false;
-        if (g12_prefill_qkvg && ax.q.scratch != nullptr && ax.q.layout.k == D) {
+        if (r1_qkvg_bm128 && ax.q.scratch != nullptr && ax.q.layout.k == D) {
+            const Status qst = kn::mg_nvfp4_prefill_mxf4_qkvg_bm128(s, ax.q, w4(lw.q), w4(lw.k), w4(lw.v), w4(lw.gate),
+                                                                    q, k, v, g);
+            if (!unsupported(qst)) {
+                MGE_TRY(qst);
+                qkvg_done = true;
+            }
+        }
+        if (!qkvg_done && g12_prefill_qkvg && ax.q.scratch != nullptr && ax.q.layout.k == D) {
             const Status qst = kn::mg_nvfp4_prefill_mxf4_qkvg(s, ax.q, w4(lw.q), w4(lw.k), w4(lw.v), w4(lw.gate), q, k,
                                                               v, g);
             if (!unsupported(qst)) {
@@ -1601,7 +1644,7 @@ struct MuseGlimmerEngine::Impl {
             if (g12_prefill_attn_fast) {
                 const uint16_t* gp  = g12_prefill_attn_gate_fuse ? g : nullptr;
                 const Status    ast = kn::mg_prefill_full_attn_gqa_mma(s, q, kv, at, n, p0, Hql, Hkvl, head_dim,
-                                                                       sm_scale, gp);
+                                                                       sm_scale, gp, r1_attn_reuse);
                 if (!unsupported(ast)) {
                     MGE_TRY(ast);
                     attn_done  = true;
@@ -1621,7 +1664,7 @@ struct MuseGlimmerEngine::Impl {
             if (g12_prefill_attn_fast) {
                 const uint16_t* gp  = g12_prefill_attn_gate_fuse ? g : nullptr;
                 const Status    ast = kn::mg_prefill_swa_attn_gqa_mma(s, q, k, v, kr, vr, at, n, p0, Hql, Hkvl,
-                                                                      head_dim, cap, win, sm_scale, gp);
+                                                                      head_dim, cap, win, sm_scale, gp, r1_attn_reuse);
                 if (!unsupported(ast)) {
                     MGE_TRY(ast);
                     attn_done  = true;
@@ -2620,12 +2663,191 @@ struct MuseGlimmerEngine::Impl {
         status[slot].decoded_tokens = decoded;
     }
 
+    // =================================================================================================================
+    // Round 1: MorphSpec drafting + lazily deferred DFlash-2 ingest (TP = 1)
+    // =================================================================================================================
+    // One drafter per slot over a shared vocabulary table and session corpus. Without a readable tokenizer the table stays
+    // null: the exact-match and context-mixing channels still work, the identifier-morphism channel does not.
+    void init_morph(uint32_t nslots, const BundleInfo& info) {
+        namespace mc2 = armature::cache;
+        namespace fs  = std::filesystem;
+        std::unique_ptr<Tokenizer> tok;
+        std::vector<fs::path>      dirs;
+        if (!cfg.tokenizer_dir.empty()) dirs.emplace_back(cfg.tokenizer_dir);
+        if (!info.path.empty()) {
+            std::error_code ec;
+            const fs::path  p = info.path;
+            dirs.push_back(fs::is_directory(p, ec) ? p : p.parent_path());
+            dirs.push_back(dirs.back() / "tokenizer");
+        }
+        for (const fs::path& dir : dirs) {
+            if (load_muse_glimmer_tokenizer(dir.string(), &tok, true).ok() && tok) break;
+            tok.reset();
+        }
+        std::shared_ptr<const mc2::MorphVocabTable> vocab;
+        if (tok && tok->vocab_size_real() > 0u && tok->vocab_size_real() <= V)
+            vocab = mc2::MorphVocabTable::from_tokenizer(*tok, mc.stop_token_ids);
+        if (!vocab) std::fprintf(stderr, "[muse_glimmer] MorphSpec: no tokenizer found, identifier morphism disabled\n");
+        const mc2::MorphSpecConfig c =
+            nslots >= 8u ? mc2::MorphSpecConfig::compact_slot_preset() : mc2::MorphSpecConfig::default_preset();
+        morph_corpus = std::make_shared<mc2::MorphSessionCorpus>(mc2::MorphSpecConfig::default_preset(), vocab);
+        morph.clear();
+        morph.resize(nslots);
+        for (MorphSlot& ms : morph)
+            ms.d = std::make_unique<mc2::MorphSpecDrafter>(c, mc.stop_token_ids, vocab, morph_corpus);
+        if (const char* e = std::getenv(kMgR1MorphDraftMsEnv); e != nullptr && e[0] != '\0') {
+            char*        end = nullptr;
+            const double v   = std::strtod(e, &end);
+            if (end != e && *end == '\0' && v >= 0.0 && v <= 1000.0) morph_cost.draft_ms = v;
+        }
+    }
+
+    bool morph_on(const Active& a) const noexcept { return r1_morph && a.slot < morph.size(); }
+
+    // Brings the slot's drafter up to Active::toks (first call of a sequence: reset + prompt). Every emission path only
+    // appends to toks, so this one call per step covers spec, batched, plain and first-token emissions.
+    void morph_sync(const Active& a) const {
+        if (!morph_on(a)) return;
+        MorphSlot&     ms = morph[a.slot];
+        const uint32_t n  = static_cast<uint32_t>(a.toks.size());
+        if (ms.len == 0u) {
+            ms.d->reset();
+            std::vector<int32_t> stops = mc.stop_token_ids;
+            stops.insert(stops.end(), a.req.sampling.stop_token_ids.begin(), a.req.sampling.stop_token_ids.end());
+            ms.d->set_stop_ids(stops);
+            ms.d->ingest_prompt(a.toks);
+        } else if (ms.len < n) {
+            ms.d->ingest_committed(std::span<const int32_t>(a.toks).subspan(ms.len));
+        }
+        ms.len = n;
+    }
+
+    // The slot's chain for the current history (proposed once per step: the worker plans a slot twice at c >= 2).
+    const MorphSlot& morph_chain(const Active& a) const {
+        MorphSlot&     ms = morph[a.slot];
+        const uint32_t n  = static_cast<uint32_t>(a.toks.size());
+        morph_sync(a);
+        if (ms.chain_len != n) {
+            ms.chain_len         = n;
+            ms.chain_exp         = 0.0;
+            const uint32_t room  = remaining(a) > 0u ? remaining(a) - 1u : 0u;
+            const uint32_t max_k = std::min({kMgTreeMaxChain, df->suffix_max_k(), room});
+            ms.chain_n = max_k > 0u ? ms.d->propose_chain(std::span<int32_t>(ms.chain, max_k), &ms.chain_exp) : 0u;
+            for (uint32_t i = 0; i < ms.chain_n; ++i) {
+                if (ms.chain[i] >= 0 && static_cast<uint32_t>(ms.chain[i]) < V) continue;
+                ms.chain_n = i;
+                ms.chain_exp = std::min(ms.chain_exp, double(i));
+            }
+        }
+        return ms;
+    }
+
+    // Learns from ALL verified rows of a T = 0 step (off-path tree rows included) and updates the acceptance statistics.
+    // Must run before the emitted tokens reach morph_sync. tree == nullptr: linear pass of draft[0 .. k).
+    void morph_observe(const Active& a, const MgSpecTree* tree, const int32_t* draft, uint32_t k, const int32_t* tgt,
+                       const MgTreeAccept* acc, uint32_t n_acc) {
+        if (!morph_on(a) || morph[a.slot].len != a.toks.size()) return;
+        armature::cache::MorphSpecDrafter& d = *morph[a.slot].d;
+        if (tree == nullptr) {
+            d.observe_verify_greedy(std::span<const int32_t>(draft, k), std::span<const int32_t>(tgt, k + 1u), n_acc);
+            return;
+        }
+        armature::cache::DraftTreeNode nodes[kMgTreeMaxNodes];
+        const uint32_t                 nn = mg_morph_tree_nodes(*tree, nodes);
+        uint32_t                       path[kMgTreeMaxEmit];
+        for (uint32_t i = 0; i < n_acc; ++i) path[i] = static_cast<uint32_t>(acc->path_nodes[i + 1u] - 1);
+        d.observe_verify_tree_greedy(std::span<const armature::cache::DraftTreeNode>(nodes, nn),
+                                     std::span<const int32_t>(tgt, tree->n_nodes),
+                                     std::span<const uint32_t>(path, n_acc));
+    }
+    void morph_outcome(const Active& a, bool from_morph, uint32_t k, uint32_t n_acc) {
+        if (!morph_on(a)) return;
+        MorphSlot& ms = morph[a.slot];
+        ms.d->record_outcome(from_morph ? k : 0u, from_morph ? n_acc : 0u);
+        if (from_morph) {
+            morph_bypass_steps += 1u;
+        } else {
+            ms.neural_ema += kMgNeuralAcceptAlpha * (double(n_acc) - ms.neural_ema);
+        }
+    }
+
+    // Up to gmax tokens of the chain as the first suffix graft; returns the graft length (0 = none).
+    uint32_t morph_graft(const Active& a, uint32_t gmax, int32_t* out) const {
+        if (!morph_on(a)) return 0u;
+        const MorphSlot& ms = morph_chain(a);
+        const uint32_t   n  = std::min(ms.chain_n, gmax);
+        std::copy_n(ms.chain, n, out);
+        return n;
+    }
+
+    // #2 comb teeth of a DFlash-2 chain: a more probable MorphSpec candidate becomes the #2 and the neural runner-up moves
+    // to #3 (the old #3 to #4). alt1_probs keeps the neural value, a lower bound of the new tooth's probability.
+    void morph_teeth(const Active& a, const int32_t* chain, uint32_t k, const float* alt1_probs, int32_t* alt1,
+                     int32_t* alt2, int32_t* alt3) const {
+        if (!morph_on(a) || k == 0u) return;
+        morph_sync(a);
+        int32_t t[kMgDfMaxBlock];
+        std::copy_n(alt1, k, t);
+        morph[a.slot].d->augment_neural_comb(std::span<const int32_t>(chain, k), std::span<const float>(alt1_probs, k),
+                                             std::span<int32_t>(t, k));
+        for (uint32_t i = 0; i < k; ++i) {
+            if (t[i] == alt1[i] || t[i] < 0 || static_cast<uint32_t>(t[i]) >= V) continue;
+            if (t[i] != alt2[i]) alt3[i] = alt2[i];
+            alt2[i] = alt1[i];
+            alt1[i] = t[i];
+        }
+    }
+
+    // Positions the drafter context covers once its pending rows are replayed.
+    uint32_t df_ctx_len(uint32_t slot) const noexcept {
+        return df->slot_kv_len(slot) + (slot < morph.size() ? morph[slot].taps.rows : 0u);
+    }
+    uint32_t pending_row0(uint32_t slot) const noexcept { return Rmax + slot * kMgPendingTapRows; }
+
+    // Replays the slot's deferred rows with the calls the eager path would have made (see MgPendingTaps). Required before
+    // every propose / ingest of the slot.
+    Status df_flush(uint32_t slot) {
+        if (slot >= morph.size()) return Status::Ok();
+        MgPendingTaps& pt = morph[slot].taps;
+        while (!pt.empty()) {
+            const MgPendingTaps::Call c = pt.next();
+            if (c.n == 0u) return Status::Err(ErrorCode::BackendError, "muse_glimmer dflash: bad deferred ingest record");
+            MGE_TRY(df->ingest(*stream, slot, c.pos, c.n, pending_row0(slot) + c.row));
+            pt.advance(c.n);
+        }
+        return Status::Ok();
+    }
+
+    // Drafter ingest of a spec step's rows (taps rows [0, n) = positions [P, P + n)). A bypass step defers it: only the tap
+    // rows are saved, and a sequence that ends before DFlash-2 runs again never pays for them.
+    Status df_ingest_step(uint32_t slot, uint32_t P, uint32_t n, bool defer) {
+        if (defer && slot < morph.size()) {
+            MgPendingTaps& pt = morph[slot].taps;
+            if (!pt.can_append(P, n)) MGE_TRY(df_flush(slot));
+            if (pt.can_append(P, n)) {
+                const uint64_t rb = uint64_t(df_T) * D * 2u;
+                const uint64_t at = uint64_t(pending_row0(slot)) + pt.rows;
+                MGE_TRY(stream->copy_d2d_async(sc.taps.view(at * rb, n * rb), sc.taps.view(0, n * rb), n * rb));
+                (void)pt.append(P, n);
+                return Status::Ok();
+            }
+        }
+        MGE_TRY(df_flush(slot));
+        return df->ingest(*stream, slot, P, n, 0u);
+    }
+
     Status acquire_slot(uint32_t* out) {
         for (uint32_t i = 0; i < slot_busy.size(); ++i) {
             if (slot_busy[i] == 0u) {
                 slot_busy[i] = 1u;
                 slots[i]->reset();
                 if (df) df->reset_slot(i);
+                if (i < morph.size()) {
+                    MorphSlot& ms = morph[i];
+                    ms.len = ms.chain_len = ms.chain_n = 0u;
+                    ms.neural_ema = kMgNeuralAcceptPrior;
+                    ms.taps.clear();
+                }
                 *out = i;
                 return Status::Ok();
             }
@@ -2661,6 +2883,8 @@ struct MuseGlimmerEngine::Impl {
             ev.error_message = std::move(err);
             a.cb(ev);
         }
+        // L2 n-gram corpus, after the final event so it never delays the reply.
+        if (morph_corpus && a.events && fr != FinishReason::Error && a.gen > 0u) morph_corpus->publish_sequence(a.toks);
     }
 
     // Emit one token; true when the request finished.
@@ -2737,7 +2961,9 @@ struct MuseGlimmerEngine::Impl {
         MgSlotState& st = *slots[a.slot];
         uint32_t last_n = 0u;
         if (a.prefill_done < a.prefill_end) {
-            const uint32_t n = std::min(a.chunk, a.prefill_end - a.prefill_done);
+            // Only full-size batched chunks absorb the tail (exact / debug-sized chunks keep their partition).
+            const uint32_t absorb = (!a.exact_prefill && a.chunk == chunk_rows) ? r1_tail_absorb : 0u;
+            const uint32_t n      = mg_prefill_take_rows(a.chunk, a.prefill_end - a.prefill_done, absorb);
             last_n = n;
             if (st.cursor.seq_len != a.prefill_done) return Status::Err(ErrorCode::InvalidArgument, "muse_glimmer: prefill cursor");
             // DFlash-2: only the drafter window before the first anchor (position prefill_end) is ingested.
@@ -2755,6 +2981,7 @@ struct MuseGlimmerEngine::Impl {
             st.cursor.advance(n);
             a.prefill_done += n;
             if (a.prefill_done < a.prefill_end) return Status::Ok();
+            morph_sync(a);  // host-only n-gram ingest of the prompt while the last chunk runs on the GPU
         }
         if (a.prefill_first_tok && last_n > 0u) {
             if (a.req.sampling.max_tokens == 0u) {
@@ -2832,7 +3059,7 @@ struct MuseGlimmerEngine::Impl {
         MGE_TRY(run_exact(a.slot, &anchor, 1u, P, full ? Head::Logits : Head::Greedy));
         st.cursor.advance(1u);
         // DFlash-2: keep the drafter context in step with the target (the anchor's taps of this pass).
-        if (df && df->slot_kv_len(a.slot) == P) MGE_TRY(df->ingest(*stream, a.slot, P, 1u, 0u));
+        if (df && df_ctx_len(a.slot) == P) MGE_TRY(df_ingest_step(a.slot, P, 1u, /*defer=*/false));
         int32_t tok = -1;
         if (logits_out != nullptr) {
             logits_out->assign(V, 0.0f);
@@ -2975,11 +3202,29 @@ struct MuseGlimmerEngine::Impl {
         const uint32_t        P      = slots[a.slot]->cursor.seq_len;
         uint32_t              k      = 0u;
         if (spec_rt.load(std::memory_order_relaxed) && sp.logit_bias.empty() && (greedy || cfg.spec.sampled_spec) &&
-            df->slot_kv_len(a.slot) == P) {
+            df_ctx_len(a.slot) == P) {
             k = mg_df_detail::step_k_cap(df_k, remaining(a));
             if (!greedy) k = std::min<uint32_t>(k, kMaxTokensPerStep - 1u);
         }
         plan->n = k;
+        if (r1_morph) {  // replaces the linear suffix lookup; a chain that does not beat DFlash-2 only becomes a graft
+            if (k == 0u || !df_suffix || !morph_on(a)) return;
+            const MorphSlot& ms = morph_chain(a);
+            const uint32_t   kx = (tree_verify && greedy && k == kMgDfMaxK) ? ms.chain_n : std::min(ms.chain_n, k);
+            const double     ex = std::min(ms.chain_exp, double(kx));
+            if (!mg_morph_bypass(ex, kx, ms.neural_ema, morph_share, morph_cost)) return;
+            plan->flags = 1u;
+            plan->aux   = std::min<uint32_t>(kx, k);
+            std::copy_n(ms.chain, plan->aux, plan->ids);
+            if (kx > kMgDfMaxK) {
+                plan->flags |= 2u;
+                sw->magic = kTpMagic;
+                sw->n     = kx;
+                std::fill(std::begin(sw->ids), std::end(sw->ids), int32_t{-1});
+                std::copy_n(ms.chain, kx, sw->ids);
+            }
+            return;
+        }
         MgDFlashProposal sprop{};
         if (k > 0u && df_suffix && df->try_suffix_propose(a.toks, k, &sprop)) {
             plan->flags = 1u;
@@ -3082,6 +3327,7 @@ struct MuseGlimmerEngine::Impl {
         } else {
             MgDFlashProposal prop{};
             // Rank 1 adopts rank 0's bundle: its propose runs the device work only (no D2H / sync / host decode).
+            MGE_TRY(df_flush(slot));  // no-op unless earlier bypass steps deferred their rows (TP = 1)
             const Status ps = df->propose(*stream, slot, anchor, P, plan.n, &prop, /*need_host_pack=*/!tp_follower());
             // Record contents (create()-time latches cross-checked by tp_check_peer + the shared request's sampling =>
             // identical on both ranks): comb64 hedges (Wave E-C: tree_verify && !smart_tree && T = 0, zero extra drafter
@@ -3116,10 +3362,15 @@ struct MuseGlimmerEngine::Impl {
                         b.alt1_probs[i] = prop.alt_probs[i];
                     }
                     const uint32_t gmax = std::min<uint32_t>(kMgDfMaxK, remaining(a) - 1u);
+                    if (want_hedges) morph_teeth(a, b.ids, b.n, b.alt1_probs, b.alt1, b.alt2, b.alt3);
+                    if (const uint32_t mg = df_suffix ? morph_graft(a, gmax, b.graft_ids[0]) : 0u; mg > 0u) {
+                        b.graft_len[0] = mg;
+                        b.n_grafts     = 1u;
+                    }
                     if (df_suffix && gmax > 0u) {
                         mg_df_detail::SuffixMultiMatch mm[kMgMaxSuffixGrafts];
                         const uint32_t ng = df->suffix_candidates(a.toks, gmax, kMgMaxSuffixGrafts, mm);
-                        for (uint32_t gi = 0; gi < ng && gi < kMgMaxSuffixGrafts; ++gi) {
+                        for (uint32_t gi = 0; gi < ng && b.n_grafts < kMgMaxSuffixGrafts; ++gi) {
                             const uint32_t gl = std::min(mm[gi].n, gmax);
                             if (gl == 0u) continue;
                             for (uint32_t j = 0; j < gl; ++j) b.graft_ids[b.n_grafts][j] = mm[gi].ids[j];
@@ -3321,12 +3572,14 @@ struct MuseGlimmerEngine::Impl {
                             ow.ids[i] = tacc.out_ids[i];
                             ow.ext[i] = tacc.path_nodes[i];
                         }
+                        morph_observe(a, &tree, nullptr, 0u, tgt, &tacc, ne - 1u);
                     }
                 } else if (os.ok()) {
                     const uint32_t acc = mg_df_detail::accept_len(draft, k, tgt);
                     ow.n               = acc + 1u;
                     ow.aux             = acc;
                     for (uint32_t i = 0; i <= acc; ++i) ow.ids[i] = tgt[i];
+                    morph_observe(a, nullptr, draft, k, tgt, nullptr, acc);
                 }
             } else {
                 uint32_t n = 0;
@@ -3383,6 +3636,7 @@ struct MuseGlimmerEngine::Impl {
         a.m.spec_proposed += k;
         a.m.spec_accepted += n_acc;
         a.m.spec_steps += 1u;
+        morph_outcome(a, from_suffix, k, n_acc);
         const uint32_t emitted = mg_df_detail::emit_block(ow.ids, n_acc, [&](int32_t t) {
             st.cursor.seq_len += 1u;  // == decode_step's advance-before-emit: remaining() sees the same length
             return emit(a, t);
@@ -3409,7 +3663,7 @@ struct MuseGlimmerEngine::Impl {
             if (cst.ok()) cst = st.cursor.commit_open(emitted);
             if (cst.ok()) cst = lap(2u);
         }
-        if (cst.ok()) cst = df->ingest(*stream, slot, P, emitted, 0u);
+        if (cst.ok()) cst = df_ingest_step(slot, P, emitted, /*defer=*/from_suffix && r1_morph);
         const Status js = join_tree_commit(forked);  // the next step's upload_tree / verify must see the commit
         MGE_TRY(cst);
         MGE_TRY(js);
@@ -3749,7 +4003,7 @@ struct MuseGlimmerEngine::Impl {
 
     // Geometry / build cross-check of both ranks (one tiny all-gather after a barrier).
     Status tp_check_peer() {
-        constexpr uint32_t kN = 12;
+        constexpr uint32_t kN = 13;
         uint32_t fp32 = 0;
         std::memcpy(&fp32, build_fp.data(), sizeof(fp32));
         // Word 8: slots [0, 16) | graphs 16 | df graphs 17 | w4a16 18 | BF16 AR 19 (a mismatch would pair a BF16 with an
@@ -3807,6 +4061,9 @@ struct MuseGlimmerEngine::Impl {
                                 (hybrid_w4a16_q_only ? 0x4000000u : 0u) | (g11_quant_pad ? 0x8000000u : 0u) |
                                 (g11_head_quant_fuse ? 0x10000000u : 0u) | (w12_prefill_first_tok ? 0x20000000u : 0u) |
                                 (w12_batch_tree ? 0x40000000u : 0u) | (w12_fused_gate_up_bm128 ? 0x80000000u : 0u);
+        // Word 11 (Round 1): attn_reuse 0 | qkvg_bm128 1 | morph 2 (always 0 at TP = 2). The tail absorption is covered by
+        // the scratch-rows word (Rmax).
+        const uint32_t r1_w = (r1_attn_reuse ? 0x1u : 0u) | (r1_qkvg_bm128 ? 0x2u : 0u) | (r1_morph ? 0x4u : 0u);
         const uint32_t mine[kN] = {kTpMagic, V, D, L, mc.num_q_heads, Rmax, chunk_rows, cfg.max_model_len,
                                    static_cast<uint32_t>(slots.size()) | (graphs_on ? 0x10000u : 0u) |
                                        (df_graphs ? 0x20000u : 0u) | (w4a16_mma ? 0x40000u : 0u) |
@@ -3816,6 +4073,7 @@ struct MuseGlimmerEngine::Impl {
                                        (tree_verify ? 0x20000000u : 0u) | (lmhead_r1_gemv ? 0x40000000u : 0u),
                                    wave_d,
                                    adap_w,
+                                   r1_w,
                                    fp32};  // the build fingerprint stays LAST (skipped below)
         uint32_t both[2 * kN] = {};
         static_assert(sizeof(mine) <= kRows * 8u, "fits the argmax record buffer");
@@ -3837,6 +4095,7 @@ struct MuseGlimmerEngine::Impl {
                                                "w12_prefill_first_tok / w12_batch_tree / w12_fused_gate_up_bm128)",
                                                "adaptive32 knobs (STATOR_MG_ADAP_MIN_SPINE / GRAFT_CAP / EXACT_CHAIN / "
                                                "SHARP_CONT)",
+                                               "Round 1 flags (STATOR_NO_MG_R1_ATTN_REUSE / QKVG_BM128)",
                                                "build fingerprint"};
         for (uint32_t i = 0; i < kN; ++i) {
             if (both[i] == both[kN + i]) continue;
@@ -3929,7 +4188,8 @@ struct MuseGlimmerEngine::Impl {
             const uint32_t k_plan = std::min(elig_k[grp.indices[gi]], grp.slot_budget - 1u);
             if (k_plan == 0u) continue;
             MgDFlashProposal prop{};
-            const Status     ps = df->propose(*stream, slot, anchor, P, k_plan, &prop, true);
+            Status           ps = df_flush(slot);
+            if (ps.ok()) ps = df->propose(*stream, slot, anchor, P, k_plan, &prop, true);
             if (!ps.ok()) {
                 lead_fail(a, ps.message);
                 continue;
@@ -3967,6 +4227,14 @@ struct MuseGlimmerEngine::Impl {
                 mg_df_detail::SuffixMultiMatch mm[kMgMaxSuffixGrafts];
                 uint32_t                       ng   = 0u;
                 const uint32_t                 gmax = std::min<uint32_t>(k, remaining(a) - 1u);
+                int32_t                        mids[kMgDfMaxBlock];
+                morph_teeth(a, prop.ids, k, prop.alt_probs, prop.alt_ids, prop.alt2_ids, prop.alt3_ids);
+                if (const uint32_t mg = df_suffix ? morph_graft(a, gmax, mids) : 0u; mg > 0u) {
+                    gr[0].match_depth = 0;
+                    gr[0].ids         = mids;
+                    gr[0].len         = mg;
+                    ng                = 1u;
+                }
                 if (df_suffix && gmax > 0u) {
                     const uint32_t found = df->suffix_candidates(a.toks, gmax, kMgMaxSuffixGrafts, mm);
                     for (uint32_t s = 0u; s < found && ng < kMgMaxSuffixGrafts; ++s) {
@@ -4102,6 +4370,8 @@ struct MuseGlimmerEngine::Impl {
                 continue;
             }
             const uint32_t n_acc = ne - 1u;
+            morph_observe(a, &trees_ord[bi], nullptr, 0u, tgt_all + sl.row_off, &accs[bi], n_acc);
+            morph_outcome(a, /*from_morph=*/false, k_ord[bi], n_acc);
             {
                 std::lock_guard<std::mutex> lk(state_mu);
                 metrics.spec_drafts_total += 1u;
@@ -4152,7 +4422,7 @@ struct MuseGlimmerEngine::Impl {
                 const MgBatchTreeSlice& sl  = lay.slices[bi];
                 Status                  sst = slots[sl.slot]->cursor.commit_open(emitted[bi]);
                 if (sst.ok()) sst = compact_tree_taps_from(sl.row_off, accs[bi].path_nodes, emitted[bi]);
-                if (sst.ok()) sst = df->ingest(*stream, sl.slot, P_ord[bi], emitted[bi], 0u);
+                if (sst.ok()) sst = df_ingest_step(sl.slot, P_ord[bi], emitted[bi], /*defer=*/false);
                 if (!sst.ok()) lead_fail(active[sl.active_idx], sst.message);
             }
             (void)lap(3u);
@@ -4229,6 +4499,12 @@ struct MuseGlimmerEngine::Impl {
                 lead_prefill(a);
                 break;
             }
+            morph_share = 1u;
+            if (r1_morph && w12_batch_tree) {  // a bypass gives up its place in the batched verify: charge for it
+                const auto nd = std::count_if(active.begin(), active.end(),
+                                              [](const Active& x) { return !x.done && x.decoding; });
+                morph_share = std::clamp<uint32_t>(static_cast<uint32_t>(nd), 1u, kMgBatchTreeMaxSlots);
+            }
             std::vector<uint8_t> batched_done;
             if (w12_batch_tree && !tp && df != nullptr && tree_verify && spec_rt.load(std::memory_order_relaxed)) {
                 std::vector<uint32_t> elig;
@@ -4240,7 +4516,7 @@ struct MuseGlimmerEngine::Impl {
                     if (a.done || !a.decoding || a.slot == UINT32_MAX || cancel_flag_set(a)) continue;
                     const SamplingParams& sp = a.req.sampling;
                     if (sp.temperature > 0.0f || !sp.logit_bias.empty()) continue;
-                    if (remaining(a) < 2u || df->slot_kv_len(a.slot) != slots[a.slot]->cursor.seq_len) continue;
+                    if (remaining(a) < 2u || df_ctx_len(a.slot) != slots[a.slot]->cursor.seq_len) continue;
                     TpSpecWire   plan{};
                     TpSuffixWire sw{};
                     build_spec_plan(a, &plan, &sw);
@@ -4371,7 +4647,8 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
         const uint32_t v = mg_adaptive_parse_knob(ec, kRows, kMaxChunk, I.chunk_rows);
         I.chunk_rows     = v;
     }
-    I.Rmax = std::max<uint32_t>(I.chunk_rows, kRows);
+    I.r1_tail_absorb = env_flag(kMgNoR1TailAbsorbEnv) ? 0u : mg_tail_absorb_rows(I.chunk_rows, kRows);
+    I.Rmax           = std::max<uint32_t>(I.chunk_rows + I.r1_tail_absorb, kRows);
     I.taps_on = false;
     I.df_on   = cfg_in.spec.mode == SpecMode::DFlash;
     if (I.df_on) {
@@ -4553,6 +4830,16 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
         }
     }
 
+    // Round 1 (default ON; each with its own kill switch):
+    //   STATOR_NO_MG_R1_ATTN_REUSE=1  : 16-warp KV-reuse prefill attention off (8- / 4-warp kernels)
+    //   STATOR_NO_MG_R1_QKVG_BM128=1  : BM128 split-column fused q | k | v | gate off (4 GEMMs)
+    //   STATOR_NO_MG_R1_MORPH_SPEC=1  : MorphSpec drafting + lazy drafter ingest off (suffix lookup, eager ingest)
+    //   STATOR_NO_MG_R1_TAIL_ABSORB=1 : <= 64-row prompt tails run as their own pass (latched with chunk_rows above)
+    // MorphSpec is TP = 1 only: with two ranks the plan, grafts and deferred ingests would all have to be replicated.
+    I.r1_attn_reuse = I.g12_prefill_attn_fast && kn::mg_prefill_attn_kv_reuse_enabled();
+    I.r1_qkvg_bm128 = I.mxf4_prefill && !env_flag(kMgNoR1QkvgBm128Env);
+    I.r1_morph      = I.df_on && !I.tp && !env_flag(kMgNoR1MorphSpecEnv);
+
     // Scratch + pinned metadata FIRST so the KV auto-budget below sees the memory the engine already holds.
     MGE_TRY(I.init_scratch());
 
@@ -4578,7 +4865,7 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
         t.output_multiplier   = mc.output_multiplier;
         t.final_logit_softcap = mc.final_logit_softcap;
         t.taps                = dptr<const uint16_t>(I.sc.taps);
-        t.taps_rows           = I.Rmax;
+        t.taps_rows           = I.taps_rows();
         MgDFlashOptions o{};
         o.num_slots          = std::max<uint32_t>(1u, I.cfg.max_num_seqs);
         o.enable_cuda_graphs = I.df_graphs;
@@ -4628,6 +4915,7 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
     }
     I.slot_busy.assign(nslots, 0u);
     MGE_TRY(I.init_kv(nslots));
+    if (I.r1_morph) I.init_morph(nslots, info);
     {
         std::string buf = "stator.muse_glimmer.build_fp";
         const uint32_t fields[] = {kMgFamilyConfigVersion, static_cast<uint32_t>(ModelFamily::MuseGlimmer),
@@ -4666,7 +4954,8 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
                      "roce_quant_fuse=%d fp8_ar=%d hybrid_w4a16_guq=%d hybrid_w4a16_q_only=%d comb31_v2=%d "
                      "hybrid_tree_v2=%d adaptive_tree32=%d g11_quant_pad=%d g11_head_quant_fuse=%d "
                      "g12_qkvg=%d g12_gate_up=%d g12_attn_fast=%d g12_attn_gate=%d g13_adap_r16=%d w10_quant_opt=%d "
-                     "w10_rope_rows=%d w12_batch_tree=%d w12_pf_first_tok=%d w12_gu_bm128=%d chunk=%u%s\n",
+                     "w10_rope_rows=%d w12_batch_tree=%d w12_pf_first_tok=%d w12_gu_bm128=%d "
+                     "r1_attn_reuse=%d r1_qkvg_bm128=%d r1_morph=%d r1_tail_absorb=%u chunk=%u%s\n",
                      I.rank, I.W, int(I.w4a16_mma), int(I.decode_fused), int(I.fused_lmhead), int(I.lmhead_r1_gemv),
                      int(I.bf16_ar), int(I.mxf4_prefill), I.mxf4_terms, int(I.prefill_fused_quant),
                      int(I.gqa_prefill_attn), int(I.graphs_on), int(I.df_on), int(I.df_graphs), int(I.tree_verify),
@@ -4678,7 +4967,8 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
                      int(I.g12_prefill_qkvg), int(I.g12_prefill_gate_up), int(I.g12_prefill_attn_fast),
                      int(I.g12_prefill_attn_gate_fuse), int(I.g13_adaptive_r16), int(I.w10_quant_opt),
                      int(I.w10_rope_rows), int(I.w12_batch_tree), int(I.w12_prefill_first_tok),
-                     int(I.w12_fused_gate_up_bm128), I.chunk_rows, adap_s);
+                     int(I.w12_fused_gate_up_bm128), int(I.r1_attn_reuse), int(I.r1_qkvg_bm128), int(I.r1_morph),
+                     I.r1_tail_absorb, I.chunk_rows, adap_s);
     }
     *out = std::move(e);
     return Status::Ok();

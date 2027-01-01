@@ -494,6 +494,16 @@ void test_guards() {
            "FP4 KV, pos0 < 0, page_tokens 0, null table");
 }
 
+void test_kv_reuse_selection() {
+    bool ok = mg_prefill_gqa_attn_kv_reuse_selected(753u, 32u, 2u) && !mg_prefill_gqa_attn_kv_reuse_selected(752u, 32u, 2u) &&
+              mg_prefill_gqa_attn_kv_reuse_selected(1521u, 16u, 1u) && !mg_prefill_gqa_attn_kv_reuse_selected(1520u, 16u, 1u) &&
+              !mg_prefill_gqa_attn_kv_reuse_selected(4096u, 32u, 0u) && !mg_prefill_gqa_attn_kv_reuse_selected(4096u, 32u, 3u);
+    for (uint32_t T = 1; T <= 4160u; ++T)
+        ok = ok && (!mg_prefill_gqa_attn_kv_reuse_selected(T, 32, 2) || mg_prefill_gqa_attn_warps(T, 32, 2) == 8u);
+    report(ok && kMgGqaKvReuseSmemBytes == 100416u && kMgGqaKvReuseSmemBytes <= 99u * 1024u,
+           "kv_reuse selection thresholds and SMEM (100416 B <= 99 KiB)");
+}
+
 void test_attrs() {
     section("kernel resource audit");
     uint32_t     lb = 0, regs = 0, nk = 0;
@@ -632,11 +642,133 @@ void run_full_mma(uint32_t qh, uint32_t kvh, uint32_t pt, uint32_t pos0, uint32_
     }
 }
 
+// ---- Round 1 KV-reuse kernel (16 warps) vs the 8- / 4-warp fast-math kernels -----------------------------------------
+struct RelL2 {
+    double   num = 0.0, den = 0.0;
+    uint64_t diff_bits = 0, n = 0;
+    void     add(const DBuf<uint16_t>& got, const DBuf<uint16_t>& ref) {
+        for (size_t i = 0; i < ref.n; ++i) {
+            const double g = bf2f(got.p[i]), r = bf2f(ref.p[i]);
+            num += (g - r) * (g - r);
+            den += r * r;
+            diff_bits += got.p[i] != ref.p[i] ? 1u : 0u;
+            ++n;
+        }
+    }
+    double value() const { return den > 0.0 ? std::sqrt(num / den) : (num > 0.0 ? 1.0 : 0.0); }
+};
+
+// Outputs are bitwise equal when both kernels anchor their 64-key tiles at the same key: full attention, and SWA while the
+// window start has not moved (hist + T <= window). A sliding window starts the upper half of a 16-position CTA up to 8 keys
+// earlier, which changes the rounding of P: those cases are held to the mission bound rel_l2 < 1e-4.
+void judge_reuse(const char* what, uint32_t T, uint32_t hist, bool want_bitwise, const RelL2& r) {
+    report(want_bitwise ? r.diff_bits == 0u : r.value() < 1e-4,
+           "%s T %4u hist %5u: %s, %" PRIu64 "/%" PRIu64 " elements differ, rel_l2 %.3g", what, T, hist,
+           want_bitwise ? "want bitwise" : "want rel_l2 < 1e-4", r.diff_bits, r.n, r.value());
+}
+
+void run_swa_reuse(uint32_t qh, uint32_t kvh, uint32_t hist, uint32_t T) {
+    const uint32_t cap = kMgSwaRingCap, window = kMgSlidingWindow, W = kvh * kMgHeadDim, QW = qh * kMgHeadDim;
+    DBuf<uint16_t> kr(size_t(cap) * W), vr(size_t(cap) * W), kc(size_t(T) * W), vc(size_t(T) * W), q(size_t(T) * QW),
+        g(size_t(T) * QW), o_ref(size_t(T) * QW), o_new(size_t(T) * QW);
+    fill_bf16(kr.p, kr.n, 1.0f);
+    fill_bf16(vr.p, vr.n, 1.0f);
+    fill_bf16(kc.p, kc.n, 1.0f);
+    fill_bf16(vc.p, vc.n, 1.0f);
+    fill_bf16(q.p, q.n, 2.0f);
+    fill_bf16(g.p, g.n, 1.5f);
+    for (const bool gated : {false, true}) {
+        const auto run = [&](uint16_t* out, bool reuse) {
+            return mg_prefill_swa_attn_gqa_mma(g_s, q.p, kc.p, vc.p, kr.p, vr.p, out, T, int32_t(hist), qh, kvh, kMgHeadDim,
+                                               cap, window, kMgSoftmaxScale, gated ? g.p : nullptr, reuse);
+        };
+        if (!st_ok(run(o_ref.p, false), "swa 8-warp") || !st_ok(run(o_new.p, true), "swa kv_reuse") || !sync_ok("swa reuse"))
+            return;
+        RelL2 r;
+        r.add(o_new, o_ref);
+        judge_reuse(gated ? "kv_reuse swa  gated  " : "kv_reuse swa  ungated", T, hist, hist + T <= window, r);
+        if (gated) {
+            const int    it = bench_iters(T, window);
+            const double m0 = time_ms([&]() { return run(o_ref.p, false); }, it);
+            const double m1 = time_ms([&]() { return run(o_new.p, true); }, it);
+            std::printf("  [BENCH] kv_reuse swa  %2u/%u T %4u hist %5u: 8-warp %7.3f ms  16-warp %7.3f ms  x%.2f\n", qh, kvh, T,
+                        hist, m0, m1, m1 > 0.0 ? m0 / m1 : 0.0);
+        }
+    }
+}
+
+// mask_blk >= 0: that page is unmapped (its keys are masked).
+void run_full_reuse(uint32_t qh, uint32_t kvh, uint32_t pos0, uint32_t T, int32_t mask_blk) {
+    const uint32_t pt = 64u, W = kvh * kMgHeadDim, QW = qh * kMgHeadDim, nblk = (pos0 + T + pt - 1u) / pt;
+    DBuf<uint16_t> kp(size_t(nblk) * pt * W), vp(size_t(nblk) * pt * W), q(size_t(T) * QW), g(size_t(T) * QW),
+        o_ref(size_t(T) * QW), o_new(size_t(T) * QW);
+    DBuf<int32_t> table(nblk);
+    for (uint32_t b = 0; b < nblk; ++b) table.p[b] = int32_t(b) == mask_blk ? -1 : int32_t(nblk - 1u - b);
+    fill_bf16(kp.p, kp.n, 1.0f);
+    fill_bf16(vp.p, vp.n, 1.0f);
+    fill_bf16(q.p, q.n, 2.0f);
+    fill_bf16(g.p, g.n, 1.5f);
+    MgPagedKv kv{};
+    kv.k_pool      = kp.p;
+    kv.v_pool      = vp.p;
+    kv.block_table = table.p;
+    kv.page_tokens = pt;
+    kv.num_pages   = nblk;
+    kv.max_blocks  = nblk;
+    kv.kv_dtype    = KVDtype::BF16;
+    for (const bool gated : {false, true}) {
+        const auto run = [&](uint16_t* out, bool reuse) {
+            return mg_prefill_full_attn_gqa_mma(g_s, q.p, kv, out, T, int32_t(pos0), qh, kvh, kMgHeadDim, kMgSoftmaxScale,
+                                                gated ? g.p : nullptr, reuse);
+        };
+        if (!st_ok(run(o_ref.p, false), "full 8-warp") || !st_ok(run(o_new.p, true), "full kv_reuse") ||
+            !sync_ok("full reuse"))
+            return;
+        RelL2 r;
+        r.add(o_new, o_ref);
+        judge_reuse(gated ? "kv_reuse full gated  " : "kv_reuse full ungated", T, pos0, true, r);
+        if (gated && mask_blk < 0) {
+            const int    it = bench_iters(T, pos0 + T);
+            const double m0 = time_ms([&]() { return run(o_ref.p, false); }, it);
+            const double m1 = time_ms([&]() { return run(o_new.p, true); }, it);
+            std::printf("  [BENCH] kv_reuse full %2u/%u T %4u pos0 %5u: 8-warp %7.3f ms  16-warp %7.3f ms  x%.2f\n", qh, kvh, T,
+                        pos0, m0, m1, m1 > 0.0 ? m0 / m1 : 0.0);
+        }
+    }
+}
+
+void test_kv_reuse() {
+    section("Round 1: 16-warp KV-reuse prefill attention vs the 8-warp kernel");
+    uint32_t     lb = 1, regs = 0, nk = 0;
+    const Status st = mg_prefill_attn_kvreuse_kernel_attrs_for_test(&lb, &regs, &nk);
+    report(st.ok() && lb == 0u && nk == 4u && regs <= 128u,
+           "%u kernels: max localSizeBytes %u (want 0), max regs %u (want <= 128)%s%s", nk, lb, regs, st.ok() ? "" : " -- ",
+           st.ok() ? "" : st.message.c_str());
+    const uint32_t kTp[2][2] = {{32u, 2u}, {16u, 1u}};
+    for (const auto& tp : kTp) {
+        // All above the selection threshold (753 / 1521 rows), unaligned to 16 positions, up to chunk + absorbed tail.
+        for (const uint32_t T : {1521u, 1999u, 2048u, 4096u, 4160u}) {
+            run_swa_reuse(tp[0], tp[1], 0u, T);
+            run_swa_reuse(tp[0], tp[1], 5000u, T);  // wrapped ring, sliding window
+            run_full_reuse(tp[0], tp[1], 0u, T, -1);
+        }
+        run_swa_reuse(tp[0], tp[1], 37u, 1777u);
+        run_full_reuse(tp[0], tp[1], 2049u, 1777u, -1);
+        run_full_reuse(tp[0], tp[1], 700u, 1601u, 5);  // unmapped page => masked tiles
+    }
+    for (uint32_t i = 0; i < 6u; ++i) {  // randomized shapes (fixed seed)
+        const uint32_t T = 1521u + uint32_t(g_rng.below(2400u)), h = uint32_t(g_rng.below(9000u));
+        run_swa_reuse(32u, 2u, h, T);
+        run_full_reuse(32u, 2u, h, T, -1);
+    }
+}
+
 } // namespace
 
 int main() {
     std::printf("=== stator Muse-Glimmer GQA prefill attention (tests/muse_glimmer/test_mg_prefill_attn) ===\n");
     test_cpu_helpers();
+    test_kv_reuse_selection();
 
     int               n_dev = 0;
     const cudaError_t pe    = cudaGetDeviceCount(&n_dev);
@@ -698,6 +830,8 @@ int main() {
             }
         }
     }
+
+    test_kv_reuse();
 
     (void)cudaStreamDestroy(g_s);
     print_summary();

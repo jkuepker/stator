@@ -25,6 +25,7 @@
 #include "models/muse_glimmer/mg_dflash.hpp"
 #include "models/muse_glimmer/mg_graph.hpp"
 #include "models/muse_glimmer/mg_kv_state.hpp"
+#include "models/muse_glimmer/mg_r1_helpers.hpp"
 #include "models/muse_glimmer/mg_w12_helpers.hpp"
 #include "models/muse_glimmer/mg_weights.hpp"
 
@@ -1196,6 +1197,62 @@ void test_gpu(const std::string& path, const MgConfig& c, const RefModel& ref) {
                         CHECK(all_exact);
                     }
                     be->stop();
+                }
+            }
+
+            // 8d. Round 1: MorphSpec + lazy ingest / tail absorption. spec off == spec on with every kill-switch setting,
+            //     solo (two rounds: the second one drafts from the session corpus) and concurrently.
+            {
+                std::vector<std::vector<int32_t>> rp;
+                for (uint32_t i = 0; i < 3u; ++i) {  // repetitive prompts: the chains fire and the rows get deferred
+                    const std::vector<int32_t> unit = make_prompt(7u + 2u * i, 91u + i, V);
+                    std::vector<int32_t>       p;
+                    while (p.size() < 76u) p.insert(p.end(), unit.begin(), unit.end());
+                    p.resize(76u);  // 75 prefill rows: 32 + 32 + 11, or 32 + 43 absorbed
+                    rp.push_back(std::move(p));
+                }
+                const auto run_cfg = [&](bool spec, std::vector<std::vector<int32_t>>* solo1,
+                                         std::vector<std::vector<int32_t>>* solo2, std::vector<std::vector<int32_t>>* conc) {
+                    EngineConfig rc  = engine_cfg(path, false, true);
+                    rc.max_model_len = 256;
+                    rc.max_num_seqs  = 3;
+                    if (spec) {
+                        rc.spec.mode              = SpecMode::DFlash;
+                        rc.spec.dflash_model_path = df_dir.string();
+                        rc.spec.max_draft_k       = 15;
+                    }
+                    std::unique_ptr<MuseGlimmerEngine> re;
+                    CHECK_OK(open_engine(rc, &re));
+                    if (!re) return;
+                    CHECK_OK(re->start());
+                    std::vector<std::vector<int32_t>> o;
+                    std::vector<RequestMetrics>       m;
+                    std::vector<double>               f, wl;
+                    for (auto* dst : {solo1, solo2}) {
+                        dst->clear();
+                        for (const auto& p : rp) {
+                            CHECK(run_serve_batch(*re, {p}, 120u, &o, &m, &f, &wl));
+                            dst->push_back(o[0]);
+                        }
+                    }
+                    CHECK(run_serve_batch(*re, rp, 120u, conc, &m, &f, &wl));
+                    re->stop();
+                };
+                for (const char* absorb_off : {static_cast<const char*>(nullptr), "1"}) {
+                    W12ScopedEnv                      ea(kMgNoR1TailAbsorbEnv, absorb_off);
+                    std::vector<std::vector<int32_t>> r1, r2, rc;
+                    run_cfg(false, &r1, &r2, &rc);
+                    CHECK(r1.size() == 3u && r1 == r2 && r1 == rc);
+                    for (const char* morph_off : {static_cast<const char*>(nullptr), "1"}) {
+                        W12ScopedEnv                      em(kMgNoR1MorphSpecEnv, morph_off);
+                        std::vector<std::vector<int32_t>> s1, s2, sc;
+                        run_cfg(true, &s1, &s2, &sc);
+                        const bool same = s1 == r1 && s2 == r1 && sc == r1;
+                        if (!same)
+                            std::fprintf(stderr, "R1 parity mismatch: tail_absorb=%d morph=%d\n", int(absorb_off == nullptr),
+                                         int(morph_off == nullptr));
+                        CHECK(same);
+                    }
                 }
             }
         } else {

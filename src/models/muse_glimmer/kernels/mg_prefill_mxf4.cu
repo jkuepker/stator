@@ -174,6 +174,33 @@ struct MgxQkvgParams {
     MgxQkvgSeg     s3;
 };
 
+// One split-column pair (A | B, equal n) of the BM128 fused Q / K / V / Gate projection.
+struct MgxQkvgPair {
+    const uint8_t* wa;
+    const uint8_t* sba;
+    const uint8_t* wb;
+    const uint8_t* sbb;
+    uint16_t*      out_a;
+    uint16_t*      out_b;
+    float          ss_a;
+    float          ss_b;
+    uint32_t       n;
+    uint32_t       gx;        // ceil_div(n, 64) grid columns
+    uint32_t       out_pair;  // both outputs 4-byte aligned with even n
+};
+struct MgxQkvgBm128Params {
+    const uint8_t* aq;
+    const uint8_t* as;
+    const float*   a_row;
+    uint64_t       aq_row;
+    uint64_t       as_term;
+    uint64_t       as_kt;
+    uint32_t       rows;
+    uint32_t       k;
+    MgxQkvgPair    qg;
+    MgxQkvgPair    kv;
+};
+
 // Params for fused Gate + Up + SwiGLU projection (BF16 out, single launch over shared quantized `a`).
 struct MgxGateUpParams {
     const uint8_t* aq;
@@ -1963,6 +1990,266 @@ __global__ void mg_nvfp4_mxf4_gate_up_swiglu_bm128_kernel(MgxGateUpParams p) {
 }
 
 // =====================================================================================================================
+// (B'''') Round 1 BM128 Split-Column Fused Q + K + V + Gate GEMM (one launch over shared quantized `a`, BF16 out).
+// Every CTA owns 64 columns of segment A and 64 columns of segment B of ONE pair: (q, gate) for the first qg.gx grid
+// columns, (k, v) for the rest (2-way select => LOCAL:0). Accumulator footprint, K-loop and per-element epilogue are
+// those of the plain BM128 GEMM (acc[4][4][4]) => 0-bit == 4 separate mg_nvfp4_prefill_mxf4_gemm calls.
+// =====================================================================================================================
+template <uint32_t kTerms, uint32_t kGKt = 1u>
+__launch_bounds__(Tile<kCfg128>::kThreads, Tile<kCfg128>::kMinCtas)
+__global__ void mg_nvfp4_mxf4_qkvg_bm128_kernel(MgxQkvgBm128Params p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    using TC = Tile<kCfg128>;
+    using SM = Smem<kCfg128, kTerms, kGKt>;
+    constexpr uint32_t kThreads    = TC::kThreads;
+    constexpr uint32_t kBM         = TC::kBM;
+    constexpr uint32_t kMT         = TC::kMT;
+    constexpr uint32_t kSAW        = TC::kSAW;
+    constexpr uint32_t kStages     = SM::kStages;
+    constexpr uint32_t kColsPerCta = kBN / 2u;  // 64 + 64 output columns of a pair (128 B rows)
+    constexpr uint32_t kAQc        = kTerms * kBM * 2u;
+    constexpr uint32_t kAQi        = (kAQc + kThreads - 1u) / kThreads;
+    constexpr uint32_t kASc        = kTerms * kSAW / 4u;
+    static_assert(kTerms == 1u || kTerms == 2u, "1 or 2 activation terms");
+    static_assert(kGKt == 1u || (kGKt == 2u && kTerms == 1u), "kGKt=2 fits SMEM only for T=1 at BM128");
+    static_assert(kThreads == 256u && kBM == 128u && kMT == 4u && kBN == 128u && kColsPerCta == 64u,
+                  "BM128 split-col geometry");
+    static_assert(SM::kStage % 128u == 0u && kStages >= 2u && SM::kBytes <= 48u * 1024u, "static SMEM <= 48 KiB");
+    static_assert(TC::kMinCtas * (SM::kBytes + 1024u) <= 100u * 1024u, "2 CTAs/SM fit 100 KiB SMEM on sm_12x");
+    __shared__ __align__(128) uint8_t smem[SM::kBytes];
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t wn   = warp & 3u;
+    const uint32_t wm   = warp >> 2;
+    const uint32_t gid  = lane >> 2;
+    const uint32_t tig  = lane & 3u;
+
+    const uint32_t num_n     = gridDim.x;
+    const uint32_t num_m     = gridDim.y;
+    const uint32_t pid       = blockIdx.y * num_n + blockIdx.x;
+    const uint32_t per_group = kGroupM * num_n;
+    const uint32_t group_id  = pid / per_group;
+    const uint32_t first_m   = group_id * kGroupM;
+    const uint32_t group_m   = mgx_minu(num_m - first_m, kGroupM);
+    const uint32_t in_group  = pid - group_id * per_group;
+    const uint32_t m0        = (first_m + in_group % group_m) * kBM;
+    const uint32_t cb        = in_group / group_m;  // column block over both pairs
+
+    // Pair select (field-wise, no dynamic indexing).
+    const bool           is_qg = cb < p.qg.gx;
+    const uint32_t       c0    = (is_qg ? cb : cb - p.qg.gx) * kColsPerCta;
+    const uint32_t       n     = is_qg ? p.qg.n : p.kv.n;
+    const uint8_t* const w_a   = is_qg ? p.qg.wa : p.kv.wa;
+    const uint8_t* const w_b   = is_qg ? p.qg.wb : p.kv.wb;
+    const uint8_t* const sb_a  = is_qg ? p.qg.sba : p.kv.sba;
+    const uint8_t* const sb_b  = is_qg ? p.qg.sbb : p.kv.sbb;
+
+    const uint32_t nk  = p.k >> 6;
+    const uint32_t nst = (kGKt == 2u) ? (nk >> 1) : nk;
+    const uint64_t kh  = p.k >> 1;
+    const uint64_t kb  = p.k >> 4;
+
+    const uint8_t* aq_src[kAQi];
+    uint32_t       aq_dst[kAQi];
+    bool           aq_on[kAQi];
+#pragma unroll
+    for (uint32_t i = 0u; i < kAQi; ++i) {
+        const uint32_t idx  = tid + i * kThreads;
+        aq_on[i]            = idx < kAQc;
+        const uint32_t ii   = aq_on[i] ? idx : 0u;
+        const uint32_t t    = ii / (kBM * 2u);
+        const uint32_t rem  = ii % (kBM * 2u);
+        const uint32_t row  = rem >> 1;
+        const uint32_t half = rem & 1u;
+        aq_src[i]           = p.aq + uint64_t(m0 + row) * p.aq_row + t * 32u + half * 16u;
+        aq_dst[i]           = t * (kBM * 32u) + row * 32u + ((half ^ ((row >> 2) & 1u)) << 4);
+    }
+    const uint32_t       ma     = m0 & ~63u;
+    const bool           as_on  = tid < kASc;
+    const uint32_t       as_t   = as_on ? tid / (kSAW / 4u) : 0u;
+    const uint32_t       as_j   = as_on ? tid % (kSAW / 4u) : 0u;
+    const uint8_t* const as_src = p.as + as_t * p.as_term + uint64_t(ma + 4u * as_j) * 4u;
+    const uint32_t       as_dst = SM::kASOff + as_t * (kSAW * 4u) + as_j * 16u;
+    const uint64_t       as_kt  = p.as_kt;
+
+    // Split-column B mapping: each 32-row N-warp slice holds 16 A rows [0..15] + 16 B rows [16..31].
+    const uint32_t       br       = tid >> 1;
+    const uint32_t       half     = tid & 1u;
+    const uint32_t       b_wn     = br >> 5;
+    const uint32_t       b_inw    = br & 31u;
+    const bool           b_is_b   = b_inw >= 16u;
+    const uint32_t       b_grow   = c0 + b_wn * 16u + (b_inw & 15u);
+    const bool           b_ok     = b_grow < n;
+    const uint8_t* const bq_src   = (b_is_b ? w_b : w_a) + (b_ok ? uint64_t(b_grow) * kh : 0u) + half * 16u;
+    const uint32_t       bq_dst   = SM::kBQOff + br * 32u + ((half ^ ((br >> 2) & 1u)) << 4);
+    const uint32_t       bq_bytes = b_ok ? 16u : 0u;
+
+    const bool           bs_on    = tid < kBN;
+    const uint32_t       bs_br    = tid & (kBN - 1u);
+    const uint32_t       bs_wn    = bs_br >> 5;
+    const uint32_t       bs_inw   = bs_br & 31u;
+    const bool           bs_is_b = bs_inw >= 16u;
+    const uint32_t       bs_grow  = c0 + bs_wn * 16u + (bs_inw & 15u);
+    const bool           bs_ok    = bs_grow < n;
+    const uint32_t       bs_slot  = (bs_br & 7u) * 16u + ((bs_br >> 3) & 3u) + (bs_br >> 5) * 4u;
+    const uint8_t* const bs_src   = (bs_is_b ? sb_b : sb_a) + (bs_ok ? uint64_t(bs_grow) * kb : 0u);
+    const uint32_t       bs_dst   = SM::kBSOff + bs_slot * 4u;
+    const uint32_t       bs_bytes = bs_ok ? 4u : 0u;
+
+    const uint32_t s_base = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+    auto issue_sub = [=](uint32_t kt, uint32_t sb) {
+        const uint64_t ko = uint64_t(kt) * 32u;
+        const uint64_t ka = uint64_t(kt) * (kTerms * 32u);
+#pragma unroll
+        for (uint32_t i = 0u; i < kAQi; ++i) {
+            if (aq_on[i]) mgx_cp16(sb + aq_dst[i], aq_src[i] + ka, 16u);
+        }
+        if (as_on) mgx_cp16(sb + as_dst, as_src + uint64_t(kt) * as_kt, 16u);
+        mgx_cp16(sb + bq_dst, bq_src + ko, bq_bytes);
+        if (bs_on) mgx_cp4(sb + bs_dst, bs_src + uint64_t(kt) * 4u, bs_bytes);
+    };
+    auto issue = [=](uint32_t st_idx, uint32_t stage) {
+        const uint32_t sb = s_base + stage * SM::kStage;
+#pragma unroll
+        for (uint32_t g = 0u; g < kGKt; ++g) issue_sub(st_idx * kGKt + g, sb + g * SM::kSubStage);
+    };
+
+    const uint32_t q8   = lane >> 3;
+    const uint32_t r8   = lane & 7u;
+    const uint32_t swz  = (r8 >> 2) & 1u;
+    const uint32_t a_ld = (wm * (16u * kMT) + ((q8 & 1u) << 3) + r8) * 32u + (((q8 >> 1) ^ swz) << 4);
+    const uint32_t a_rb = (m0 & 63u) + wm * (16u * kMT);
+    const uint32_t a_sc = SM::kASOff + ((a_rb >> 6) * 64u + ((gid << 1) | (tig & 1u)) * 4u + ((a_rb & 63u) >> 4)) * 4u;
+    uint32_t       b_ld[2];
+#pragma unroll
+    for (uint32_t pp = 0u; pp < 2u; ++pp) {
+        const uint32_t j    = 2u * pp + (q8 >> 1);
+        const uint32_t base = wn * 32u + j * 8u;
+        b_ld[pp]            = SM::kBQOff + (base + r8) * 32u + (((q8 & 1u) ^ swz) << 4);
+    }
+    const uint32_t b_sc = SM::kBSOff + (gid * 16u + wn * 4u) * 4u;
+
+    float acc[kMT][4][4];
+#pragma unroll
+    for (uint32_t mt = 0u; mt < kMT; ++mt) {
+#pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) {
+#pragma unroll
+            for (uint32_t e = 0u; e < 4u; ++e) acc[mt][j][e] = 0.0f;
+        }
+    }
+
+#pragma unroll
+    for (uint32_t s = 0u; s + 1u < kStages; ++s) {
+        if (s < nst) issue(s, s);
+        mgx_commit();
+    }
+    uint32_t rd = 0u;
+    uint32_t wr = kStages - 1u;
+#pragma unroll 1
+    for (uint32_t st_idx = 0u; st_idx < nst; ++st_idx) {
+        mgx_wait<int(kStages) - 2>();
+        __syncthreads();
+        const uint32_t sb_stage = s_base + rd * SM::kStage;
+        rd                      = (rd + 1u == kStages) ? 0u : rd + 1u;
+
+        uint32_t bf0[2][4];
+        mgx_ldsm4(sb_stage + b_ld[0], bf0[0]);
+        mgx_ldsm4(sb_stage + b_ld[1], bf0[1]);
+        const uint4 sbv0 = mgx_lds128(sb_stage + b_sc);
+        const uint4 sawv = mgx_lds128(sb_stage + a_sc);
+        uint32_t    saw0[kMT] = {sawv.x, sawv.y, sawv.z, sawv.w};
+
+        if (st_idx + kStages - 1u < nst) issue(st_idx + kStages - 1u, wr);
+        mgx_commit();
+        wr = (wr + 1u == kStages) ? 0u : wr + 1u;
+
+#pragma unroll
+        for (uint32_t g = 0u; g < kGKt; ++g) {
+            const uint32_t sb = sb_stage + g * SM::kSubStage;
+            uint32_t       bf[2][4];
+            uint4          sbv;
+            if (g == 0u) {
+#pragma unroll
+                for (uint32_t pp = 0u; pp < 2u; ++pp)
+#pragma unroll
+                    for (uint32_t e = 0u; e < 4u; ++e) bf[pp][e] = bf0[pp][e];
+                sbv = sbv0;
+            } else {
+                mgx_ldsm4(sb + b_ld[0], bf[0]);
+                mgx_ldsm4(sb + b_ld[1], bf[1]);
+                sbv = mgx_lds128(sb + b_sc);
+            }
+            const uint32_t sbw[4] = {sbv.x, sbv.y, sbv.z, sbv.w};
+#pragma unroll
+            for (uint32_t t = 0u; t < kTerms; ++t) {
+                uint32_t saw[kMT];
+                if (g == 0u && t == 0u) {
+#pragma unroll
+                    for (uint32_t mt = 0u; mt < kMT; ++mt) saw[mt] = saw0[mt];
+                } else {
+                    const uint4 v = mgx_lds128(sb + a_sc + t * (kSAW * 4u));
+                    saw[0]        = v.x;
+                    saw[1]        = v.y;
+                    saw[2]        = v.z;
+                    saw[3]        = v.w;
+                }
+#pragma unroll
+                for (uint32_t mt = 0u; mt < kMT; ++mt) {
+                    uint32_t af[4];
+                    mgx_ldsm4(sb + t * (kBM * 32u) + a_ld + mt * 512u, af);
+#pragma unroll
+                    for (uint32_t nt = 0u; nt < 4u; ++nt) {
+                        mgx_mma(acc[mt][nt], af, bf[nt >> 1][(nt & 1u) * 2u], bf[nt >> 1][(nt & 1u) * 2u + 1u], saw[mt],
+                                sbw[nt]);
+                    }
+                }
+            }
+        }
+    }
+    mgx_wait<0>();
+
+    const float     ss_a  = is_qg ? p.qg.ss_a : p.kv.ss_a;
+    const float     ss_b  = is_qg ? p.qg.ss_b : p.kv.ss_b;
+    uint16_t* const o_a   = is_qg ? p.qg.out_a : p.kv.out_a;
+    uint16_t* const o_b   = is_qg ? p.qg.out_b : p.kv.out_b;
+    const bool      opair = (is_qg ? p.qg.out_pair : p.kv.out_pair) != 0u;
+#pragma unroll
+    for (uint32_t mt = 0u; mt < kMT; ++mt) {
+#pragma unroll
+        for (uint32_t h = 0u; h < 2u; ++h) {
+            const uint32_t r = m0 + wm * (16u * kMT) + mt * 16u + h * 8u + gid;
+            if (r >= p.rows) continue;
+            const float srow = __ldg(&p.a_row[r]);
+#pragma unroll
+            for (uint32_t nt = 0u; nt < 4u; ++nt) {
+                const uint32_t c = c0 + wn * 16u + (nt & 1u) * 8u + 2u * tig;
+                if (c >= n) continue;
+                const bool     two = c + 1u < n;
+                const float    ss  = nt < 2u ? ss_a : ss_b;
+                const uint32_t b0  = mgx_f2bf(mgx_mul_rn(mgx_mul_rn(acc[mt][nt][2u * h], srow), ss));
+                const uint32_t b1  = mgx_f2bf(mgx_mul_rn(mgx_mul_rn(acc[mt][nt][2u * h + 1u], srow), ss));
+                uint16_t*      o   = (nt < 2u ? o_a : o_b) + uint64_t(r) * n + c;
+                if (two && opair) {
+                    *reinterpret_cast<uint32_t*>(o) = b0 | (b1 << 16);
+                } else {
+                    o[0] = static_cast<uint16_t>(b0);
+                    if (two) o[1] = static_cast<uint16_t>(b1);
+                }
+            }
+        }
+    }
+#else
+    (void)p;
+#if defined(__CUDA_ARCH__)
+    __trap();
+#endif
+#endif
+}
+
+// =====================================================================================================================
 // (C) Fallback: NVFP4 -> exact BF16 weight tile (out BF16 pairs [nt, K / 2] for weight rows [n0, n0 + nt)).
 // e2m1 * e4m3 is exact in FP32 and in BF16 (<= 6 significant bits; e4m3 subnormals are normal FP32 values).
 // =====================================================================================================================
@@ -2378,6 +2665,17 @@ void enqueue_gate_up_bm128_t(cudaStream_t st, const MgxGateUpParams& p, dim3 gri
     mg_nvfp4_mxf4_gate_up_swiglu_bm128_kernel<kTerms, 1u><<<grid, dim3(Tile<kCfg128>::kThreads), 0, st>>>(p);
 }
 
+template <uint32_t kTerms>
+void enqueue_qkvg_bm128_t(cudaStream_t st, const MgxQkvgBm128Params& p, dim3 grid) {
+    if constexpr (kTerms == 1u) {
+        if ((p.k % 128u) == 0u) {
+            mg_nvfp4_mxf4_qkvg_bm128_kernel<1u, 2u><<<grid, dim3(Tile<kCfg128>::kThreads), 0, st>>>(p);
+            return;
+        }
+    }
+    mg_nvfp4_mxf4_qkvg_bm128_kernel<kTerms, 1u><<<grid, dim3(Tile<kCfg128>::kThreads), 0, st>>>(p);
+}
+
 // ---- cuBLASLt plan cache --------------------------------------------------------------------------------------------
 struct LtKey {
     uintptr_t handle = 0;
@@ -2603,6 +2901,9 @@ void probe_gemm(AttrAcc* a) {
         probe(mg_nvfp4_mxf4_gate_up_swiglu_bm128_kernel<1u, 1u>, "mg_nvfp4_mxf4_gate_up_swiglu_bm128_kernel<T1,g1>", a);
         probe(mg_nvfp4_mxf4_gate_up_swiglu_bm128_kernel<1u, 2u>, "mg_nvfp4_mxf4_gate_up_swiglu_bm128_kernel<T1,g2>", a);
         probe(mg_nvfp4_mxf4_gate_up_swiglu_bm128_kernel<2u, 1u>, "mg_nvfp4_mxf4_gate_up_swiglu_bm128_kernel<T2,g1>", a);
+        probe(mg_nvfp4_mxf4_qkvg_bm128_kernel<1u, 1u>, "mg_nvfp4_mxf4_qkvg_bm128_kernel<T1,g1>", a);
+        probe(mg_nvfp4_mxf4_qkvg_bm128_kernel<1u, 2u>, "mg_nvfp4_mxf4_qkvg_bm128_kernel<T1,g2>", a);
+        probe(mg_nvfp4_mxf4_qkvg_bm128_kernel<2u, 1u>, "mg_nvfp4_mxf4_qkvg_bm128_kernel<T2,g1>", a);
     }
 }
 
@@ -2852,6 +3153,73 @@ Status mg_nvfp4_prefill_mxf4_qkvg(cudaStream_t stream, const MgMxf4Rows& a, cons
     const dim3     grid(g3, mgx_ceil_div(l.rows, bm));
     if (l.terms == 1u) enqueue_qkvg_t<1u>(stream, p, cfg, grid);
     else enqueue_qkvg_t<2u>(stream, p, cfg, grid);
+    return launch_status(fn);
+}
+
+Status mg_nvfp4_prefill_mxf4_qkvg_bm128(cudaStream_t stream, const MgMxf4Rows& a, const MgNvfp4Weight& wq,
+                                        const MgNvfp4Weight& wk, const MgNvfp4Weight& wv, const MgNvfp4Weight& wg,
+                                        uint16_t* q_out, uint16_t* k_out, uint16_t* v_out, uint16_t* g_out) {
+    using namespace mxf4_impl;
+    constexpr const char* fn = "mg_nvfp4_prefill_mxf4_qkvg_bm128";
+    const MgMxf4Layout&   l  = a.layout;
+    if (l.rows == 0u) return Status::Ok();
+    if (l.rows > kMgMaxPrefillRows) return bad(fn, "rows > kMgMaxPrefillRows");
+    if (a.scratch == nullptr || !q_out || !k_out || !v_out || !g_out) return bad(fn, "null pointer");
+    if (!aligned(a.scratch, 16u)) return bad(fn, "scratch must be 16-byte aligned");
+    {
+        const MgMxf4Layout r = mg_nvfp4_prefill_mxf4_layout(l.rows, l.k, l.terms);
+        if ((l.terms != 1u && l.terms != 2u) || r.rows_padded != l.rows_padded || r.q_row_bytes != l.q_row_bytes ||
+            r.s_off != l.s_off || r.r_off != l.r_off || r.total != l.total || r.nkt != l.nkt ||
+            r.s_kt_bytes != l.s_kt_bytes || r.s_term_bytes != l.s_term_bytes)
+            return bad(fn, "MgMxf4Rows layout is inconsistent");
+    }
+    const MgNvfp4Weight* ws[4]   = {&wq, &wk, &wv, &wg};
+    uint16_t*            outs[4] = {q_out, k_out, v_out, g_out};
+    for (int i = 0; i < 4; ++i) {
+        const MgNvfp4Weight& w = *ws[i];
+        if (!w.w || !w.s_block) return bad(fn, "null weight pointer");
+        if (w.k != l.k) return bad(fn, "w.k != quantized activation k");
+        if (!mg_nvfp4_prefill_mxf4_eligible(w)) return unsupported(fn, "weight not MXF4-eligible");
+        if (!aligned(outs[i], 2u)) return bad(fn, "out must be 2-byte aligned");
+        const uint64_t ob = span_bytes(l.rows, w.n, w.n, 2u);
+        if (overlap(outs[i], ob, a.scratch, l.total) || overlap(outs[i], ob, w.w, uint64_t(w.n) * (w.k / 2u)) ||
+            overlap(outs[i], ob, w.s_block, uint64_t(w.n) * (w.k / 16u)))
+            return bad(fn, "out overlaps scratch or weights");
+    }
+    if (wq.n != wg.n || wk.n != wv.n) return unsupported(fn, "split-column pairs need n(q) == n(gate) and n(k) == n(v)");
+    int cc = 0, sms = 0, dev = 0;
+    if (!device_info(&cc, &sms, &dev) || cc < 120) return unsupported(fn, "device lacks mxf4nvf4 mma.sync (needs sm_120+)");
+
+    constexpr uint32_t kColsPerCta = kBN / 2u;
+    auto pair = [](const MgNvfp4Weight& wa, const MgNvfp4Weight& wb, uint16_t* oa, uint16_t* ob) {
+        MgxQkvgPair r{};
+        r.wa       = wa.w;
+        r.sba      = wa.s_block;
+        r.wb       = wb.w;
+        r.sbb      = wb.s_block;
+        r.out_a    = oa;
+        r.out_b    = ob;
+        r.ss_a     = wa.scalar_scale;
+        r.ss_b     = wb.scalar_scale;
+        r.n        = wa.n;
+        r.gx       = mgx_ceil_div(wa.n, kColsPerCta);
+        r.out_pair = (aligned(oa, 4u) && aligned(ob, 4u) && (wa.n % 2u) == 0u) ? 1u : 0u;
+        return r;
+    };
+    MgxQkvgBm128Params p{};
+    p.aq      = a.scratch + l.q_off;
+    p.as      = a.scratch + l.s_off;
+    p.a_row   = reinterpret_cast<const float*>(a.scratch + l.r_off);
+    p.aq_row  = l.q_row_bytes;
+    p.as_term = l.s_term_bytes;
+    p.as_kt   = l.s_kt_bytes;
+    p.rows    = l.rows;
+    p.k       = l.k;
+    p.qg      = pair(wq, wg, q_out, g_out);
+    p.kv      = pair(wk, wv, k_out, v_out);
+    const dim3 grid(p.qg.gx + p.kv.gx, mgx_ceil_div(l.rows, Tile<kCfg128>::kBM));
+    if (l.terms == 1u) enqueue_qkvg_bm128_t<1u>(stream, p, grid);
+    else enqueue_qkvg_bm128_t<2u>(stream, p, grid);
     return launch_status(fn);
 }
 
