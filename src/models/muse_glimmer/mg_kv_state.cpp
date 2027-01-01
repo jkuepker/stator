@@ -455,6 +455,74 @@ Status MgStateCodec::restore_io(const MgStateIO& io, SequenceKVState& slot, cons
     return Status::Ok();
 }
 
+Status MgStateCodec::stage_d2h_async(CudaStream& stream, const SequenceKVState& slot, uint32_t prompt_len,
+                                     void* dst, uint64_t dst_bytes) const {
+    if (dst == nullptr || slot.family == nullptr) return cerr("stage_d2h_async: codec/slot/dst not bound");
+    const auto* st = dynamic_cast<const MgSlotState*>(slot.family);
+    if (st == nullptr) return cerr("stage_d2h_async: slot family state is not MgSlotState");
+    if (!same_geometry(st->geo, geo_)) return cerr("stage_d2h_async: slot ring geometry != codec geometry");
+    if (prompt_len > st->cursor.seq_len) return cerr("stage_d2h_async: prompt_len beyond committed tokens");
+    const Layout L = compute_layout(cfg_, page_tokens_, prompt_len);
+    if (dst_bytes < L.total) return cerr("stage_d2h_async: destination buffer too small");
+    const uint32_t cap = geo_.ring_cap;
+    const uint32_t w   = L.window_rows;
+    if (w > 0u && L.swa > 0u) {
+        const uint32_t first_pos = prompt_len - w;
+        if (st->cursor.ring_lo > first_pos || uint64_t(st->cursor.hi_written) > uint64_t(first_pos) + cap) {
+            return cerr("stage_d2h_async: SWA window of prompt_len is no longer resident in the rings");
+        }
+    }
+    if (L.pkv > 0u && !pool_bound()) return cerr("stage_d2h_async: codec not bound to a KV manager");
+
+    auto*          p  = static_cast<uint8_t*>(dst);
+    const uint64_t rb = geo_.row_bytes();
+    // Zero only the alignment padding gaps between sections (deterministic checksums, no full-buffer memset).
+    if (L.off[1] > L.off[0] + L.swa) {
+        std::memset(p + L.off[0] + L.swa, 0, static_cast<size_t>(L.off[1] - (L.off[0] + L.swa)));
+    }
+    if (L.total > L.off[1] + L.pkv) {
+        std::memset(p + L.off[1] + L.pkv, 0, static_cast<size_t>(L.total - (L.off[1] + L.pkv)));
+    }
+
+    if (L.swa > 0u) {
+        uint8_t*       q     = p + L.off[0];
+        const uint32_t s0    = mg_ring_slot(prompt_len - w, cap);
+        const uint32_t first = std::min(w, cap - s0);
+        for (uint32_t i = 0; i < geo_.num_swa; ++i) {
+            for (uint32_t kv = 0; kv < 2u; ++kv) {
+                const BufferView pl = st->plane(i, kv);
+                MGK_TRY(stream.copy_d2h_async(q, pl.slice(uint64_t(s0) * rb, uint64_t(first) * rb),
+                                              uint64_t(first) * rb));
+                if (w > first) {
+                    MGK_TRY(stream.copy_d2h_async(q + uint64_t(first) * rb, pl.slice(0, uint64_t(w - first) * rb),
+                                                  uint64_t(w - first) * rb));
+                }
+                q += uint64_t(w) * rb;
+            }
+        }
+    }
+    if (L.pkv > 0u) {
+        const uint32_t pidx = L.base / page_tokens_;
+        if (pidx >= slot.full_page_ids.size()) return cerr("stage_d2h_async: partial page not allocated");
+        const int32_t pid = slot.full_page_ids[pidx];
+        if (pid < 0) return cerr("stage_d2h_async: bad partial page id");
+        const uint64_t page_bytes = uint64_t(page_tokens_) * rb;
+        const uint64_t run        = uint64_t(L.partial_rows) * rb;
+        uint8_t*       q          = p + L.off[1];
+        for (uint32_t f = 0; f < cfg_.num_full_layers; ++f) {
+            const FullLayerKVViews v = pool_views(slot, f);
+            for (const BufferView* plane : {&v.kv_cache_k, &v.kv_cache_v}) {
+                if (!plane->valid() || uint64_t(pid + 1) * page_bytes > plane->size) {
+                    return cerr("stage_d2h_async: pool plane missing / page out of range");
+                }
+                MGK_TRY(stream.copy_d2h_async(q, plane->slice(uint64_t(pid) * page_bytes, run), run));
+                q += run;
+            }
+        }
+    }
+    return Status::Ok();
+}
+
 Status MgStateCodec::capture(const SequenceKVState& slot, CudaStream& stream, uint32_t prompt_len,
                              RecurrentStateSnapshot* out) {
     return capture_io(mg_make_stream_io(stream), slot, prompt_len, out);

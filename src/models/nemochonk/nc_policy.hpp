@@ -20,10 +20,41 @@
 #include <cstdlib>
 #include <memory>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
 namespace stator::nemochonk {
+
+// Pure-C++20 prompt token & length validator shared across all NemoChonk entry points and TP broadcasts.
+// Enforces non-empty prompt, length <= max_len (when allow_exact_max) or < max_len (when !allow_exact_max),
+// and 0 <= tok < vocab_size for every token ID before any CUDA gather or RoCE broadcast.
+inline armature::Status nc_validate_prompt_tokens(std::span<const int32_t> toks, uint32_t vocab_size,
+                                                  uint32_t max_len, bool allow_exact_max,
+                                                  std::string_view context = "nemochonk") {
+    if (vocab_size == 0u) {
+        return armature::Status::Err(armature::ErrorCode::FormatError,
+                                     std::string(context) + ": invalid vocab_size 0");
+    }
+    if (toks.empty()) {
+        return armature::Status::Err(armature::ErrorCode::InvalidArgument,
+                                     std::string(context) + ": empty prompt");
+    }
+    if (allow_exact_max ? (toks.size() > max_len) : (toks.size() >= max_len)) {
+        return armature::Status::Err(armature::ErrorCode::ContextOverflow,
+                                     std::string(context) + ": prompt exceeds max_model_len");
+    }
+    for (size_t i = 0; i < toks.size(); ++i) {
+        const int32_t t = toks[i];
+        if (t < 0 || static_cast<uint32_t>(t) >= vocab_size) {
+            return armature::Status::Err(armature::ErrorCode::InvalidArgument,
+                                         std::string(context) + ": prompt token[" + std::to_string(i) + "]=" +
+                                             std::to_string(t) + " out of vocab range [0, " +
+                                             std::to_string(vocab_size) + ")");
+        }
+    }
+    return armature::Status::Ok();
+}
 
 inline constexpr uint32_t kNcDefaultMinCacheTokens = 512u;
 

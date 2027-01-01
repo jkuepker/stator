@@ -9184,6 +9184,9 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
         rc.master_port = I.cfg.tp_master_port;
         rc.hca_list    = I.cfg.tp_hca_list;
         rc.loopback    = I.cfg.tp_loopback;
+        rc.bind_ip     = I.cfg.roce_bind_ip;
+        rc.peer_ip     = I.cfg.roce_peer_ip;
+        rc.auth_token  = I.cfg.roce_auth_token;
         Q4_TRY(CollectiveBackend::create_roce(rc, &I.comm));
         if (I.comm == nullptr || I.comm->world_size() != static_cast<int>(I.cfg.tp_size) ||
             I.comm->rank() != static_cast<int>(I.cfg.tp_rank)) {

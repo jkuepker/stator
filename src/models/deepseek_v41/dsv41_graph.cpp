@@ -2346,6 +2346,14 @@ struct DeepSeekV41Engine::Impl {
     Status logprobs_body(const std::vector<int32_t>& ids, uint32_t top_k, PromptLogprobsResult* out) {
         const uint32_t P = static_cast<uint32_t>(ids.size());
         if (P == 0u) return Status::Err(ErrorCode::InvalidArgument, "deepseek_v41: empty prompt");
+        if (P > cfg.max_model_len) {
+            return Status::Err(ErrorCode::ContextOverflow, "deepseek_v41: prompt exceeds max_model_len");
+        }
+        for (int32_t t : ids) {
+            if (t < 0 || static_cast<uint32_t>(t) >= V) {
+                return Status::Err(ErrorCode::InvalidArgument, "deepseek_v41: token id out of range");
+            }
+        }
         uint32_t slot = 0;
         DS41_TRY(acquire_slot(&slot));
         std::vector<int64_t> comp(P);
@@ -2396,7 +2404,7 @@ struct DeepSeekV41Engine::Impl {
     // =================================================================================================================
     Status debug_body(const std::vector<int32_t>& prompt, const Dsv41DebugOptions& o, Dsv41DebugResult* out) {
         *out = Dsv41DebugResult{};
-        if (prompt.empty() || prompt.size() + o.new_tokens + 1u > cfg.max_model_len) {
+        if (prompt.empty() || uint64_t(prompt.size()) + uint64_t(o.new_tokens) + 1u > cfg.max_model_len) {
             return Status::Err(ErrorCode::InvalidArgument, "deepseek_v41 debug: bad prompt length");
         }
         for (int32_t t : prompt) {
@@ -3064,6 +3072,9 @@ Status DeepSeekV41Engine::create(const EngineConfig& cfg_in, const BundleInfo& i
         rc.master_port = I.cfg.tp_master_port;
         rc.hca_list = I.cfg.tp_hca_list;
         rc.loopback = I.cfg.tp_loopback;
+        rc.bind_ip = I.cfg.roce_bind_ip;
+        rc.peer_ip = I.cfg.roce_peer_ip;
+        rc.auth_token = I.cfg.roce_auth_token;
         DS41_TRY(CollectiveBackend::create_roce(rc, &I.comm));
         if (I.comm == nullptr || I.comm->world_size() != static_cast<int>(I.W) ||
             I.comm->rank() != static_cast<int>(I.rank)) {
@@ -3327,6 +3338,15 @@ Status DeepSeekV41Engine::debug_generate(const std::vector<int32_t>& prompt, con
     if (out == nullptr || prompt.empty()) return Status::Err(ErrorCode::InvalidArgument, "deepseek_v41 debug: bad args");
     Impl& I = *impl_;
     if (I.tp_follower()) return Status::Err(ErrorCode::Unsupported, "deepseek_v41 tp: debug_generate runs on rank 0");
+    // Validate length and vocab bounds BEFORE any TP=2 RoCE broadcast so rank 0 never sends OOB tokens to rank 1.
+    if (uint64_t(prompt.size()) + uint64_t(opts.new_tokens) + 1u > I.cfg.max_model_len) {
+        return Status::Err(ErrorCode::InvalidArgument, "deepseek_v41 debug: bad prompt length");
+    }
+    for (int32_t t : prompt) {
+        if (t < 0 || static_cast<uint32_t>(t) >= I.V) {
+            return Status::Err(ErrorCode::InvalidArgument, "deepseek_v41 debug: token id out of range");
+        }
+    }
     std::lock_guard<std::mutex> ex(I.exec_mu);
     if (I.tp_leader()) {
         std::vector<uint8_t> payload(sizeof(Dsv41DebugOptions) + prompt.size() * 4u);

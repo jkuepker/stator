@@ -191,6 +191,11 @@ public:
     Status   restore(SequenceKVState& slot, CudaStream& stream, const RecurrentStateSnapshot& snap,
                      uint32_t resume_len) override;
 
+    // Async D2H staging into a caller-owned host/pinned buffer without calling stream.synchronize().
+    // Zeroes only alignment padding gaps (< 32 KiB) so cold prefill pays zero multi-100-MiB page faults.
+    Status stage_d2h_async(CudaStream& stream, const SequenceKVState& slot, uint32_t prompt_len,
+                           void* dst, uint64_t dst_bytes) const;
+
     Status capture_io(const MgStateIO& io, const SequenceKVState& slot, uint32_t prompt_len,
                       RecurrentStateSnapshot* out);
     Status restore_io(const MgStateIO& io, SequenceKVState& slot, const RecurrentStateSnapshot& snap,

@@ -17,8 +17,10 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <thread>
@@ -255,6 +257,167 @@ void test_tcp_control_security_live() {
         CHECK(!st.ok());
         CHECK(!srv.connected());
     }
+
+    // 5. Round 5 hardening: listener stays open across rogue EOF, garbage, wrong-MAC, AND slowloris peers;
+    //    legitimate rank 1 arriving afterwards authenticates and completes barrier()!
+    {
+        TcpControl probe;
+        uint16_t   port = 0u;
+        CHECK(probe.listen_on(0u, &port, "127.0.0.1").ok() && port != 0u);
+        probe.close();
+
+        const std::string good_key = "round5-valid-roce-secret-0123456789";
+        TcpControl        srv, good_cli;
+        Status            s0, s1;
+        std::atomic<bool> rogues_done{false};
+
+        // Rank 0 listens with a 4000 ms overall timeout and a short 250 ms per-peer handshake cap against slowloris.
+        std::thread t0([&] {
+            s0 = srv.rendezvous(0, "127.0.0.1", port, /*timeout_ms=*/4000u, "127.0.0.1", "127.0.0.1", good_key,
+                                /*per_peer_handshake_ms=*/250u);
+        });
+
+        auto connect_loopback = [&](int* out_fd) -> bool {
+            for (int tries = 0; tries < 50; ++tries) {
+                const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+                if (fd < 0) return false;
+                sockaddr_in sa{};
+                sa.sin_family      = AF_INET;
+                sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                sa.sin_port        = htons(port);
+                if (::connect(fd, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa)) == 0) {
+                    *out_fd = fd;
+                    return true;
+                }
+                (void)::close(fd);
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            }
+            return false;
+        };
+
+        std::thread rogues_and_peer([&] {
+            // Rogue A: immediate connect-and-close (EOF).
+            {
+                int fd = -1;
+                if (connect_loopback(&fd)) (void)::close(fd);
+            }
+            // Rogue B: sends garbage bytes then closes.
+            {
+                int fd = -1;
+                if (connect_loopback(&fd)) {
+                    const char junk[32] = "NOT_A_VALID_SROC_HEADER_GARBAGE";
+                    (void)::send(fd, junk, sizeof(junk), 0);
+                    (void)::close(fd);
+                }
+            }
+            // Rogue C: valid HELLO, wrong BLAKE3 auth key.
+            {
+                TcpControl bad_cli;
+                const Status bs = bad_cli.rendezvous(1, "127.0.0.1", port, 1000u, "", "", "wrong-key-rogue");
+                CHECK(!bs.ok());
+            }
+            // Rogue D (slowloris): connects, drips 1 byte, and stalls past the 250 ms per-peer handshake timeout.
+            {
+                int fd = -1;
+                if (connect_loopback(&fd)) {
+                    const uint8_t b = 0x53u;
+                    (void)::send(fd, &b, 1u, 0);
+                    char sink[64];
+                    // Wait until rank 0 evicts us (closes socket after ~250 ms).
+                    while (::recv(fd, sink, sizeof(sink), 0) > 0) {}
+                    (void)::close(fd);
+                }
+            }
+            rogues_done.store(true);
+            // Legitimate rank 1 connects AFTER all 4 rogues -> must succeed!
+            s1 = good_cli.rendezvous(1, "127.0.0.1", port, 2500u, "", "", good_key);
+        });
+
+        t0.join();
+        rogues_and_peer.join();
+        CHECK(rogues_done.load());
+        CHECK(s0.ok());
+        CHECK(s1.ok());
+        CHECK(srv.connected() && good_cli.connected());
+        Status b0, b1;
+        std::thread tb0([&] { b0 = srv.barrier(1500u); });
+        std::thread tb1([&] { b1 = good_cli.barrier(1500u); });
+        tb0.join();
+        tb1.join();
+        CHECK(b0.ok() && b1.ok());
+    }
+}
+
+struct ScopedEnvVar {
+    std::string name;
+    bool        had_old = false;
+    std::string old_val;
+    explicit ScopedEnvVar(const char* n) : name(n) {
+        if (const char* cur = std::getenv(n); cur != nullptr) {
+            had_old = true;
+            old_val = cur;
+        }
+    }
+    void set(const std::string& v) const { (void)::setenv(name.c_str(), v.c_str(), 1); }
+    void unset() const { (void)::unsetenv(name.c_str()); }
+    ~ScopedEnvVar() {
+        if (had_old) (void)::setenv(name.c_str(), old_val.c_str(), 1);
+        else (void)::unsetenv(name.c_str());
+    }
+};
+
+void prop_fuzz_config_env_precedence(uint64_t seed) {
+    ScopedEnvVar e_bind("STATOR_ROCE_BIND_IP");
+    ScopedEnvVar e_peer("STATOR_ROCE_PEER_IP");
+    ScopedEnvVar e_auth("STATOR_ROCE_AUTH_KEY");
+
+    Rng r(seed ^ 0xE0F12345ULL);
+    for (uint32_t t = 0u; t < 200u; ++t) {
+        auto rand_ip = [&]() {
+            return std::to_string(10u) + "." + std::to_string(r.below(256u)) + "." + std::to_string(r.below(256u)) +
+                   "." + std::to_string(1u + r.below(254u));
+        };
+        const std::string env_bind = r.chance(2, 3) ? rand_ip() : "";
+        const std::string env_peer = r.chance(2, 3) ? rand_ip() : "";
+        const std::string env_auth = r.chance(2, 3) ? ("env-key-" + std::to_string(r.next_u32())) : "";
+        if (env_bind.empty()) e_bind.unset();
+        else e_bind.set(env_bind);
+        if (env_peer.empty()) e_peer.unset();
+        else e_peer.set(env_peer);
+        if (env_auth.empty()) e_auth.unset();
+        else e_auth.set(env_auth);
+
+        RoceConfig cfg{};
+        cfg.rank        = 0;
+        cfg.world_size  = 2;
+        cfg.master_addr = "127.0.0.1";
+        cfg.master_port = 29500;
+        cfg.loopback    = true;
+        if (r.chance(1, 2)) cfg.bind_ip = rand_ip();
+        if (r.chance(1, 2)) cfg.peer_ip = rand_ip();
+        if (r.chance(1, 2)) cfg.auth_token = "cfg-key-" + std::to_string(r.next_u32());
+
+        const RoceConfig eff = resolve_roce_config(cfg);
+        // Explicit EngineConfig / RoceConfig fields ALWAYS win over env fallbacks.
+        CHECK(eff.bind_ip == (cfg.bind_ip.empty() ? env_bind : cfg.bind_ip));
+        CHECK(eff.peer_ip == (cfg.peer_ip.empty() ? env_peer : cfg.peer_ip));
+        CHECK(eff.auth_token == (cfg.auth_token.empty() ? env_auth : cfg.auth_token));
+        RoceOptions opt{};
+        CHECK(validate_config(eff, opt).ok());
+    }
+
+    // Invalid env IP must be caught once resolved before validate_config.
+    e_bind.set("not-an-ipv4");
+    e_peer.unset();
+    e_auth.unset();
+    RoceConfig bad{};
+    bad.rank        = 0;
+    bad.world_size  = 2;
+    bad.master_addr = "127.0.0.1";
+    bad.master_port = 29500;
+    bad.loopback    = true;
+    RoceOptions opt{};
+    CHECK(!validate_config(resolve_roce_config(bad), opt).ok());
 }
 
 // =====================================================================================================================
@@ -383,6 +546,7 @@ int main(int argc, char** argv) {
     prop_fuzz_wire_exchange(cfg.seed);
     prop_fuzz_blake3_mac(cfg.seed);
     prop_fuzz_peer_ipv4(cfg.seed);
+    prop_fuzz_config_env_precedence(cfg.seed);
     std::printf("prop_roce_handshake: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail != 0 ? 1 : 0;
 }

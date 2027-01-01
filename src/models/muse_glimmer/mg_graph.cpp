@@ -167,6 +167,7 @@
 #include "mg_kv_state.hpp"
 #include "mg_r1_helpers.hpp"
 #include "mg_tree_spec.hpp"
+#include "mg_snap_offload.hpp"
 #include "mg_w12_helpers.hpp"
 #include "mg_weights.hpp"
 
@@ -198,6 +199,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <span>
 #include <string>
 #include <system_error>
@@ -791,9 +793,35 @@ struct MuseGlimmerEngine::Impl {
     std::unique_ptr<MgSwaRingPool>        rings;
     std::vector<std::unique_ptr<MgSlotState>> slots;
     std::vector<uint8_t>                  slot_busy;
-    std::unique_ptr<MgStateCodec>         codec;
-    armature::cache::RecurrentPrefixCache prefix_cache;
-    bool                                  prefix_cache_on = false;
+    std::unique_ptr<MgStateCodec>               codec;
+    armature::cache::RecurrentPrefixCache       prefix_cache;
+    bool                                        prefix_cache_on   = false;
+    bool                                        async_snap_on     = true;
+    uint32_t                                    prefix_min_tokens = kMgDefaultPrefixMinTokens;
+    CudaBuffer                                  snap_stage;  // reusable pinned/aligned D2H staging buffer
+    void*                                       snap_ev           = nullptr;  // cudaEvent_t (cudaEventDisableTiming)
+    std::shared_ptr<const std::vector<int32_t>> inflight_snap_ids;
+    MgSnapWorker                                snap_worker;  // declared after snap_stage/prefix_cache -> stops first
+
+    ~Impl() { snap_shutdown(); }
+
+    void snap_wait_idle() noexcept {
+        if (!async_snap_on) return;
+        snap_worker.wait_idle();
+        inflight_snap_ids.reset();
+    }
+
+    void snap_shutdown() noexcept {
+        snap_worker.stop();
+        inflight_snap_ids.reset();
+#if STATOR_HAS_CUDA
+        if (snap_ev != nullptr) {
+            (void)cudaEventDestroy(static_cast<cudaEvent_t>(snap_ev));
+            snap_ev = nullptr;
+        }
+#endif
+        snap_stage = CudaBuffer{};
+    }
 
     bool     tp = false;
     uint32_t W = 1, rank = 0;
@@ -2816,6 +2844,15 @@ struct MuseGlimmerEngine::Impl {
             metrics.prefix_cache_queries_tot += a.prompt_len;
         }
         const uint32_t max_match = std::min<uint32_t>(a.prompt_len - 1u, a.prefill_end);
+        // Only wait for an in-flight background snapshot when this prompt shares its exact prefix; disjoint
+        // arriving prompts pay 0 ms TTFT stall.
+        if (async_snap_on && snap_worker.busy() && inflight_snap_ids != nullptr &&
+            mg_prefix_overlaps_inflight(std::span<const int32_t>(a.toks.data(), a.prompt_len), max_match,
+                                        *inflight_snap_ids)) {
+            snap_worker.wait_idle();
+        }
+        if (async_snap_on && !snap_worker.busy()) inflight_snap_ids.reset();
+
         armature::cache::RecurrentPrefixMatch match;
         const Status lst =
             prefix_cache.lookup_longest(std::span<const int32_t>(a.toks.data(), a.prompt_len), max_match, &match);
@@ -2837,7 +2874,12 @@ struct MuseGlimmerEngine::Impl {
         }
 
         RecurrentStateSnapshot snap;
-        Status rst = cache::AlignedBuffer::allocate(L.total, &snap.payload);
+        Status rst = Status::Ok();
+        try {
+            rst = cache::AlignedBuffer::allocate(L.total, &snap.payload);
+        } catch (const std::bad_alloc&) {
+            rst = Status::Err(ErrorCode::OutOfMemory, "muse_glimmer prefix restore: std::bad_alloc");
+        }
         if (rst.ok()) {
             std::memcpy(snap.payload.ptr, match.payload.get(), static_cast<size_t>(L.total));
             MgStateCodec::describe_snapshot(L, M, &snap);
@@ -2885,12 +2927,58 @@ struct MuseGlimmerEngine::Impl {
         }
     }
 
+    // Ensures `snap_stage` holds at least `total_bytes` of pinned/aligned host memory, guarded by OomGuard and
+    // try/catch(bad_alloc) so an OOM condition skips caching cleanly instead of terminating the server.
+    // Precondition: `!snap_worker.busy()` (caller owns exclusive access to `snap_stage`).
+    bool ensure_snap_stage(uint64_t total_bytes) noexcept {
+        if (total_bytes == 0u || dev == nullptr) return false;
+        const uint64_t stage_delta = (snap_stage.size < total_bytes) ? total_bytes : 0u;
+        const uint64_t ram_copy    = (cfg.ram_cache_max_bytes >= total_bytes) ? total_bytes : 0u;
+        const uint64_t need_bytes  = stage_delta + ram_copy;
+        if (need_bytes > 0u) {
+            const Status ost = OomGuard::check_budget(need_bytes, OomGuard::recommended_os_reserve_bytes(),
+                                                      "muse_glimmer prefix snapshot");
+            if (!ost.ok()) {
+                snap_worker.note_error(ost);
+                return false;
+            }
+        }
+        if (snap_stage.size >= total_bytes && snap_stage.host_ptr != nullptr) return true;
+        snap_stage = CudaBuffer{};
+        try {
+            Status ast = dev->alloc_pinned_mapped(total_bytes, &snap_stage);
+            if (!ast.ok()) ast = dev->alloc_unwired_host(total_bytes, &snap_stage);
+            if (!ast.ok() || snap_stage.host_ptr == nullptr || snap_stage.size < total_bytes) {
+                snap_stage = CudaBuffer{};
+                snap_worker.note_error(
+                    ast.ok() ? Status::Err(ErrorCode::OutOfMemory, "muse_glimmer prefix snapshot: null staging buffer")
+                             : ast);
+                return false;
+            }
+            return true;
+        } catch (const std::bad_alloc&) {
+            snap_stage = CudaBuffer{};
+            snap_worker.note_error(Status::Err(ErrorCode::OutOfMemory, "muse_glimmer prefix snapshot: std::bad_alloc"));
+            return false;
+        }
+    }
+
     // Captures a prompt-boundary snapshot at `snap_len` tokens (after prefill has committed [0, snap_len)).
+    // Async offload (default ON; rollback STATOR_NO_MG_ASYNC_SNAP=1): stages D2H directly into the reusable pinned
+    // buffer on `*stream` (zero page faults, zero CPU sync before token 0), records `snap_ev`, and hands event wait
+    // + BLAKE3 / RAM / SSD `prefix_cache.put()` to `snap_worker`.
     void capture_prefix_snapshot(const Active& a, uint32_t snap_len) {
-        if (!prefix_cache_on || !codec || !a.allow_prefix_cache || snap_len == 0u || snap_len > a.prompt_len) return;
+        if (!mg_should_capture_prefix(prefix_cache_on, a.allow_prefix_cache, snap_len, a.cached_tokens,
+                                      prefix_min_tokens)) {
+            return;
+        }
+        if (!codec || snap_len > a.prompt_len || slots[a.slot]->cursor.seq_len < snap_len) return;
         const std::span<const int32_t> pfx(a.toks.data(), snap_len);
         if (prefix_cache.contains(pfx)) return;
-        if (slots[a.slot]->cursor.seq_len < snap_len) return;
+        if (async_snap_on && snap_worker.busy()) {
+            snap_worker.note_drop();  // never stall TTFT or concurrent prefills behind a busy background commit
+            return;
+        }
 
         const MgStateCodec::Layout L = MgStateCodec::compute_layout(mc, pt, snap_len);
         const uint64_t row_bytes = uint64_t(Hkvl) * head_dim * 2u;
@@ -2900,38 +2988,106 @@ struct MuseGlimmerEngine::Impl {
         if (df != nullptr && df_bytes == 0u && snap_len > 0u && df->slot_snapshot_bytes(snap_len) > 0u) return;
         const uint64_t df_aligned = align_up_snap(df_bytes);
         const uint64_t total_bytes = L.total + full_pages_aligned + df_aligned;
+        const bool     fits_ram = (cfg.ram_cache_max_bytes > 0u && total_bytes <= cfg.ram_cache_max_bytes);
+        const bool     fits_ssd = (!cfg.ssd_cache_dir.empty() && total_bytes <= cfg.ssd_cache_max_bytes);
+        if (!fits_ram && !fits_ssd) return;
+        if (!ensure_snap_stage(total_bytes)) return;
 
+        auto* const dst_base = static_cast<uint8_t*>(snap_stage.host_ptr);
         const SequenceKVState kv = make_seq_kv(a.slot, snap_len);
-        RecurrentStateSnapshot snap;
-        if (!codec->capture(kv, *stream, snap_len, &snap).ok()) return;
-        if (snap.payload.size != L.total || snap.payload.ptr == nullptr) return;
-
-        std::vector<uint8_t> buf(static_cast<size_t>(total_bytes), 0u);
-        std::memcpy(buf.data(), snap.payload.ptr, static_cast<size_t>(L.total));
-
-        if (full_pages_bytes > 0u) {
-            uint8_t* dst = buf.data() + L.total;
+        Status st = codec->stage_d2h_async(*stream, kv, snap_len, dst_base, L.total);
+        if (st.ok() && full_pages_bytes > 0u) {
+            uint8_t*       dst      = dst_base + L.total;
             const uint64_t slot_off = uint64_t(a.slot) * max_blocks * pt * row_bytes;
             const uint64_t copy_len = uint64_t(L.base) * row_bytes;
-            for (uint32_t f = 0u; f < mc.num_full_layers; ++f) {
-                for (uint32_t kvi = 0u; kvi < 2u; ++kvi) {
+            for (uint32_t f = 0u; f < mc.num_full_layers && st.ok(); ++f) {
+                for (uint32_t kvi = 0u; kvi < 2u && st.ok(); ++kvi) {
                     const uint64_t plane_off = (uint64_t(f) * 2u + kvi) * kv_plane_bytes;
-                    if (!stream->copy_d2h_async(dst, kv_pool.view(plane_off + slot_off, copy_len), copy_len).ok()) {
-                        return;
-                    }
+                    st = stream->copy_d2h_async(dst, kv_pool.view(plane_off + slot_off, copy_len), copy_len);
                     dst += copy_len;
                 }
             }
-            if (!stream->synchronize().ok()) return;
-        }
-        if (df_bytes > 0u) {
-            if (!df->export_slot_kv(*stream, a.slot, snap_len, buf.data() + L.total + full_pages_aligned, df_bytes).ok()) {
-                return;
+            if (st.ok() && full_pages_aligned > full_pages_bytes) {
+                std::memset(dst_base + L.total + full_pages_bytes, 0,
+                            static_cast<size_t>(full_pages_aligned - full_pages_bytes));
             }
         }
+        if (st.ok() && df_bytes > 0u) {
+            st = df->export_slot_kv_async(*stream, a.slot, snap_len, dst_base + L.total + full_pages_aligned, df_bytes);
+            if (st.ok() && df_aligned > df_bytes) {
+                std::memset(dst_base + L.total + full_pages_aligned + df_bytes, 0,
+                            static_cast<size_t>(df_aligned - df_bytes));
+            }
+        }
+        if (!st.ok()) {
+            snap_worker.note_error(st);
+            return;
+        }
+
         armature::cache::RecurrentEntryMeta meta{};
         meta.user_meta = {uint64_t(snap_len), L.total, full_pages_bytes, df_bytes};
-        (void)prefix_cache.put(pfx, buf, meta, /*pinned=*/false);
+
+        if (async_snap_on) {
+#if STATOR_HAS_CUDA
+            if (snap_ev != nullptr) {
+                const cudaError_t er = cudaEventRecord(static_cast<cudaEvent_t>(snap_ev),
+                                                       static_cast<cudaStream_t>(stream->raw_stream()));
+                if (er != cudaSuccess) {
+                    snap_worker.note_error(
+                        Status::Err(ErrorCode::BackendError,
+                                    std::string("muse_glimmer prefix snapshot: cudaEventRecord: ") +
+                                        cudaGetErrorString(er)));
+                    return;
+                }
+            } else {
+                if (!stream->synchronize().ok()) return;
+            }
+#endif
+            std::shared_ptr<std::vector<int32_t>> pfx_ids;
+            try {
+                pfx_ids = std::make_shared<std::vector<int32_t>>(a.toks.begin(), a.toks.begin() + snap_len);
+            } catch (const std::bad_alloc&) {
+                snap_worker.note_error(
+                    Status::Err(ErrorCode::OutOfMemory, "muse_glimmer prefix snapshot: prefix copy bad_alloc"));
+                return;
+            }
+            inflight_snap_ids = pfx_ids;
+            const bool queued = snap_worker.try_submit([this, pfx_ids, total_bytes, meta]() -> Status {
+#if STATOR_HAS_CUDA
+                if (snap_ev != nullptr) {
+                    const cudaError_t er = cudaEventSynchronize(static_cast<cudaEvent_t>(snap_ev));
+                    if (er != cudaSuccess) {
+                        return Status::Err(ErrorCode::BackendError,
+                                           std::string("muse_glimmer prefix snapshot: cudaEventSynchronize: ") +
+                                               cudaGetErrorString(er));
+                    }
+                }
+#endif
+                try {
+                    return prefix_cache.put(
+                        std::span<const int32_t>(pfx_ids->data(), pfx_ids->size()),
+                        std::span<const uint8_t>(static_cast<const uint8_t*>(snap_stage.host_ptr),
+                                                 static_cast<size_t>(total_bytes)),
+                        meta, /*pinned=*/false);
+                } catch (const std::bad_alloc&) {
+                    return Status::Err(ErrorCode::OutOfMemory, "muse_glimmer prefix cache put: std::bad_alloc");
+                }
+            });
+            if (!queued) {
+                inflight_snap_ids.reset();
+                snap_worker.note_drop();
+            }
+            return;
+        }
+
+        // Synchronous rollback path (STATOR_NO_MG_ASYNC_SNAP=1).
+        if (!stream->synchronize().ok()) return;
+        try {
+            (void)prefix_cache.put(
+                pfx, std::span<const uint8_t>(dst_base, static_cast<size_t>(total_bytes)), meta, /*pinned=*/false);
+        } catch (const std::bad_alloc&) {
+            snap_worker.note_error(Status::Err(ErrorCode::OutOfMemory, "muse_glimmer prefix cache put: std::bad_alloc"));
+        }
     }
 
     // =================================================================================================================
@@ -3276,6 +3432,10 @@ struct MuseGlimmerEngine::Impl {
         a.toks = a.req.prompt_tokens;
         a.toks.reserve(size_t(a.prompt_len) + std::min<uint32_t>(a.req.sampling.max_tokens, cfg.max_model_len) + 1u);
         a.prefill_first_tok = w12_prefill_first_tok;
+        if (mg_should_split_first_tok_for_cache(a.prefill_first_tok, prefix_cache_on, a.allow_prefix_cache,
+                                                a.prompt_len, prefix_min_tokens)) {
+            a.prefill_first_tok = false;
+        }
         a.prefill_end = a.prefill_first_tok ? a.prompt_len : (a.prompt_len - 1u);
         a.prefill_done = 0;
         a.cached_tokens = 0;
@@ -4065,6 +4225,14 @@ struct MuseGlimmerEngine::Impl {
     Status logprobs_body(const std::vector<int32_t>& ids, uint32_t top_k, PromptLogprobsResult* out) {
         const uint32_t P = static_cast<uint32_t>(ids.size());
         if (P == 0u) return Status::Err(ErrorCode::InvalidArgument, "muse_glimmer: empty prompt");
+        if (P > cfg.max_model_len) {
+            return Status::Err(ErrorCode::ContextOverflow, "muse_glimmer: prompt exceeds max_model_len");
+        }
+        for (int32_t t : ids) {
+            if (t < 0 || static_cast<uint32_t>(t) >= V) {
+                return Status::Err(ErrorCode::InvalidArgument, "muse_glimmer: token id out of range");
+            }
+        }
         uint32_t slot = 0;
         MGE_TRY(acquire_slot(&slot));
         if (out != nullptr) {
@@ -5199,6 +5367,7 @@ MuseGlimmerEngine::MuseGlimmerEngine() : impl_(std::make_unique<Impl>()) {}
 
 MuseGlimmerEngine::~MuseGlimmerEngine() {
     stop();
+    if (impl_) impl_->snap_shutdown();
     if (impl_) impl_->tp_shutdown();
     if (impl_ && impl_->stream) {
         (void)impl_->stream->synchronize();
@@ -5346,6 +5515,9 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
         rc.master_port = I.cfg.tp_master_port;
         rc.hca_list = I.cfg.tp_hca_list;
         rc.loopback = I.cfg.tp_loopback;
+        rc.bind_ip = I.cfg.roce_bind_ip;
+        rc.peer_ip = I.cfg.roce_peer_ip;
+        rc.auth_token = I.cfg.roce_auth_token;
         MGE_TRY(CollectiveBackend::create_roce(rc, &I.comm));
         if (I.comm == nullptr || I.comm->world_size() != static_cast<int>(I.W) ||
             I.comm->rank() != static_cast<int>(I.rank)) {
@@ -5613,15 +5785,28 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
                                               I.df->config().num_kv_heads, I.df->config().head_dim, I.df_T};
                 fh.update(df_words, sizeof(df_words));
             }
+            I.prefix_min_tokens = mg_parse_prefix_min_tokens(std::getenv(kMgPrefixMinTokensEnv));
+            I.async_snap_on     = !env_flag(kMgNoAsyncSnapEnv);
             armature::cache::RecurrentPrefixCacheConfig rcfg{};
             rcfg.ram_max_bytes       = I.cfg.ram_cache_max_bytes;
             rcfg.ssd_dir             = I.cfg.ssd_cache_dir;
             rcfg.ssd_max_bytes       = I.cfg.ssd_cache_dir.empty() ? 0u : I.cfg.ssd_cache_max_bytes;
             rcfg.max_pinned_fraction = 0.50;
+            rcfg.min_unpinned_tokens = I.prefix_min_tokens;
             rcfg.family              = "muse_glimmer";
             rcfg.build_fp            = fh.finalize();
             MGE_TRY(I.prefix_cache.open(rcfg));
             I.prefix_cache_on = I.prefix_cache.is_open();
+#if STATOR_HAS_CUDA
+            if (I.prefix_cache_on && I.async_snap_on) {
+                cudaEvent_t ev = nullptr;
+                if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess) {
+                    I.snap_ev = ev;
+                } else {
+                    I.async_snap_on = false;
+                }
+            }
+#endif
         }
     }
     I.status.resize(nslots);
@@ -5714,6 +5899,10 @@ void MuseGlimmerEngine::stop() {
     }
     I.queue_cv.notify_all();
     if (I.worker.joinable()) I.worker.join();
+    {
+        std::lock_guard<std::mutex> ex(I.exec_mu);
+        I.snap_wait_idle();
+    }
     I.tp_shutdown();
     I.running.store(false);
 }
@@ -5831,6 +6020,18 @@ Status MuseGlimmerEngine::debug_generate(const std::vector<int32_t>& prompt, con
     if (out == nullptr || prompt.empty()) return Status::Err(ErrorCode::InvalidArgument, "muse_glimmer debug: bad args");
     Impl& I = *impl_;
     if (I.tp_follower()) return Status::Err(ErrorCode::Unsupported, "muse_glimmer tp: debug_generate runs on rank 0");
+    // Validate length, verify_rows, and vocab bounds BEFORE any TP=2 RoCE broadcast so rank 0 never desyncs rank 1.
+    if (uint64_t(prompt.size()) + uint64_t(opts.new_tokens) + 1u > I.cfg.max_model_len) {
+        return Status::Err(ErrorCode::InvalidArgument, "muse_glimmer debug: bad prompt length");
+    }
+    if (opts.verify_rows > kRows) {
+        return Status::Err(ErrorCode::InvalidArgument, "muse_glimmer debug: verify_rows > 16");
+    }
+    for (int32_t t : prompt) {
+        if (t < 0 || static_cast<uint32_t>(t) >= I.V) {
+            return Status::Err(ErrorCode::InvalidArgument, "muse_glimmer debug: token id out of range");
+        }
+    }
     std::lock_guard<std::mutex> ex(I.exec_mu);
     if (I.tp_leader()) {
         std::vector<uint8_t> payload(sizeof(MgDebugOptions) + prompt.size() * 4u);

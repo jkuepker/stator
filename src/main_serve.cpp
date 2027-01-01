@@ -21,6 +21,7 @@
 #include "stator/kv_cache.hpp"
 #include "stator/model_registry.hpp"
 #include "stator/tokenizer.hpp"
+#include "server/cli_parse.hpp"
 #include "server/server_internal.hpp"
 
 #include <fmt/format.h>
@@ -113,80 +114,19 @@ void print_usage(const char* argv0) {
         "  --tp-port <port>            Rendezvous TCP port (default: 29500; must match a port given in --tp-master)\n"
         "  --tp-hcas <csv>             RoCE HCA list (default: rocep1s0f0,roceP2p1s0f0)\n"
         "  --tp-loopback               In-process loopback transport (single-box testing)\n"
+        "  --roce-bind-ip <ipv4>       Rank-0 RoCE control bind IPv4 (fallback: STATOR_ROCE_BIND_IP)\n"
+        "  --roce-peer-ip <ipv4>       Rank-0 expected peer IPv4 (fallback: STATOR_ROCE_PEER_IP)\n"
+        "  --roce-auth-key-env <VAR>   Env var holding RoCE BLAKE3 shared secret (fallback: STATOR_ROCE_AUTH_KEY)\n"
         "  -h, --help                  Show this help message\n",
         argv0);
 }
 
-bool parse_u32(std::string_view sv, uint32_t* out) {
-    try {
-        unsigned long v = std::stoul(std::string(sv));
-        if (v > UINT32_MAX) return false;
-        *out = static_cast<uint32_t>(v);
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-
-bool parse_u64(std::string_view sv, uint64_t* out) {
-    try {
-        *out = std::stoull(std::string(sv));
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-
-// Strict TCP port: 1..65535, decimal digits only.
-bool parse_port(std::string_view sv, uint16_t* out) {
-    if (sv.empty() || sv.size() > 5) return false;
-    uint32_t v = 0;
-    for (const char ch : sv) {
-        if (ch < '0' || ch > '9') return false;
-        v = v * 10u + static_cast<uint32_t>(ch - '0');
-    }
-    if (v == 0u || v > 65535u) return false;
-    *out = static_cast<uint16_t>(v);
-    return true;
-}
-
-// `host`, `host:port`, `[v6]` or `[v6]:port` (a bare IPv6 address with several ':' is taken as a host only).
-bool split_host_port(std::string_view v, std::string* host, uint16_t* port, bool* has_port) {
-    *has_port = false;
-    std::string_view h = v;
-    std::string_view p;
-    if (!v.empty() && v.front() == '[') {
-        const size_t close = v.find(']');
-        if (close == std::string_view::npos) return false;
-        h = v.substr(1, close - 1);
-        const std::string_view rest = v.substr(close + 1);
-        if (!rest.empty()) {
-            if (rest.front() != ':') return false;
-            p = rest.substr(1);
-            if (p.empty()) return false;
-        }
-    } else if (const size_t c = v.find(':'); c != std::string_view::npos && v.find(':', c + 1) == std::string_view::npos) {
-        h = v.substr(0, c);
-        p = v.substr(c + 1);
-        if (p.empty()) return false;
-    }
-    if (h.empty()) return false;
-    if (!p.empty()) {
-        if (!parse_port(p, port)) return false;
-        *has_port = true;
-    }
-    *host = std::string(h);
-    return true;
-}
-
-bool parse_f32(std::string_view sv, float* out) {
-    try {
-        *out = std::stof(std::string(sv));
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
+using stator::cli::parse_gib_bytes;
+using stator::cli::parse_port;
+using stator::cli::parse_spec_cut;
+using stator::cli::parse_u32;
+using stator::cli::parse_u64;
+using stator::cli::split_host_port;
 
 // Flags whose value must NOT be overwritten by ModelBackend defaults.
 struct ExplicitFlags {
@@ -527,17 +467,14 @@ int main(int argc, char** argv) {
         } else if (flag == "--spec-cut") {
             if (!next_val(i, flag, eq_val, &val)) return 2;
             launch_meta.spec_cut = val;
-            if (val == "adaptive") {
-                engine_cfg.spec.adaptive_cut = true;
-            } else {
-                float c = 0.5f;
-                if (!parse_f32(val, &c) || c < 0.0f || c > 1.0f) {
-                    fmt::print(stderr, "Error: invalid --spec-cut: {}\n", val);
-                    return 2;
-                }
-                engine_cfg.spec.adaptive_cut = false;
-                engine_cfg.spec.fixed_cut = c;
+            bool  adaptive = true;
+            float c        = 0.5f;
+            if (!parse_spec_cut(val, &adaptive, &c)) {
+                fmt::print(stderr, "Error: invalid --spec-cut (expected adaptive or finite float in [0, 1]): {}\n", val);
+                return 2;
             }
+            engine_cfg.spec.adaptive_cut = adaptive;
+            if (!adaptive) engine_cfg.spec.fixed_cut = c;
         } else if (flag == "--kv-dtype") {
             if (!next_val(i, flag, eq_val, &val)) return 2;
             explicit_flags.kv_dtype = true;
@@ -561,27 +498,27 @@ int main(int argc, char** argv) {
             if (!next_val(i, flag, eq_val, &engine_cfg.ssd_cache_dir)) return 2;
             launch_meta.ssd_cache_dir = engine_cfg.ssd_cache_dir;
         } else if (flag == "--ssd-cache-gb") {
-            uint64_t gb = 0;
-            if (!next_val(i, flag, eq_val, &val) || !parse_u64(val, &gb)) {
+            uint64_t bytes = 0;
+            if (!next_val(i, flag, eq_val, &val) || !parse_gib_bytes(val, &bytes)) {
                 fmt::print(stderr, "Error: invalid --ssd-cache-gb: {}\n", val);
                 return 2;
             }
-            engine_cfg.ssd_cache_max_bytes = gb * 1024ULL * 1024ULL * 1024ULL;
+            engine_cfg.ssd_cache_max_bytes = bytes;
         } else if (flag == "--ram-cache-gb") {
-            uint64_t gb = 0;
-            if (!next_val(i, flag, eq_val, &val) || !parse_u64(val, &gb)) {
+            uint64_t bytes = 0;
+            if (!next_val(i, flag, eq_val, &val) || !parse_gib_bytes(val, &bytes)) {
                 fmt::print(stderr, "Error: invalid --ram-cache-gb: {}\n", val);
                 return 2;
             }
-            engine_cfg.ram_cache_max_bytes = gb * 1024ULL * 1024ULL * 1024ULL;
+            engine_cfg.ram_cache_max_bytes = bytes;
             explicit_flags.ram_cache_gb = true;
         } else if (flag == "--kv-budget-gb") {
-            uint64_t gb = 0;
-            if (!next_val(i, flag, eq_val, &val) || !parse_u64(val, &gb)) {
+            uint64_t bytes = 0;
+            if (!next_val(i, flag, eq_val, &val) || !parse_gib_bytes(val, &bytes)) {
                 fmt::print(stderr, "Error: invalid --kv-budget-gb: {}\n", val);
                 return 2;
             }
-            engine_cfg.kv_budget_bytes = gb * 1024ULL * 1024ULL * 1024ULL;
+            engine_cfg.kv_budget_bytes = bytes;
             explicit_flags.kv_budget_gb = true;
         } else if (flag == "--max-model-len") {
             if (!next_val(i, flag, eq_val, &val) || !parse_u32(val, &engine_cfg.max_model_len)) {
@@ -682,6 +619,27 @@ int main(int argc, char** argv) {
             engine_cfg.tp_hca_list = val;
         } else if (flag == "--tp-loopback") {
             engine_cfg.tp_loopback = true;
+        } else if (flag == "--roce-bind-ip") {
+            if (!next_val(i, flag, eq_val, &engine_cfg.roce_bind_ip) || engine_cfg.roce_bind_ip.empty()) {
+                fmt::print(stderr, "Error: --roce-bind-ip requires a non-empty IPv4 address\n");
+                return 2;
+            }
+        } else if (flag == "--roce-peer-ip") {
+            if (!next_val(i, flag, eq_val, &engine_cfg.roce_peer_ip) || engine_cfg.roce_peer_ip.empty()) {
+                fmt::print(stderr, "Error: --roce-peer-ip requires a non-empty IPv4 address\n");
+                return 2;
+            }
+        } else if (flag == "--roce-auth-key-env") {
+            if (!next_val(i, flag, eq_val, &val) || val.empty()) {
+                fmt::print(stderr, "Error: --roce-auth-key-env requires an environment variable name\n");
+                return 2;
+            }
+            const char* secret = std::getenv(val.c_str());
+            if (secret == nullptr || secret[0] == '\0') {
+                fmt::print(stderr, "Error: --roce-auth-key-env '{}': environment variable is unset or empty\n", val);
+                return 2;
+            }
+            engine_cfg.roce_auth_token = secret;
         } else {
             fmt::print(stderr, "Error: unknown argument: {}\n", arg);
             print_usage(argv[0]);

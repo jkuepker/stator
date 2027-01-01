@@ -2310,8 +2310,8 @@ uint64_t MgDFlashDrafter::slot_snapshot_bytes(uint32_t prompt_len) const noexcep
     return uint64_t(m.cfg.num_layers) * 2u * uint64_t(w) * uint64_t(m.KVl) * 2u;
 }
 
-Status MgDFlashDrafter::export_slot_kv(CudaStream& stream, uint32_t slot, uint32_t prompt_len, void* dst,
-                                       uint64_t dst_bytes) const {
+Status MgDFlashDrafter::export_slot_kv_async(CudaStream& stream, uint32_t slot, uint32_t prompt_len, void* dst,
+                                             uint64_t dst_bytes) const {
     const Impl& m = *impl_;
     if (slot >= m.slots.size()) return bad("export_slot_kv: slot out of range");
     const uint32_t first_pos = mg_df_detail::window_lo(prompt_len, m.cfg.sliding_window);
@@ -2340,6 +2340,12 @@ Status MgDFlashDrafter::export_slot_kv(CudaStream& stream, uint32_t slot, uint32
             q += uint64_t(w) * rb;
         }
     }
+    return Status::Ok();
+}
+
+Status MgDFlashDrafter::export_slot_kv(CudaStream& stream, uint32_t slot, uint32_t prompt_len, void* dst,
+                                       uint64_t dst_bytes) const {
+    MDF_TRY(export_slot_kv_async(stream, slot, prompt_len, dst, dst_bytes));
     return stream.synchronize();
 }
 

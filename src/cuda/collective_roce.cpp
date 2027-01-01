@@ -403,6 +403,18 @@ std::string resolve_auth_key(std::string_view cfg_token) {
     return (env != nullptr && env[0] != '\0') ? std::string(env) : std::string();
 }
 
+RoceConfig resolve_roce_config(const RoceConfig& cfg) {
+    RoceConfig out = cfg;
+    if (out.bind_ip.empty()) {
+        if (const char* e = std::getenv("STATOR_ROCE_BIND_IP"); e != nullptr && e[0] != '\0') out.bind_ip = e;
+    }
+    if (out.peer_ip.empty()) {
+        if (const char* e = std::getenv("STATOR_ROCE_PEER_IP"); e != nullptr && e[0] != '\0') out.peer_ip = e;
+    }
+    out.auth_token = resolve_auth_key(out.auth_token);
+    return out;
+}
+
 Hash256 compute_roce_auth_mac(std::string_view key, int sender_rank, int receiver_rank,
                               const uint8_t sender_nonce[32], const uint8_t receiver_nonce[32]) noexcept {
     // RFC 2104 HMAC-BLAKE3-256 over a 64-byte block with explicit domain separation.
@@ -540,16 +552,24 @@ int gid_score(const uint8_t raw[16], bool is_rocev2) noexcept {
 // =====================================================================================================================
 TcpControl::~TcpControl() { close(); }
 
-void TcpControl::close() noexcept {
+void TcpControl::close_peer_fd() noexcept {
     if (fd_ >= 0) {
         (void)::shutdown(fd_, SHUT_RDWR);
         (void)::close(fd_);
         fd_ = -1;
     }
+}
+
+void TcpControl::close_listener() noexcept {
     if (listen_fd_ >= 0) {
         (void)::close(listen_fd_);
         listen_fd_ = -1;
     }
+}
+
+void TcpControl::close() noexcept {
+    close_peer_fd();
+    close_listener();
 }
 
 bool TcpControl::peer_signaled() const noexcept {
@@ -639,6 +659,7 @@ Status TcpControl::listen_on(uint16_t port, uint16_t* bound_port, const std::str
 Status TcpControl::accept_peer(uint32_t timeout_ms, const std::string& expected_peer_ip) {
     std::lock_guard<std::mutex> lk(mu_);
     if (listen_fd_ < 0) return Status::Err(ErrorCode::InvalidArgument, "TcpControl: accept without listen");
+    if (fd_ >= 0) return Status::Err(ErrorCode::InvalidArgument, "TcpControl: peer already connected");
     if (!expected_peer_ip.empty() && !parse_ipv4_host_order(expected_peer_ip, nullptr)) {
         return Status::Err(ErrorCode::InvalidArgument,
                            "TcpControl: invalid expected peer_ip '" + expected_peer_ip + "'");
@@ -685,8 +706,7 @@ Status TcpControl::accept_peer(uint32_t timeout_ms, const std::string& expected_
         }
         configure_stream_socket(fd);
         fd_ = fd;
-        (void)::close(listen_fd_);
-        listen_fd_ = -1;
+        // Keep listen_fd_ open: rendezvous() closes it ONLY after HELLO + BLAKE3 auth succeed.
         return Status::Ok();
     }
 }
@@ -733,55 +753,159 @@ Status TcpControl::connect_peer(const std::string& host, uint16_t port, uint32_t
     }
 }
 
-Status TcpControl::rendezvous(int rank, const std::string& host, uint16_t port, uint32_t timeout_ms,
-                              const std::string& bind_ip, const std::string& expected_peer_ip,
-                              const std::string& auth_key) {
-    if (rank != 0 && rank != 1) return Status::Err(ErrorCode::InvalidArgument, "TcpControl: rank must be 0 or 1");
-    Status st = (rank == 0) ? listen_on(port, nullptr, bind_ip) : connect_peer(host, port, timeout_ms);
-    if (st.ok() && rank == 0) st = accept_peer(timeout_ms, expected_peer_ip);
-    if (!st.ok()) {
+namespace {
+
+uint32_t remaining_total_ms(Clock::time_point deadline) noexcept {
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+    if (left <= 0) return 0u;
+    return left > static_cast<long long>(UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(left);
+}
+
+void set_socket_io_timeout(int fd, uint32_t timeout_ms) noexcept {
+    if (fd < 0) return;
+    timeval tv{};
+    tv.tv_sec  = static_cast<decltype(tv.tv_sec)>(timeout_ms / 1000u);
+    tv.tv_usec = static_cast<decltype(tv.tv_usec)>((timeout_ms % 1000u) * 1000u);
+    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
+} // namespace
+
+Status TcpControl::handshake_peer(int rank, const std::string& auth_key, uint32_t handshake_timeout_ms) {
+    const auto peer_deadline = Clock::now() + std::chrono::milliseconds(handshake_timeout_ms);
+    {
         std::lock_guard<std::mutex> lk(mu_);
-        close();
-        return st;
+        set_socket_io_timeout(fd_, handshake_timeout_ms);
     }
-    const uint32_t mine[2] = {kProtoVersion, static_cast<uint32_t>(rank)};
+    auto step_tmo = [&]() noexcept -> uint32_t { return std::max<uint32_t>(1u, remaining_total_ms(peer_deadline)); };
+
+    const uint32_t mine[2]   = {kProtoVersion, static_cast<uint32_t>(rank)};
     uint32_t       theirs[2] = {0, 0};
-    st = sendrecv(kTagHello, kProtoVersion, mine, sizeof(mine), theirs, sizeof(theirs), timeout_ms);
+    Status         st        = sendrecv(kTagHello, kProtoVersion, mine, sizeof(mine), theirs, sizeof(theirs), step_tmo());
     if (!st.ok()) return st;
     if (theirs[0] != kProtoVersion || theirs[1] != static_cast<uint32_t>(1 - rank)) {
         std::lock_guard<std::mutex> lk(mu_);
-        close();
+        close_peer_fd();
         return Status::Err(ErrorCode::InvalidArgument,
                            "TcpControl: peer announced rank " + std::to_string(theirs[1]) + " (expected " +
                                std::to_string(1 - rank) + ")");
     }
     if (!auth_key.empty()) {
+        if (remaining_total_ms(peer_deadline) == 0u) {
+            std::lock_guard<std::mutex> lk(mu_);
+            close_peer_fd();
+            return Status::Err(ErrorCode::IoError, "TcpControl: peer handshake timed out before auth nonce");
+        }
         uint8_t my_nonce[32]{};
         uint8_t peer_nonce[32]{};
         if (!fill_auth_nonce(my_nonce)) {
             std::lock_guard<std::mutex> lk(mu_);
-            close();
+            close_peer_fd();
             return Status::Err(ErrorCode::IoError, "TcpControl: failed to generate challenge nonce");
         }
-        st = sendrecv(kTagAuthNonce, 0, my_nonce, sizeof(my_nonce), peer_nonce, sizeof(peer_nonce), timeout_ms);
+        st = sendrecv(kTagAuthNonce, 0, my_nonce, sizeof(my_nonce), peer_nonce, sizeof(peer_nonce), step_tmo());
         if (!st.ok()) return st;
         if (nonce_is_all_zero(peer_nonce) || std::memcmp(my_nonce, peer_nonce, sizeof(my_nonce)) == 0) {
             std::lock_guard<std::mutex> lk(mu_);
-            close();
+            close_peer_fd();
             return Status::Err(ErrorCode::InvalidArgument, "TcpControl: invalid or reflected peer challenge nonce");
+        }
+        if (remaining_total_ms(peer_deadline) == 0u) {
+            std::lock_guard<std::mutex> lk(mu_);
+            close_peer_fd();
+            return Status::Err(ErrorCode::IoError, "TcpControl: peer handshake timed out before auth MAC");
         }
         const Hash256 my_mac   = compute_roce_auth_mac(auth_key, rank, 1 - rank, my_nonce, peer_nonce);
         const Hash256 want_mac = compute_roce_auth_mac(auth_key, 1 - rank, rank, peer_nonce, my_nonce);
         Hash256       peer_mac{};
-        st = sendrecv(kTagAuthMac, 0, my_mac.data(), my_mac.size(), peer_mac.data(), peer_mac.size(), timeout_ms);
+        st = sendrecv(kTagAuthMac, 0, my_mac.data(), my_mac.size(), peer_mac.data(), peer_mac.size(), step_tmo());
         if (!st.ok()) return st;
         if (!constant_time_hash_eq(peer_mac, want_mac)) {
             std::lock_guard<std::mutex> lk(mu_);
-            close();
+            close_peer_fd();
             return Status::Err(ErrorCode::InvalidArgument, "TcpControl: RoCE peer authentication failed");
         }
     }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        set_socket_io_timeout(fd_, 0u);  // restore default blocking/poll-controlled timeout for post-auth ops
+    }
     return Status::Ok();
+}
+
+Status TcpControl::rendezvous(int rank, const std::string& host, uint16_t port, uint32_t timeout_ms,
+                              const std::string& bind_ip, const std::string& expected_peer_ip,
+                              const std::string& auth_key, uint32_t per_peer_handshake_ms) {
+    if (rank != 0 && rank != 1) return Status::Err(ErrorCode::InvalidArgument, "TcpControl: rank must be 0 or 1");
+    const auto overall_deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+    const uint32_t hs_cap       = per_peer_handshake_ms == 0u ? kRoceDefaultHandshakeTimeoutMs : per_peer_handshake_ms;
+
+    if (rank == 1) {
+        Status st = connect_peer(host, port, timeout_ms);
+        if (!st.ok()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            close();
+            return st;
+        }
+        const uint32_t rem = remaining_total_ms(overall_deadline);
+        st = handshake_peer(rank, auth_key, std::max<uint32_t>(1u, rem));
+        if (!st.ok()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            close();
+        }
+        return st;
+    }
+
+    // Rank 0: bind & listen, then accept and authenticate peers in a loop. Keep listen_fd_ open across any failed
+    // handshake / bad MAC / rogue EOF / slowloris peer; close listen_fd_ ONLY after handshake + auth succeed!
+    Status st = listen_on(port, nullptr, bind_ip);
+    if (!st.ok()) {
+        std::lock_guard<std::mutex> lk(mu_);
+        close();
+        return st;
+    }
+    Status last_err = Status::Ok();
+    for (;;) {
+        const uint32_t rem_accept = remaining_total_ms(overall_deadline);
+        if (rem_accept == 0u) break;
+        st = accept_peer(rem_accept, expected_peer_ip);
+        if (!st.ok()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            close();
+            return !last_err.ok() ? last_err : st;
+        }
+        const uint32_t rem_hs = remaining_total_ms(overall_deadline);
+        if (rem_hs == 0u) {
+            std::lock_guard<std::mutex> lk(mu_);
+            close();
+            return !last_err.ok()
+                       ? last_err
+                       : Status::Err(ErrorCode::IoError, "TcpControl: timed out waiting for rank 1 handshake");
+        }
+        const uint32_t hs_ms = std::min<uint32_t>(rem_hs, hs_cap);
+        const Status   hs    = handshake_peer(rank, auth_key, hs_ms);
+        if (hs.ok()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            close_listener();
+            return Status::Ok();
+        }
+        std::fprintf(stderr,
+                     "[stator] TcpControl: rejecting peer after failed handshake/auth (%s); keeping listener open\n",
+                     hs.message.c_str());
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            close_peer_fd();
+        }
+        last_err = hs;
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        close();
+    }
+    return !last_err.ok()
+               ? last_err
+               : Status::Err(ErrorCode::IoError, "TcpControl: timed out waiting for authenticated rank 1");
 }
 
 // Caller holds mu_. Progresses send and receive together, so two large symmetric payloads never deadlock.
@@ -936,7 +1060,7 @@ Status TcpControl::sendrecv(uint32_t tag, uint64_t aux, const void* send_buf, ui
     std::lock_guard<std::mutex> lk(mu_);
     if (send_bytes <= kSmallFrameBytes && recv_bytes <= kSmallFrameBytes) {
         const Status st = sendrecv_small(tag, aux, send_buf, send_bytes, recv_buf, recv_bytes, timeout_ms);
-        if (!st.ok()) close();
+        if (!st.ok()) close_peer_fd();
         return st;
     }
     FrameHeader mine{kFrameMagic, tag, aux, send_bytes};
@@ -944,17 +1068,17 @@ Status TcpControl::sendrecv(uint32_t tag, uint64_t aux, const void* send_buf, ui
     Status st = duplex(reinterpret_cast<const uint8_t*>(&mine), sizeof(mine), reinterpret_cast<uint8_t*>(&theirs),
                        sizeof(theirs), timeout_ms);
     if (!st.ok()) {
-        close();
+        close_peer_fd();
         return st;
     }
     st = check_peer_header(theirs, tag, aux, recv_bytes);
     if (!st.ok()) {
-        close();
+        close_peer_fd();
         return st;
     }
     st = duplex(static_cast<const uint8_t*>(send_buf), send_bytes, static_cast<uint8_t*>(recv_buf), recv_bytes,
                 timeout_ms);
-    if (!st.ok()) close();
+    if (!st.ok()) close_peer_fd();
     return st;
 }
 
@@ -2097,16 +2221,7 @@ void RoceCollective::Impl::proxy_main() {
 #if defined(STATOR_HAS_IBVERBS)
 Status RoceCollective::Impl::ib_connect() {
     const uint32_t tmo = opt.connect_timeout_ms;
-    std::string bind_ip = cfg.bind_ip;
-    if (bind_ip.empty()) {
-        if (const char* e = std::getenv("STATOR_ROCE_BIND_IP"); e != nullptr && e[0] != '\0') bind_ip = e;
-    }
-    std::string peer_ip = cfg.peer_ip;
-    if (peer_ip.empty()) {
-        if (const char* e = std::getenv("STATOR_ROCE_PEER_IP"); e != nullptr && e[0] != '\0') peer_ip = e;
-    }
-    const std::string auth_key = roce::resolve_auth_key(cfg.auth_token);
-    Status st = tcp.rendezvous(rank, cfg.master_addr, cfg.master_port, tmo, bind_ip, peer_ip, auth_key);
+    Status st = tcp.rendezvous(rank, cfg.master_addr, cfg.master_port, tmo, cfg.bind_ip, cfg.peer_ip, cfg.auth_token);
     if (!st.ok()) return st;
     uint64_t peer_slot = 0;
     st = tcp.sendrecv(kTagConfig, 0, &slot_bytes, sizeof(slot_bytes), &peer_slot, sizeof(peer_slot), tmo);
@@ -2574,12 +2689,13 @@ void RoceCollective::Impl::ib_drain_sends(std::chrono::milliseconds budget) {
 RoceCollective::RoceCollective(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 RoceCollective::~RoceCollective() = default;
 
-Status RoceCollective::create(const RoceConfig& cfg, const roce::RoceOptions& opt,
+Status RoceCollective::create(const RoceConfig& cfg_in, const roce::RoceOptions& opt,
                               std::unique_ptr<RoceCollective>* out) {
     if (out == nullptr) return Status::Err(ErrorCode::InvalidArgument, "RoceCollective::create: null out");
     if (!roce::roce_v23_enabled()) {
         return Status::Err(ErrorCode::Unsupported, "RoceCollective disabled by STATOR_NO_V23_ROCE=1");
     }
+    const RoceConfig cfg = roce::resolve_roce_config(cfg_in);
     Status st = roce::validate_config(cfg, opt);
     if (!st.ok()) return st;
 #if !defined(STATOR_HAS_IBVERBS)

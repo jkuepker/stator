@@ -1590,6 +1590,33 @@ void test_gpu(const std::string& path, const MgConfig& c, const RefModel& ref) {
                         const std::vector<int32_t> tail = make_prompt(16u, 919u, V);
                         p316.insert(p316.end(), tail.begin(), tail.end());
 
+                        // 0. Default min_unpinned_tokens == 512 skips unpinned 299-token snapshots cleanly.
+                        {
+                            EngineConfig dc        = engine_cfg(path, false, true);
+                            dc.max_model_len       = 1024;
+                            dc.prefill_chunk       = 512;
+                            dc.max_num_seqs        = 1;
+                            dc.enable_prefix_cache = true;
+                            dc.ram_cache_max_bytes = 256ULL << 20;
+                            std::unique_ptr<MuseGlimmerEngine> e_def;
+                            CHECK_OK(open_engine(dc, &e_def));
+                            if (e_def) {
+                                CHECK(e_def->report().prefix_cache_on);
+                                CHECK_OK(e_def->start());
+                                std::vector<std::vector<int32_t>> o1, o2;
+                                std::vector<RequestMetrics>       m1, m2;
+                                std::vector<double>               f0, w0;
+                                CHECK(run_serve_batch(*e_def, {p300}, 8u, &o1, &m1, &f0, &w0));
+                                CHECK(run_serve_batch(*e_def, {p300}, 8u, &o2, &m2, &f0, &w0));
+                                CHECK(m1.size() == 1u && m1[0].cached_tokens == 0u);
+                                CHECK(m2.size() == 1u && m2[0].cached_tokens == 0u);
+                                e_def->stop();
+                            }
+                        }
+
+                        // Lower min_unpinned_tokens to 64 so the 299-token fixture tests full RAM+SSD+async offload.
+                        W12ScopedEnv e_min_tok("STATOR_MG_PREFIX_MIN_TOKENS", "64");
+
                         for (bool use_spec : {false, true}) {
                             // 1. Cold reference with prefix cache disabled (--no-prefix-cache).
                             EngineConfig nc  = engine_cfg(path, false, true);
@@ -1712,6 +1739,33 @@ void test_gpu(const std::string& path, const MgConfig& c, const RefModel& ref) {
                                     CHECK(warm_strict_o316 == ref_strict_o316);
                                     es_pc->stop();
                                 }
+                            }
+                        }
+
+                        // 3c. W12_PREFILL_FIRST_TOK=1 + prefix cache: repeated prompt MUST hit cached_tokens == 299
+                        //     (not 0%) and stay 0-bit identical to cold.
+                        {
+                            W12ScopedEnv e_pf1("STATOR_MG_W12_PREFILL_FIRST_TOK", "1");
+                            EngineConfig wc        = engine_cfg(path, false, true);
+                            wc.max_model_len       = 1024;
+                            wc.prefill_chunk       = 512;
+                            wc.max_num_seqs        = 1;
+                            wc.enable_prefix_cache = true;
+                            wc.ram_cache_max_bytes = 256ULL << 20;
+                            std::unique_ptr<MuseGlimmerEngine> e_w12;
+                            CHECK_OK(open_engine(wc, &e_w12));
+                            if (e_w12) {
+                                CHECK(e_w12->report().prefix_cache_on);
+                                CHECK_OK(e_w12->start());
+                                std::vector<std::vector<int32_t>> o1, o2;
+                                std::vector<RequestMetrics>       m1, m2;
+                                std::vector<double>               f0, w0;
+                                CHECK(run_serve_batch(*e_w12, {p300}, 12u, &o1, &m1, &f0, &w0));
+                                CHECK(m1.size() == 1u && m1[0].cached_tokens == 0u);
+                                CHECK(run_serve_batch(*e_w12, {p300}, 12u, &o2, &m2, &f0, &w0));
+                                CHECK(m2.size() == 1u && m2[0].cached_tokens == 299u);
+                                CHECK(o1 == o2);
+                                e_w12->stop();
                             }
                         }
 

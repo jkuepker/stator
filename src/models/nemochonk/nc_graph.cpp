@@ -509,10 +509,10 @@ struct NemoChonkEngine::Impl {
     bool             dsa_prefill_mma_on = true;
     bool             gdp_prefill_wy_on  = true;
     bool             mtp_head_screen_on = true;
-    bool             cont_batch_on      = true;
-    bool             mtp_on             = false;
-    bool             suffix_only_on     = false;
-    bool             sampled_mtp_on     = true;
+    bool              cont_batch_on      = true;
+    std::atomic<bool> mtp_on{false};
+    std::atomic<bool> suffix_only_on{false};
+    bool              sampled_mtp_on     = true;
     bool             prefix_cache_on    = false;
     bool             profile_on         = false;
     uint32_t         mtp_depth     = 0;
@@ -2325,23 +2325,19 @@ struct NemoChonkEngine::Impl {
     Status execute_request(const GenerationRequest& req, const TokenCallback& cb, uint64_t request_seed) {
         if (profile_on) reset_prof();
         const auto t_start = Clock::now();
-        if (req.prompt_tokens.empty()) {
-            if (cb) {
-                TokenStreamEvent ev{};
-                ev.finish_reason = FinishReason::Error;
-                ev.error_message = "nemochonk: empty prompt";
-                cb(ev);
+        {
+            const Status vst = nc_validate_prompt_tokens(req.prompt_tokens, mc.vocab_size, cfg.max_model_len,
+                                                         /*allow_exact_max=*/false, "nemochonk");
+            if (!vst.ok()) {
+                if (cb) {
+                    TokenStreamEvent ev{};
+                    ev.finish_reason = FinishReason::Error;
+                    ev.error_message = vst.message;
+                    cb(ev);
+                    return Status::Ok();
+                }
+                return vst;
             }
-            return Status::Ok();
-        }
-        if (req.prompt_tokens.size() >= cfg.max_model_len) {
-            if (cb) {
-                TokenStreamEvent ev{};
-                ev.finish_reason = FinishReason::Error;
-                ev.error_message = "nemochonk: prompt exceeds max_model_len";
-                cb(ev);
-            }
-            return Status::Ok();
         }
 
         uint32_t slot = 0;
@@ -2714,10 +2710,8 @@ struct NemoChonkEngine::Impl {
     }
 
     Status eval_prompt_logprobs_body(const std::vector<int32_t>& ids, uint32_t top_k, PromptLogprobsResult* out) {
-        if (ids.empty()) return Status::Err(ErrorCode::InvalidArgument, "nemochonk logprobs: empty prompt");
-        if (ids.size() > cfg.max_model_len) {
-            return Status::Err(ErrorCode::ContextOverflow, "nemochonk logprobs: prompt > max_model_len");
-        }
+        NCE_TRY(nc_validate_prompt_tokens(ids, mc.vocab_size, cfg.max_model_len, /*allow_exact_max=*/true,
+                                          "nemochonk logprobs"));
         const auto t0 = Clock::now();
         uint32_t slot = 0;
         NCE_TRY(pool->acquire_any_slot(&slot));
@@ -2804,7 +2798,8 @@ struct NemoChonkEngine::Impl {
     }
 
     Status debug_generate_body(const std::vector<int32_t>& prompt, const NcDebugOptions& opts, NcDebugResult* out) {
-        if (prompt.empty()) return Status::Err(ErrorCode::InvalidArgument, "nemochonk debug: empty prompt");
+        NCE_TRY(nc_validate_prompt_tokens(prompt, mc.vocab_size, cfg.max_model_len,
+                                          /*allow_exact_max=*/(opts.new_tokens <= 1u), "nemochonk debug"));
         uint32_t slot = 0;
         NCE_TRY(pool->acquire_any_slot(&slot));
         struct SlotGuard {
@@ -3316,8 +3311,16 @@ struct NemoChonkEngine::Impl {
                     follower_cb_defer.reset();
                     TpCbAdmitWire aw{};
                     std::memcpy(&aw, payload.data(), sizeof(aw));
-                    const int32_t* ptoks = reinterpret_cast<const int32_t*>(payload.data() + sizeof(aw));
-                    Status st_f = pool->allocate_slot(aw.slot);
+                    const size_t want_bytes = sizeof(aw) + uint64_t(aw.n_prompt) * 4u;
+                    Status       st_f       = Status::Ok();
+                    const int32_t* ptoks    = reinterpret_cast<const int32_t*>(payload.data() + sizeof(aw));
+                    if (payload.size() < want_bytes) {
+                        st_f = Status::Err(ErrorCode::FormatError, "nemochonk tp: truncated CbAdmit payload");
+                    } else {
+                        st_f = nc_validate_prompt_tokens(std::span<const int32_t>(ptoks, aw.n_prompt), mc.vocab_size,
+                                                         cfg.max_model_len, /*allow_exact_max=*/false, "nemochonk tp");
+                    }
+                    if (st_f.ok()) st_f = pool->allocate_slot(aw.slot);
                     if (st_f.ok()) {
                         st_f = cb_prefill_slot(aw.slot, ptoks, aw.n_prompt, aw.max_new, aw.is_greedy != 0u,
                                                aw.use_mtp != 0u, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
@@ -3337,17 +3340,29 @@ struct NemoChonkEngine::Impl {
                     uint32_t       lens[kNcMaxBatchSeqs]{};
                     const int32_t* pptrs[kNcMaxBatchSeqs]{};
                     Status         st_f = Status::Ok();
+                    if (payload.size() < sizeof(hdr) + size_t(B) * sizeof(TpCbAdmitBatchItemWire)) {
+                        st_f = Status::Err(ErrorCode::FormatError, "nemochonk tp: truncated CbAdmitBatch header");
+                    }
                     for (uint32_t i = 0; i < B && st_f.ok(); ++i) {
                         TpCbAdmitBatchItemWire it{};
                         std::memcpy(&it, payload.data() + off, sizeof(it));
                         off += sizeof(it);
                         slots[i] = it.slot;
                         lens[i]  = it.n_prompt;
-                        st_f     = pool->allocate_slot(it.slot);
                     }
-                    for (uint32_t i = 0; i < B; ++i) {
+                    for (uint32_t i = 0; i < B && st_f.ok(); ++i) {
+                        const uint64_t bytes_i = uint64_t(lens[i]) * 4u;
+                        if (bytes_i > payload.size() - off) {
+                            st_f = Status::Err(ErrorCode::FormatError, "nemochonk tp: truncated CbAdmitBatch tokens");
+                            break;
+                        }
                         pptrs[i] = reinterpret_cast<const int32_t*>(payload.data() + off);
-                        off += uint64_t(lens[i]) * 4u;
+                        off += static_cast<size_t>(bytes_i);
+                        st_f = nc_validate_prompt_tokens(std::span<const int32_t>(pptrs[i], lens[i]), mc.vocab_size,
+                                                         cfg.max_model_len, /*allow_exact_max=*/false, "nemochonk tp");
+                    }
+                    for (uint32_t i = 0; i < B && st_f.ok(); ++i) {
+                        st_f = pool->allocate_slot(slots[i]);
                     }
                     if (st_f.ok()) {
                         st_f = cb_prefill_batch(slots, pptrs, lens, B, hdr.all_greedy != 0u, nullptr, nullptr, nullptr);
@@ -3457,11 +3472,11 @@ struct NemoChonkEngine::Impl {
                     (void)debug_generate_body(ids, opts, nullptr);
                 } else if (kind == TpCmdKind::SetAbFlags) {
                     if (cfg.spec.mode == SpecMode::SuffixOnly) {
-                        suffix_only_on = (h.aux0 != 0u);
-                        mtp_on         = false;
+                        suffix_only_on.store(h.aux0 != 0u, std::memory_order_release);
+                        mtp_on.store(false, std::memory_order_release);
                     } else {
-                        mtp_on         = (h.aux0 != 0u) && w->has_mtp();
-                        suffix_only_on = false;
+                        mtp_on.store((h.aux0 != 0u) && w->has_mtp(), std::memory_order_release);
+                        suffix_only_on.store(false, std::memory_order_release);
                     }
                 }
             }
@@ -3585,14 +3600,15 @@ struct NemoChonkEngine::Impl {
                         std::vector<BatchAdmitEntry> entries;
                         entries.reserve(incoming.size());
                         for (auto& item : incoming) {
-                            const auto t_start = Clock::now();
-                            if (item.req.prompt_tokens.empty() || item.req.prompt_tokens.size() >= cfg.max_model_len) {
+                            const auto   t_start = Clock::now();
+                            const Status vst     = nc_validate_prompt_tokens(item.req.prompt_tokens, mc.vocab_size,
+                                                                             cfg.max_model_len,
+                                                                             /*allow_exact_max=*/false, "nemochonk");
+                            if (!vst.ok()) {
                                 if (item.cb) {
                                     TokenStreamEvent ev{};
                                     ev.finish_reason = FinishReason::Error;
-                                    ev.error_message = item.req.prompt_tokens.empty()
-                                                           ? "nemochonk: empty prompt"
-                                                           : "nemochonk: prompt exceeds max_model_len";
+                                    ev.error_message = vst.message;
                                     item.cb(ev);
                                 }
                                 continue;
@@ -3734,14 +3750,15 @@ struct NemoChonkEngine::Impl {
                         incoming.clear();
                     }
                     for (auto& item : incoming) {
-                        const auto t_start = Clock::now();
-                        if (item.req.prompt_tokens.empty() || item.req.prompt_tokens.size() >= cfg.max_model_len) {
+                        const auto   t_start = Clock::now();
+                        const Status vst     = nc_validate_prompt_tokens(item.req.prompt_tokens, mc.vocab_size,
+                                                                         cfg.max_model_len, /*allow_exact_max=*/false,
+                                                                         "nemochonk");
+                        if (!vst.ok()) {
                             if (item.cb) {
                                 TokenStreamEvent ev{};
                                 ev.finish_reason = FinishReason::Error;
-                                ev.error_message = item.req.prompt_tokens.empty()
-                                                       ? "nemochonk: empty prompt"
-                                                       : "nemochonk: prompt exceeds max_model_len";
+                                ev.error_message = vst.message;
                                 item.cb(ev);
                             }
                             continue;
@@ -4355,6 +4372,16 @@ struct NemoChonkEngine::Impl {
             }
             {
                 std::lock_guard<std::mutex> ex(exec_mu);
+                const Status vst = nc_validate_prompt_tokens(item.req.prompt_tokens, mc.vocab_size, cfg.max_model_len,
+                                                             /*allow_exact_max=*/false, "nemochonk");
+                if (!vst.ok()) {
+                    if (item.cb) {
+                        TokenStreamEvent ev{};
+                        ev.finish_reason = FinishReason::Error;
+                        ev.error_message = vst.message;
+                        item.cb(ev);
+                    }
+                } else {
                 const uint64_t request_seed = armature::resolve_request_seed(item.req.sampling, item.req.request_id);
                 if (tp_leader()) {
                     TpSubmitWire sw{};
@@ -4395,6 +4422,7 @@ struct NemoChonkEngine::Impl {
                         ev.error_message = st.message;
                         item.cb(ev);
                     }
+                }
                 }
             }
             {
@@ -4456,6 +4484,9 @@ Status NemoChonkEngine::create(const EngineConfig& cfg_in, const BundleInfo& inf
         rc.master_port = I.cfg.tp_master_port;
         rc.hca_list    = I.cfg.tp_hca_list;
         rc.loopback    = I.cfg.tp_loopback;
+        rc.bind_ip     = I.cfg.roce_bind_ip;
+        rc.peer_ip     = I.cfg.roce_peer_ip;
+        rc.auth_token  = I.cfg.roce_auth_token;
         NCE_TRY(CollectiveBackend::create_roce(rc, &I.comm));
         if (I.comm == nullptr || I.comm->world_size() != static_cast<int>(I.tp_size) ||
             I.comm->rank() != static_cast<int>(I.tp_rank)) {
@@ -4828,6 +4859,8 @@ Status NemoChonkEngine::submit(GenerationRequest req, TokenCallback on_event) {
         return Status::Err(ErrorCode::BackendError, "nemochonk: engine not started");
     }
     if (I.tp_follower()) return Status::Err(ErrorCode::Unsupported, "nemochonk tp: submit runs on rank 0 only");
+    NCE_TRY(nc_validate_prompt_tokens(req.prompt_tokens, I.mc.vocab_size, I.cfg.max_model_len,
+                                      /*allow_exact_max=*/false, "nemochonk"));
     {
         std::lock_guard<std::mutex> lk(I.mu);
         I.queue.push_back(Impl::PendingReq{std::move(req), std::move(on_event)});
@@ -4838,8 +4871,11 @@ Status NemoChonkEngine::submit(GenerationRequest req, TokenCallback on_event) {
 
 Status NemoChonkEngine::eval_prompt_logprobs(const std::vector<int32_t>& prompt_tokens, uint32_t top_k,
                                              PromptLogprobsResult* out) {
+    if (out == nullptr) return Status::Err(ErrorCode::InvalidArgument, "nemochonk logprobs: null out");
     Impl& I = *impl_;
     if (I.tp_follower()) return Status::Err(ErrorCode::Unsupported, "nemochonk tp: logprobs runs on rank 0 only");
+    NCE_TRY(nc_validate_prompt_tokens(prompt_tokens, I.mc.vocab_size, I.cfg.max_model_len,
+                                      /*allow_exact_max=*/true, "nemochonk logprobs"));
     std::lock_guard<std::mutex> ex(I.exec_mu);
     if (I.tp_leader()) {
         TpHeader h{};
@@ -4857,17 +4893,19 @@ Status NemoChonkEngine::eval_prompt_logprobs(const std::vector<int32_t>& prompt_
 Status NemoChonkEngine::set_runtime_ab_flags(bool spec_enabled, bool, float) {
     Impl& I = *impl_;
     std::lock_guard<std::mutex> ex(I.exec_mu);
+    bool new_mtp    = false;
+    bool new_suffix = false;
     if (I.cfg.spec.mode == SpecMode::SuffixOnly) {
-        I.suffix_only_on = spec_enabled;
-        I.mtp_on         = false;
+        new_suffix = spec_enabled;
     } else {
-        I.mtp_on         = spec_enabled && I.w->has_mtp();
-        I.suffix_only_on = false;
+        new_mtp = spec_enabled && I.w->has_mtp();
     }
+    I.mtp_on.store(new_mtp, std::memory_order_release);
+    I.suffix_only_on.store(new_suffix, std::memory_order_release);
     if (I.tp_leader()) {
         TpHeader h{};
         h.kind = static_cast<uint32_t>(TpCmdKind::SetAbFlags);
-        h.aux0 = (I.mtp_on || I.suffix_only_on) ? 1u : 0u;
+        h.aux0 = (new_mtp || new_suffix) ? 1u : 0u;
         NCE_TRY(I.comm->broadcast_bytes(&h, sizeof(h)));
     }
     return Status::Ok();
@@ -4886,7 +4924,8 @@ PrometheusSnapshot NemoChonkEngine::metrics_snapshot() const {
     s.ssd_cache_hits_total     = I.ssd_cache_hits_total_;
     s.ssd_cache_read_bytes_tot = I.ssd_cache_read_bytes_tot_;
     s.ssd_cache_read_secs_tot  = I.ssd_cache_read_secs_tot_;
-    s.spec_enabled             = I.mtp_on || I.suffix_only_on;
+    s.spec_enabled             = I.mtp_on.load(std::memory_order_acquire) ||
+                                 I.suffix_only_on.load(std::memory_order_acquire);
     s.spec_drafts_total        = I.spec_drafts_total_;
     s.spec_draft_tokens_total  = I.spec_proposed_total_;
     s.spec_accepted_total      = I.spec_accepted_total_;
@@ -4916,16 +4955,18 @@ std::vector<SlotStatus> NemoChonkEngine::slots_status() const {
 
 ServerInfo NemoChonkEngine::server_info() const {
     const Impl& I = *impl_;
+    const bool  mtp_now    = I.mtp_on.load(std::memory_order_acquire);
+    const bool  suffix_now = I.suffix_only_on.load(std::memory_order_acquire);
     ServerInfo s{};
     s.model_id              = I.cfg.served_model_name.empty() ? std::string("nemochonk-nano-95b")
                                                               : I.cfg.served_model_name;
     s.model_root            = I.cfg.model_path;
     s.system_fingerprint    = "fp_" + format::hex_encode(I.build_fp).substr(0, 12);
     s.weight_tier           = trunk_quant_weight_tier(I.trunk_quant);
-    s.draft_tier            = I.mtp_on ? (I.w9_morph_spec_on ? "morph_spec+mtp_layers.0" : "mtp_layers.0")
-                                       : (I.suffix_only_on ? "morph_spec" : "none");
+    s.draft_tier            = mtp_now ? (I.w9_morph_spec_on ? "morph_spec+mtp_layers.0" : "mtp_layers.0")
+                                      : (suffix_now ? "morph_spec" : "none");
     s.kv_dtype              = (I.cfg.kv_dtype == KVDtype::FP8_E4M3) ? "fp8_e4m3" : "bf16";
-    s.spec_mode             = I.mtp_on ? "mtp" : (I.suffix_only_on ? "suffix" : "off");
+    s.spec_mode             = mtp_now ? "mtp" : (suffix_now ? "suffix" : "off");
     s.model_family          = "nemochonk";
     s.bundle_format_version = I.info.format_version;
     s.max_model_len         = I.cfg.max_model_len;
@@ -4941,8 +4982,11 @@ ServerInfo NemoChonkEngine::server_info() const {
 
 Status NemoChonkEngine::debug_generate(const std::vector<int32_t>& prompt, const NcDebugOptions& opts,
                                        NcDebugResult* out) {
+    if (out == nullptr) return Status::Err(ErrorCode::InvalidArgument, "nemochonk debug: null out");
     Impl& I = *impl_;
     if (I.tp_follower()) return Status::Err(ErrorCode::Unsupported, "nemochonk tp: debug_generate runs on rank 0 only");
+    NCE_TRY(nc_validate_prompt_tokens(prompt, I.mc.vocab_size, I.cfg.max_model_len,
+                                      /*allow_exact_max=*/(opts.new_tokens <= 1u), "nemochonk debug"));
     std::lock_guard<std::mutex> ex(I.exec_mu);
     if (I.tp_leader()) {
         std::vector<uint8_t> payload(sizeof(opts) + prompt.size() * 4u);
@@ -4967,7 +5011,7 @@ NcEngineReport NemoChonkEngine::report() const noexcept {
     r.state_bytes      = I.pool ? I.pool->metrics().total_bytes : 0u;
     r.scratch_bytes    = I.scratch_bytes;
     r.max_tokens       = I.max_tokens;
-    r.mtp_on           = I.mtp_on;
+    r.mtp_on           = I.mtp_on.load(std::memory_order_acquire);
     r.mtp_depth        = I.mtp_depth;
     r.trunk_fp8        = (I.trunk_quant != NcTrunkQuantMode::Bf16);
     r.trunk_quant_mode = static_cast<uint8_t>(I.trunk_quant);

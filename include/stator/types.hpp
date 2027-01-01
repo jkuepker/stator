@@ -132,6 +132,9 @@ struct EngineConfig {
     uint16_t    tp_master_port         = 29500;
     std::string tp_hca_list            = "rocep1s0f0,roceP2p1s0f0";
     bool        tp_loopback            = false;
+    std::string roce_bind_ip;          // Optional rank-0 RoCE TCP bind IPv4 (fallback: STATOR_ROCE_BIND_IP)
+    std::string roce_peer_ip;          // Optional rank-0 expected peer IPv4 (fallback: STATOR_ROCE_PEER_IP)
+    std::string roce_auth_token;       // Optional shared secret for RoCE BLAKE3 auth (fallback: STATOR_ROCE_AUTH_KEY)
     std::string engram_path;           // Optional external local-NVMe unwired Engram dir/file (DeepSeek-V4.1)
 };
 

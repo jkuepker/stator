@@ -586,6 +586,11 @@ bool peer_ipv4_matches(std::string_view expected_ip, uint32_t actual_ipv4_host_o
 
 // Resolves effective RoCE auth key: cfg_token if non-empty, else STATOR_ROCE_AUTH_KEY environment variable.
 std::string resolve_auth_key(std::string_view cfg_token);
+// Resolves bind_ip, peer_ip, and auth_token with STATOR_ROCE_BIND_IP / STATOR_ROCE_PEER_IP / STATOR_ROCE_AUTH_KEY
+// environment fallbacks (explicit config fields always take precedence over env).
+RoceConfig resolve_roce_config(const RoceConfig& cfg);
+
+inline constexpr uint32_t kRoceDefaultHandshakeTimeoutMs = 2000u;
 
 // Keyed BLAKE3 challenge-nonce MAC (HMAC-BLAKE3-256 with domain separation, binding both ranks and both 32 B nonces).
 Hash256 compute_roce_auth_mac(std::string_view key, int sender_rank, int receiver_rank,
@@ -606,16 +611,19 @@ public:
 
     // Rank 0: bind bind_ip:port (or INADDR_ANY:port when bind_ip is empty) with SO_REUSEADDR and listen.
     Status listen_on(uint16_t port, uint16_t* bound_port = nullptr, const std::string& bind_ip = {});
-    // Rank 0: accept the single peer (bounded); if expected_peer_ip is non-empty, rejects mismatched peers and keeps
-    // listening until timeout. Closes the listener on success.
+    // Rank 0: accept a single peer (bounded); if expected_peer_ip is non-empty, rejects mismatched peers and keeps
+    // listening until timeout. Leaves listen_fd_ open so callers (e.g. rendezvous) can close ONLY fd_ on failed
+    // auth/handshake and keep listening until a valid peer authenticates.
     Status accept_peer(uint32_t timeout_ms, const std::string& expected_peer_ip = {});
     // Rank 1: bounded connect retry loop (startup order independent).
     Status connect_peer(const std::string& host, uint16_t port, uint32_t timeout_ms);
     // listen+accept (rank 0) or connect (rank 1), HELLO handshake validating peer rank, plus mutual BLAKE3
-    // challenge-nonce authentication when auth_key is non-empty.
+    // challenge-nonce authentication when auth_key is non-empty. On rank 0, keeps listen_fd_ open across failed
+    // handshakes/auth/slowloris (bounded by per_peer_handshake_ms) and closes listen_fd_ ONLY after success.
     Status rendezvous(int rank, const std::string& host, uint16_t port, uint32_t timeout_ms,
                       const std::string& bind_ip = {}, const std::string& expected_peer_ip = {},
-                      const std::string& auth_key = {});
+                      const std::string& auth_key = {},
+                      uint32_t per_peer_handshake_ms = kRoceDefaultHandshakeTimeoutMs);
 
     Status sendrecv(uint32_t tag, uint64_t aux, const void* send_buf, uint64_t send_bytes, void* recv_buf,
                     uint64_t recv_bytes, uint32_t timeout_ms);
@@ -631,6 +639,9 @@ public:
     bool peer_signaled() const noexcept;
 
 private:
+    void   close_peer_fd() noexcept;
+    void   close_listener() noexcept;
+    Status handshake_peer(int rank, const std::string& auth_key, uint32_t handshake_timeout_ms);
     Status duplex(const uint8_t* sbuf, uint64_t sbytes, uint8_t* rbuf, uint64_t rbytes, uint32_t timeout_ms);
     // send_bytes, recv_bytes <= 4096: ONE coalesced [header | payload] packet out, the peer's frame staged on the stack
     // and validated as soon as its 24 B header arrived (same wire bytes / errors as the two-step path).
