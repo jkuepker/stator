@@ -22,8 +22,10 @@
 #include "models/muse_glimmer/kernels/mg_kernels.hpp"
 #include "models/muse_glimmer/mg_config.hpp"
 #include "models/muse_glimmer/mg_constants.hpp"
+#include "models/muse_glimmer/mg_dflash.hpp"
 #include "models/muse_glimmer/mg_graph.hpp"
 #include "models/muse_glimmer/mg_kv_state.hpp"
+#include "models/muse_glimmer/mg_w12_helpers.hpp"
 #include "models/muse_glimmer/mg_weights.hpp"
 
 #include "format/bundle_mmap.hpp"  // peek_bundle_info
@@ -41,6 +43,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -554,6 +557,278 @@ void test_bundle(const std::string& path, const MgConfig& c, const MgHostWeights
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// 3b. Wave 12 host unit & deterministic randomized property tests (timing, batch tree planner, prefill last-row)
+// ---------------------------------------------------------------------------------------------------------------------
+struct W12ScopedEnv {
+    const char* name;
+    bool        had;
+    std::string prev;
+    W12ScopedEnv(const char* n, const char* value) : name(n), had(std::getenv(n) != nullptr) {
+        if (had) prev = std::getenv(n);
+        if (value != nullptr) setenv(n, value, 1);
+        else unsetenv(n);
+    }
+    ~W12ScopedEnv() {
+        if (had) setenv(name, prev.c_str(), 1);
+        else unsetenv(name);
+    }
+    W12ScopedEnv(const W12ScopedEnv&)            = delete;
+    W12ScopedEnv& operator=(const W12ScopedEnv&) = delete;
+};
+
+void test_w12_timing_property() {
+    // Regression 1: single-chunk async enqueue (~2 ms) must NOT stamp prompt_ms; real first token at +1500 ms does.
+    {
+        MgReqTiming t;
+        const int64_t t0 = 1'000'000'000LL;
+        t.on_admit(t0);
+        t.on_prefill_enqueue_done();
+        CHECK(t.prompt_ms == 0.0 && !t.has_first);
+        const int64_t t_tok0 = t0 + 1'500'000'000LL;
+        t.on_emit(0u, t_tok0);
+        CHECK(std::fabs(t.prompt_ms - 1500.0) < 1e-6 && t.has_first);
+        t.on_finish(1u, t_tok0 + 1'000'000LL);
+        CHECK(t.decode_ms == 0.0);
+    }
+    // Regression 2: cancelled before first token -> prompt_ms == 0, decode_ms == 0.
+    {
+        MgReqTiming t;
+        t.on_admit(500'000'000LL);
+        t.on_prefill_enqueue_done();
+        t.on_finish(0u, 900'000'000LL);
+        CHECK(t.prompt_ms == 0.0 && t.decode_ms == 0.0);
+    }
+    // Property test: 1,000 randomized single-chunk & multi-chunk schedules.
+    uint64_t rng = 0x517CC1B727220A95ull;
+    auto next_u64 = [&]() {
+        rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+        return rng;
+    };
+    bool prop_ok = true;
+    for (uint32_t trial = 0; trial < 1000u; ++trial) {
+        MgReqTiming t;
+        const int64_t t0 = static_cast<int64_t>(1'000'000'000ull + (next_u64() % 1'000'000'000ull));
+        t.on_admit(t0);
+        int64_t now = t0;
+        const uint32_t chunks = 1u + static_cast<uint32_t>(next_u64() % 12u);
+        for (uint32_t c = 0; c < chunks; ++c) {
+            now += static_cast<int64_t>(100'000ull + (next_u64() % 4'000'000ull));  // async enqueue 0.1..4.1 ms
+            t.on_prefill_enqueue_done();
+        }
+        // GPU prefill + first-token completion latency: 5..5000 ms
+        now += static_cast<int64_t>(5'000'000ull + (next_u64() % 4'995'000'000ull));
+        const uint32_t n_tok = static_cast<uint32_t>(next_u64() % 40u);
+        int64_t        t_first = 0;
+        for (uint32_t g = 0; g < n_tok; ++g) {
+            if (g == 0u) t_first = now;
+            t.on_emit(g, now);
+            if (g + 1u < n_tok) now += static_cast<int64_t>(500'000ull + (next_u64() % 150'000'000ull));
+        }
+        const int64_t t_fin = now + static_cast<int64_t>(next_u64() % 500'000ull);
+        t.on_finish(n_tok, t_fin);
+        const double total_wall_ms = double(t_fin - t0) * 1e-6;
+        if (n_tok == 0u) {
+            prop_ok = prop_ok && t.prompt_ms == 0.0 && t.decode_ms == 0.0;
+        } else if (n_tok == 1u) {
+            const double exp_p = double(t_first - t0) * 1e-6;
+            prop_ok = prop_ok && std::fabs(t.prompt_ms - exp_p) < 1e-9 && t.decode_ms == 0.0;
+        } else {
+            const double exp_p = double(t_first - t0) * 1e-6;
+            const double exp_d = double(t_fin - t_first) * 1e-6;
+            prop_ok = prop_ok && std::fabs(t.prompt_ms - exp_p) < 1e-9 && std::fabs(t.decode_ms - exp_d) < 1e-9;
+        }
+        prop_ok = prop_ok && t.prompt_ms >= 0.0 && t.decode_ms >= 0.0 &&
+                  (t.prompt_ms + t.decode_ms <= total_wall_ms + 1e-9);
+    }
+    CHECK(prop_ok);
+}
+
+void test_w12_batch_tree_planner_property() {
+    // Boundary checks: c == 1 untouched, base_tree_nodes < 2 rejected.
+    {
+        std::vector<MgBatchTreeGroup> gs;
+        mg_plan_batch_tree_groups(0u, 32u, &gs);
+        CHECK(gs.empty());
+        mg_plan_batch_tree_groups(1u, 32u, &gs);
+        CHECK(gs.empty());
+        mg_plan_batch_tree_groups(4u, 1u, &gs);
+        CHECK(gs.empty());
+        CHECK(mg_batch_tree_slot_budget(2u, 32u) == 32u);
+        CHECK(mg_batch_tree_slot_budget(3u, 32u) == 20u);
+        CHECK(mg_batch_tree_slot_budget(4u, 32u) == 16u);
+    }
+    // Duplicate slot rejection (zero cross-slot aliasing).
+    {
+        const uint32_t dup_slots[2] = {3u, 3u};
+        const uint32_t aidx[2]      = {0u, 1u};
+        const uint32_t nodes[2]     = {16u, 16u};
+        MgBatchTreeLayout lay{};
+        CHECK(!mg_pack_batch_tree_layout(dup_slots, aidx, nodes, 2u, 32u, &lay));
+    }
+    // Property test: 1,000 randomized trials of partitioning, packing, disjointness, R_total <= 64, no aliasing.
+    uint64_t rng = 0xD1B54A32D192ED03ull;
+    auto next_u64 = [&]() {
+        rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+        return rng;
+    };
+    bool prop_ok = true;
+    for (uint32_t trial = 0; trial < 1000u; ++trial) {
+        const uint32_t n_elig = static_cast<uint32_t>(next_u64() % 17u);      // 0..16
+        const uint32_t base_n = 1u + static_cast<uint32_t>(next_u64() % 64u); // 1..64
+        std::vector<MgBatchTreeGroup> groups;
+        mg_plan_batch_tree_groups(n_elig, base_n, &groups);
+        if (n_elig < 2u || base_n < 2u) {
+            prop_ok = prop_ok && groups.empty();
+            continue;
+        }
+        std::vector<uint8_t> seen(n_elig, 0u);
+        // Generate distinct slot IDs in [0, 24) to test both graph_eligible (<16) and eager (>=16) paths.
+        std::vector<uint32_t> pool(24u);
+        for (uint32_t i = 0; i < 24u; ++i) pool[i] = i;
+        for (uint32_t i = 23u; i > 0u; --i) std::swap(pool[i], pool[next_u64() % (i + 1u)]);
+
+        for (const MgBatchTreeGroup& g : groups) {
+            prop_ok = prop_ok && g.count >= 2u && g.count <= kMgBatchTreeMaxSlots && g.slot_budget >= 2u &&
+                      g.count * g.slot_budget <= kMgBatchTreeMaxRows;
+            uint32_t sl[kMgBatchTreeMaxSlots] = {};
+            uint32_t ai[kMgBatchTreeMaxSlots] = {};
+            uint32_t nn[kMgBatchTreeMaxSlots] = {};
+            bool     all_lt16                 = true;
+            for (uint32_t i = 0; i < g.count; ++i) {
+                const uint32_t idx = g.indices[i];
+                if (idx >= n_elig || seen[idx] != 0u) {
+                    prop_ok = false;
+                    break;
+                }
+                seen[idx] = 1u;
+                sl[i]     = pool[idx];
+                ai[i]     = idx;
+                nn[i]     = 1u + static_cast<uint32_t>(next_u64() % g.slot_budget);
+                if (sl[i] >= 16u) all_lt16 = false;
+            }
+            MgBatchTreeLayout lay{};
+            if (!mg_pack_batch_tree_layout(sl, ai, nn, g.count, g.slot_budget, &lay)) {
+                prop_ok = false;
+                continue;
+            }
+            prop_ok = prop_ok && lay.n_slots == g.count && lay.total_rows <= kMgBatchTreeMaxRows &&
+                      lay.total_rows == g.count * g.slot_budget && lay.graph_eligible == all_lt16;
+            uint8_t row_used[kMgBatchTreeMaxRows] = {};
+            uint16_t exp_mask = 0u;
+            for (uint32_t i = 0; i < lay.n_slots; ++i) {
+                const MgBatchTreeSlice& s = lay.slices[i];
+                if (i > 0u && !(lay.slices[i - 1u].slot < s.slot)) prop_ok = false;  // strictly sorted
+                if (s.n_nodes == 0u || s.n_nodes > s.row_stride || s.row_off + s.row_stride > lay.total_rows) {
+                    prop_ok = false;
+                }
+                for (uint32_t r = s.row_off; r < s.row_off + s.row_stride && r < kMgBatchTreeMaxRows; ++r) {
+                    if (row_used[r] != 0u) prop_ok = false;  // disjointness violation
+                    row_used[r] = 1u;
+                }
+                if (s.slot < 16u) exp_mask = static_cast<uint16_t>(exp_mask | (uint16_t{1u} << s.slot));
+            }
+            prop_ok = prop_ok && lay.slot_mask == (all_lt16 ? exp_mask : uint16_t{0u});
+        }
+        for (uint32_t i = 0; i < n_elig; ++i) prop_ok = prop_ok && (seen[i] == 1u);
+    }
+    CHECK(prop_ok);
+
+    // Prefill last-row index helper across exact/chunked boundaries + batch-tree capture cap check.
+    bool row_ok = true;
+    for (uint32_t n = 1u; n <= 512u; ++n) {
+        row_ok = row_ok && (mg_prefill_last_x_row(n, true, 16u) == (n - 1u) % 16u);
+        row_ok = row_ok && (mg_prefill_last_x_row(n, false, 16u) == (n <= 16u ? (n - 1u) % 16u : n - 1u));
+    }
+    CHECK(row_ok);
+    CHECK(mg_batch_tree_may_capture(true, true, 0u) &&
+          mg_batch_tree_may_capture(true, true, kMgBatchTreeMaxGraphCaptures - 1u) &&
+          !mg_batch_tree_may_capture(true, true, kMgBatchTreeMaxGraphCaptures) &&
+          !mg_batch_tree_may_capture(false, true, 0u) && !mg_batch_tree_may_capture(true, false, 0u));
+}
+
+// Writes a tiny synthetic DFlash-2 safetensors directory matching `tiny_spec()` for GPU batch-tree / prefill-first-tok tests.
+bool write_tiny_dflash_fixture(const std::string& dir, const MgConfig& mc) {
+    namespace dd = stator::muse_glimmer::mg_df_detail;
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    for (const auto& e : fs::directory_iterator(dir, ec)) fs::remove(e.path(), ec);
+    MgDFlashConfig dc{};
+    dc.hidden_size       = mc.hidden_size;
+    dc.num_layers        = 2;
+    dc.num_q_heads       = mc.num_q_heads;
+    dc.num_kv_heads      = mc.num_kv_heads;
+    dc.head_dim          = mc.head_dim;
+    dc.intermediate_size = mc.intermediate_size;
+    dc.vocab_size        = mc.vocab_size;
+    dc.sliding_window    = mc.sliding_window;
+    dc.block_size        = 16;
+    dc.mask_token_id     = mc.dflash_mask_token_id;
+    dc.selector_rank     = 16;
+    dc.selector_top_k    = 16;
+    dc.target_layer_ids  = {1u, 4u, 7u};
+    {
+        std::ofstream cf(dir + "/config.json");
+        cf << "{\"architectures\":[\"DFlash2DraftModel\"],\"model_type\":\"qwen3\",\"hidden_size\":" << dc.hidden_size
+           << ",\"num_hidden_layers\":" << dc.num_layers << ",\"num_attention_heads\":" << dc.num_q_heads
+           << ",\"num_key_value_heads\":" << dc.num_kv_heads << ",\"head_dim\":128,\"intermediate_size\":"
+           << dc.intermediate_size << ",\"rms_norm_eps\":1e-05,\"rope_theta\":500000.0,\"sliding_window\":"
+           << dc.sliding_window << ",\"is_causal\":false,\"vocab_size\":" << dc.vocab_size
+           << ",\"dflash_config\":{\"block_size\":16,\"mask_token_id\":" << dc.mask_token_id
+           << ",\"target_layer_ids\":[1,4,7],\"conv_kernel_size\":2,\"conv_group_size\":16,\"selector_rank\":"
+           << dc.selector_rank << ",\"selector_top_k\":16}}";
+        if (!cf) return false;
+    }
+    const std::vector<dd::StSpec> specs = dd::expected_tensors(dc, dc.vocab_size);
+    uint64_t rng = 0x123456789ABCDEF0ull;
+    auto next_u64 = [&]() {
+        rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+        return rng;
+    };
+    std::string          hdr = "{\"__metadata__\":{\"format\":\"pt\"}";
+    std::vector<uint8_t> data;
+    for (const dd::StSpec& s : specs) {
+        uint64_t numel = 1;
+        for (uint32_t d = 0; d < s.rank; ++d) numel *= s.dims[d];
+        const uint64_t b = data.size();
+        data.resize(b + numel * dd::st_dtype_bytes(s.dtype));
+        uint8_t* p = data.data() + b;
+        for (uint64_t e = 0; e < numel; ++e) {
+            switch (s.dtype) {
+                case dd::StDtype::U8: p[e] = static_cast<uint8_t>(next_u64() & 0xFFu); break;
+                case dd::StDtype::F8E4M3: p[e] = static_cast<uint8_t>(0x30u + (next_u64() % 9u)); break;
+                case dd::StDtype::F32: {
+                    const float v = 0.02f;
+                    std::memcpy(p + 4u * e, &v, 4u);
+                    break;
+                }
+                case dd::StDtype::BF16: {
+                    const bool     norm = s.name.find("norm") != std::string::npos;
+                    const float    u    = float(int64_t(next_u64() % 2001u) - 1000) / 1000.0f;
+                    const uint16_t h    = f32_to_bf16(norm ? 1.0f + 0.1f * u : 0.2f * u);
+                    std::memcpy(p + 2u * e, &h, 2u);
+                    break;
+                }
+            }
+        }
+        std::string sh = "[";
+        for (uint32_t d = 0; d < s.rank; ++d) sh += (d ? "," : "") + std::to_string(s.dims[d]);
+        sh += "]";
+        hdr += ",\"" + s.name + "\":{\"dtype\":\"" + dd::st_dtype_name(s.dtype) + "\",\"shape\":" + sh +
+               ",\"data_offsets\":[" + std::to_string(b) + "," + std::to_string(data.size()) + "]}";
+    }
+    hdr += "}";
+    while (hdr.size() % 8u != 0u) hdr += ' ';
+    std::ofstream of(dir + "/model.safetensors", std::ios::binary);
+    uint8_t       len8[8];
+    const uint64_t len = hdr.size();
+    for (int i = 0; i < 8; ++i) len8[i] = static_cast<uint8_t>(len >> (8 * i));
+    of.write(reinterpret_cast<const char*>(len8), 8);
+    of.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+    of.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    return static_cast<bool>(of);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // GPU sections
 // ---------------------------------------------------------------------------------------------------------------------
 EngineConfig engine_cfg(const std::string& path, bool strict, bool graphs) {
@@ -731,6 +1006,202 @@ void test_gpu(const std::string& path, const MgConfig& c, const RefModel& ref) {
         CHECK(got == gr.tokens);
         e->stop();
     }
+
+    // ---- 8. Wave 12 GPU tests: timing fix, prefill first-token parity, cross-slot batched tree verify (B=2..4) ------
+    {
+        auto run_serve_batch = [](MuseGlimmerEngine& eng, const std::vector<std::vector<int32_t>>& prompts,
+                                  uint32_t max_toks, std::vector<std::vector<int32_t>>* outs,
+                                  std::vector<RequestMetrics>* mets, std::vector<double>* first_ms,
+                                  std::vector<double>* walls) {
+            const size_t B = prompts.size();
+            outs->assign(B, {});
+            mets->assign(B, {});
+            first_ms->assign(B, -1.0);
+            walls->assign(B, 0.0);
+            std::vector<bool>       got_first(B, false);
+            std::mutex              mu;
+            std::condition_variable cv;
+            size_t                  finished = 0;
+            bool                    all_ok   = true;
+            std::vector<std::chrono::steady_clock::time_point> t_sub(B);
+            for (size_t i = 0; i < B; ++i) {
+                GenerationRequest req;
+                req.request_id           = static_cast<uint64_t>(100 + i);
+                req.prompt_tokens        = prompts[i];
+                req.sampling.temperature = 0.0f;
+                req.sampling.max_tokens  = max_toks;
+                req.sampling.ignore_eos  = true;
+                t_sub[i]                 = std::chrono::steady_clock::now();
+                const Status st          = eng.submit(req, [&, i](const TokenStreamEvent& ev) {
+                    const auto now = std::chrono::steady_clock::now();
+                    std::lock_guard<std::mutex> lk(mu);
+                    if (!got_first[i] && !ev.token_ids.empty()) {
+                        got_first[i]   = true;
+                        (*first_ms)[i] = std::chrono::duration<double, std::milli>(now - t_sub[i]).count();
+                    }
+                    (*outs)[i].insert((*outs)[i].end(), ev.token_ids.begin(), ev.token_ids.end());
+                    if (ev.finish_reason != FinishReason::None) {
+                        (*mets)[i]  = ev.metrics;
+                        (*walls)[i] = std::chrono::duration<double, std::milli>(now - t_sub[i]).count();
+                        if (ev.finish_reason != FinishReason::Length) all_ok = false;
+                        ++finished;
+                        cv.notify_all();
+                    }
+                });
+                if (!st.ok()) all_ok = false;
+            }
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait_for(lk, std::chrono::seconds(180), [&] { return finished == B; });
+            }
+            return all_ok && finished == B;
+        };
+
+        // 8a. Timing fix: NON-STRICT engine with chunk > 16 rows (exercises the async run_prefill path where the old
+        //     enqueue-stamp bug lived). Verifies single-chunk & multi-chunk prompt_ms closely tracks real client
+        //     submit-to-first-token time, decode_ms == 0 for max_tokens == 1, and prompt_ms + decode_ms <= wall.
+        {
+            EngineConfig tc = engine_cfg(path, /*strict=*/false, /*graphs=*/true);
+            tc.max_model_len = 256;
+            tc.prefill_chunk = 32;  // > 16 => real async run_prefill path
+            std::unique_ptr<MuseGlimmerEngine> te;
+            CHECK_OK(open_engine(tc, &te));
+            if (te) {
+                CHECK_OK(te->start());
+                const std::vector<int32_t> p_single = make_prompt(28u, 31u, V);  // 1 chunk of 27 > 16 rows
+                const std::vector<int32_t> p_multi  = make_prompt(76u, 32u, V);  // 3 chunks: 32 + 32 + 11 rows
+                std::vector<std::vector<int32_t>> outs;
+                std::vector<RequestMetrics>       mets;
+                std::vector<double>               first_ms, walls;
+                auto check_timing = [&](const std::vector<int32_t>& pr, uint32_t mt) {
+                    CHECK(run_serve_batch(*te, {pr}, mt, &outs, &mets, &first_ms, &walls));
+                    const double pm = mets[0].prompt_ms;
+                    const double dm = mets[0].decode_ms;
+                    const double fm = first_ms[0];
+                    const double wm = walls[0];
+                    // prompt_ms is stamped inside emit() right before the callback records first_ms, so it must track
+                    // real submit-to-first-token time (not ~2 ms async enqueue!).
+                    CHECK(pm > 0.0 && fm > 0.0 && pm <= fm + 1.0);
+                    CHECK(std::fabs(fm - pm) <= std::max(5.0, 0.35 * fm));
+                    if (mt == 1u) {
+                        CHECK(dm == 0.0);
+                    } else {
+                        const double exp_dm = std::max(0.0, wm - fm);
+                        CHECK(dm > 0.0 && std::fabs(dm - exp_dm) <= std::max(5.0, 0.35 * std::max(exp_dm, 1.0)));
+                    }
+                    CHECK(pm + dm <= wm + 1.0);
+                };
+                check_timing(p_single, 1u);
+                check_timing(p_single, 6u);
+                check_timing(p_multi, 1u);
+                check_timing(p_multi, 6u);
+                te->stop();
+            }
+        }
+
+        // Write synthetic DFlash-2 fixture next to tiny_mg.stator for 8b (prefill first-tok) and 8c (batch tree B=2..4).
+        const fs::path df_dir = fs::path(path).parent_path() / "tiny_dflash";
+        if (write_tiny_dflash_fixture(df_dir.string(), c)) {
+            // 8b. Opt-in STATOR_MG_W12_PREFILL_FIRST_TOK=1: spec=off == spec=on bit-identical across P=1, single, multi.
+            {
+                W12ScopedEnv e_pf("STATOR_MG_W12_PREFILL_FIRST_TOK", "1");
+                W12ScopedEnv e_no_mma("STATOR_NO_MG_TREE_ATTN_MMA", "1");
+                EngineConfig c_off = engine_cfg(path, false, true);
+                c_off.prefill_chunk = 24;  // > 16 => async run_prefill path
+                EngineConfig c_on  = c_off;
+                c_on.spec.mode              = SpecMode::DFlash;
+                c_on.spec.dflash_model_path = df_dir.string();
+                c_on.spec.max_draft_k       = 7;
+                std::unique_ptr<MuseGlimmerEngine> e_off, e_on;
+                CHECK_OK(open_engine(c_off, &e_off));
+                CHECK_OK(open_engine(c_on, &e_on));
+                if (e_off && e_on) {
+                    CHECK_OK(e_off->start());
+                    CHECK_OK(e_on->start());
+                    for (uint32_t plen : {1u, 20u, 52u}) {
+                        const std::vector<int32_t> pr = make_prompt(plen, 50u + plen, V);
+                        std::vector<std::vector<int32_t>> o_off, o_on;
+                        std::vector<RequestMetrics>       m_off, m_on;
+                        std::vector<double>               f_off, f_on, w_off, w_on;
+                        CHECK(run_serve_batch(*e_off, {pr}, 8u, &o_off, &m_off, &f_off, &w_off));
+                        CHECK(run_serve_batch(*e_on, {pr}, 8u, &o_on, &m_on, &f_on, &w_on));
+                        CHECK(o_off[0].size() == 8u && o_off[0] == o_on[0]);
+                        CHECK(m_on[0].prompt_ms > 0.0 && m_on[0].prompt_ms + m_on[0].decode_ms <= w_on[0] + 1.0);
+                    }
+                    // max_tokens == 1 finishes inside prefill with decode_ms == 0.
+                    {
+                        std::vector<std::vector<int32_t>> o1;
+                        std::vector<RequestMetrics>       m1;
+                        std::vector<double>               f1, w1;
+                        CHECK(run_serve_batch(*e_on, {make_prompt(20u, 99u, V)}, 1u, &o1, &m1, &f1, &w1));
+                        CHECK(o1[0].size() == 1u && m1[0].prompt_ms > 0.0 && m1[0].decode_ms == 0.0);
+                    }
+                    e_off->stop();
+                    e_on->stop();
+                }
+            }
+
+            // 8c. Opt-in STATOR_MG_W12_BATCH_TREE=1: B=2, 3, 4 concurrent streams bit-identical vs solo reference,
+            //     and asserts batch_tree_steps strictly increased for each B (proving batched execution actually ran).
+            {
+                W12ScopedEnv e_bt("STATOR_MG_W12_BATCH_TREE", "1");
+                W12ScopedEnv e_no_mma("STATOR_NO_MG_TREE_ATTN_MMA", "1");
+                W12ScopedEnv e_no_suf("STATOR_NO_MG_DFLASH_SUFFIX", "1");
+                const std::vector<std::vector<int32_t>> prompts4 = {
+                    make_prompt(18u, 201u, V), make_prompt(25u, 202u, V),
+                    make_prompt(31u, 203u, V), make_prompt(22u, 204u, V)};
+                std::vector<std::vector<int32_t>> solo_ref(4);
+                {
+                    EngineConfig rc = engine_cfg(path, false, true);
+                    std::unique_ptr<MuseGlimmerEngine> re;
+                    CHECK_OK(open_engine(rc, &re));
+                    if (re) {
+                        CHECK_OK(re->start());
+                        for (size_t i = 0; i < 4; ++i) {
+                            std::vector<std::vector<int32_t>> o;
+                            std::vector<RequestMetrics>       m;
+                            std::vector<double>               f, w;
+                            CHECK(run_serve_batch(*re, {prompts4[i]}, 20u, &o, &m, &f, &w));
+                            solo_ref[i] = std::move(o[0]);
+                        }
+                        re->stop();
+                    }
+                }
+                EngineConfig bc = engine_cfg(path, false, true);
+                bc.max_num_seqs           = 4;
+                bc.spec.mode              = SpecMode::DFlash;
+                bc.spec.dflash_model_path = df_dir.string();
+                bc.spec.max_draft_k       = 7;
+                std::unique_ptr<MuseGlimmerEngine> be;
+                CHECK_OK(open_engine(bc, &be));
+                if (be) {
+                    CHECK_OK(be->start());
+                    for (uint32_t B : {2u, 3u, 4u}) {
+                        const uint64_t                    steps_before = be->report().batch_tree_steps;
+                        std::vector<std::vector<int32_t>> sub(prompts4.begin(), prompts4.begin() + B);
+                        std::vector<std::vector<int32_t>> outs;
+                        std::vector<RequestMetrics>       mets;
+                        std::vector<double>               fms, walls;
+                        CHECK(run_serve_batch(*be, sub, 20u, &outs, &mets, &fms, &walls));
+                        const uint64_t steps_after = be->report().batch_tree_steps;
+                        CHECK(steps_after > steps_before);
+                        CHECK(be->report().batch_tree_graph_captures <= kMgBatchTreeMaxGraphCaptures);
+                        bool all_exact = true;
+                        for (uint32_t i = 0; i < B; ++i) {
+                            if (outs[i] != solo_ref[i]) {
+                                all_exact = false;
+                                std::fprintf(stderr, "W12 batch_tree parity mismatch: B=%u stream=%u\n", B, i);
+                            }
+                        }
+                        CHECK(all_exact);
+                    }
+                    be->stop();
+                }
+            }
+        } else {
+            CHECK(false);
+        }
+    }
 }
 
 } // namespace
@@ -749,6 +1220,8 @@ int main(int argc, char** argv) {
     const RefModel ref(c, w);
     test_math(c);
     test_reference(ref, c);
+    test_w12_timing_property();
+    test_w12_batch_tree_planner_property();
 
     const fs::path dir = fs::current_path() / "mg_test_fixture";
     std::error_code ec;

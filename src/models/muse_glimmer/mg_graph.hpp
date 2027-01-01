@@ -88,6 +88,9 @@ struct MgEngineReport {
     bool     cuda_graphs_on = false;
     uint64_t graph_captures = 0;
     uint64_t graph_launches = 0;
+    uint64_t batch_tree_steps = 0;        // Wave 12 cross-slot batched tree verify steps executed
+    uint64_t batch_tree_slots_total = 0;  // total slots verified across batched tree steps
+    uint32_t batch_tree_graph_captures = 0;
     uint32_t spec_k         = 0;  // DFlash-2 max draft length (1..15; 0 when off)
     uint64_t dflash_bytes   = 0;  // drafter device bytes (weights + KV rings + workspace)
     uint64_t dflash_graph_captures = 0;

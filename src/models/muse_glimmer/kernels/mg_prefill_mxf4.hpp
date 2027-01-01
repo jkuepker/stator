@@ -396,6 +396,14 @@ Status mg_nvfp4_prefill_mxf4_qkvg(cudaStream_t stream, const MgMxf4Rows& a, cons
 Status mg_nvfp4_prefill_mxf4_gate_up_swiglu(cudaStream_t stream, const MgMxf4Rows& a, const MgNvfp4Weight& w_gate,
                                             const MgNvfp4Weight& w_up, uint16_t* out_bf16);
 
+// Wave 12 BM128 split-column fused Gate + Up + SwiGLU prefill projection (BF16 out, ONE launch over shared quantized
+// `a`): splits 64 gate + 64 up columns per BM128 CTA (same 64 FP32 accumulators/thread as plain BM128 GEMM => STACK:0
+// LOCAL:0, REG <= 128, kGKt=2 for T=1 when k % 128 == 0). 0-bit identical to mg_nvfp4_prefill_mxf4_gemm(gate) +
+// mg_nvfp4_prefill_mxf4_gemm(up) + mg_swiglu_exact (and feeding its output to mg_nvfp4_prefill_mxf4_quant_rows is
+// 0-bit identical to unfused gate_up + mg_swiglu_mxf4_quant_rows).
+Status mg_nvfp4_prefill_mxf4_gate_up_swiglu_bm128(cudaStream_t stream, const MgMxf4Rows& a, const MgNvfp4Weight& w_gate,
+                                                  const MgNvfp4Weight& w_up, uint16_t* out_bf16);
+
 // Tile config the automatic selection would pick for (rows, n, terms, out_dtype) on the current device (0 / 1 / 2;
 // diagnostics / benches). Returns 1 (BM 64) when the device cannot be queried.
 uint32_t mg_nvfp4_prefill_mxf4_auto_tile(uint32_t rows, uint32_t n, uint32_t terms, DType out_dtype) noexcept;
@@ -416,9 +424,10 @@ void mg_nvfp4_prefill_cublaslt_cache_stats(uint64_t* hits, uint64_t* misses, uin
 
 // Test-only resource audit over every instantiated kernel of mg_prefill_mxf4.cu (2 x 6 register-resident quantizers +
 // 2 wide quantizers + 3 x 2 x 2 GEMMs (kGKt=1) + 4 x 2 GEMMs (kGKt=2) + 3 x 2 qkvg + 2 x 2 gate_up_swiglu +
-// 1 dequant + 2 x 2 x 2 fused norm + quant + 2 ops x 2 T x 6 fused gate + quant + 2 x 2 vectorized res norm + quant = 81):
+// 3 BM128 split-col gate_up_swiglu (T1 g1/g2, T2 g1) + 1 dequant + 2 x 2 x 2 fused norm + quant +
+// 2 ops x 2 T x 6 fused gate + quant + 2 x 2 vectorized res norm + quant = 84):
 // max localSizeBytes (must be 0), max numRegs, number of kernels inspected.
-inline constexpr uint32_t kMgMxf4NumKernels = 81;
+inline constexpr uint32_t kMgMxf4NumKernels = 84;
 Status mg_prefill_mxf4_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs, uint32_t* num_kernels);
 
 }  // namespace stator::muse_glimmer::kernels
