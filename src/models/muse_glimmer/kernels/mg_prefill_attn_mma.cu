@@ -545,28 +545,38 @@ __device__ __forceinline__ uint32_t reuse_q_off(uint32_t row, uint32_t part) {
     return row * GqaReuseCfg::kQRowBytes + ((part + row) & 15u) * 16u;
 }
 
-// First visible key of the CTA (that of its first grouped row; paged full attention: 0).
+// First key visible to the query at position qp (paged full attention: 0).
 template <bool kPaged>
-__device__ __forceinline__ int32_t reuse_key_min(const GqaMmaArgs& a) {
+__device__ __forceinline__ int64_t reuse_key_lo(const GqaMmaArgs& a, int64_t qp) {
+    if constexpr (kPaged) {
+        return 0;
+    } else {
+        return mg_c2r1_swa_key_lo64(qp, a.base, a.ring_cap, a.window);
+    }
+}
+
+// First visible key of the CTA (that of its first grouped row).
+template <bool kPaged>
+__device__ __forceinline__ int64_t reuse_key_min(const GqaMmaArgs& a) {
     const uint32_t f0 = (gridDim.x - 1u - blockIdx.x) * GqaReuseCfg::kBM;
-    return gqa_mma_key_lo<kPaged>(a, a.base + int32_t(f0 / a.G));
+    return reuse_key_lo<kPaged>(a, mg_reuse_row_pos(a.base, f0, a.G));
 }
 
 // First key of the CTA's tile grid, on the absolute 64-key grid.
 template <bool kPaged>
-__device__ __forceinline__ int32_t reuse_t_base(const GqaMmaArgs& a) {
-    return mg_c2r1_tile_anchor(reuse_key_min<kPaged>(a), GqaReuseCfg::kBK - 1u);
+__device__ __forceinline__ int64_t reuse_t_base(const GqaMmaArgs& a) {
+    return mg_reuse_tile_base(reuse_key_min<kPaged>(a), GqaReuseCfg::kBK);
 }
 
 // Issues the K (kV = false; also writes the paged validity bytes) or V tile of keys [t0, t0 + 64) into s_dst. Keys
 // outside [key_min, blk_hi) are zero-filled. Returns false when this thread's key is inside the range but unmapped.
 template <bool kPaged, bool kV>
-__device__ __forceinline__ bool reuse_issue(const GqaMmaArgs& a, uint32_t g, uint32_t s_dst, uint8_t* flags, int32_t t0,
-                                            int32_t key_min, int32_t blk_hi, uint32_t tid) {
+__device__ __forceinline__ bool reuse_issue(const GqaMmaArgs& a, uint32_t g, uint32_t s_dst, uint8_t* flags, int64_t t0,
+                                            int64_t key_min, int64_t blk_hi, uint32_t tid) {
     using C = GqaReuseCfg;
     if (tid >= C::kLoadThrs) return true;
     const uint32_t  key  = tid / C::kLPK, sub = tid % C::kLPK;
-    const int32_t   p    = t0 + int32_t(key);
+    const int64_t   p    = t0 + int64_t(key);
     const uint16_t* kr   = a.q;  // valid dummy source for zero-fill copies (never read)
     const uint16_t* vr   = a.q;
     bool            have = false;
@@ -611,9 +621,7 @@ __global__ void mg_prefill_gqa_attn_kvreuse_kernel(const GqaMmaArgs a) {
             }
             cp_async16(s_base + reuse_q_off(row, part), src, sz);
         }
-        const int32_t qp_last = a.base + int32_t((f_end - 1u) / a.G);
-        const int32_t blk_hi  = qp_last + 1;
-        return uint32_t((blk_hi - reuse_t_base<kPaged>(a) + int32_t(C::kBK) - 1) / int32_t(C::kBK));
+        return mg_reuse_num_tiles(reuse_t_base<kPaged>(a), mg_reuse_row_pos(a.base, f_end - 1u, a.G) + 1, C::kBK);
     }();
 
     bool all_valid;
@@ -621,7 +629,7 @@ __global__ void mg_prefill_gqa_attn_kvreuse_kernel(const GqaMmaArgs a) {
         const uint32_t n_flat = a.T * a.G;
         const uint32_t f0     = (gridDim.x - 1u - blockIdx.x) * C::kBM;
         const uint32_t f_end  = (f0 + C::kBM < n_flat) ? f0 + C::kBM : n_flat;
-        const int32_t  blk_hi = a.base + int32_t((f_end - 1u) / a.G) + 1;
+        const int64_t  blk_hi = mg_reuse_row_pos(a.base, f_end - 1u, a.G) + 1;
         const bool     k_ok   = reuse_issue<kPaged, false>(a, blockIdx.y, s_base + C::kKOff, gqa_smem + C::kFlagOff,
                                                            reuse_t_base<kPaged>(a), reuse_key_min<kPaged>(a), blk_hi,
                                                            threadIdx.x);
@@ -636,12 +644,12 @@ __global__ void mg_prefill_gqa_attn_kvreuse_kernel(const GqaMmaArgs a) {
     float mA = -INFINITY, mB = -INFINITY, lA = 0.0f, lB = 0.0f;
 
     for (uint32_t it = 0; it < n_tiles; ++it) {
-        const int32_t t0 = reuse_t_base<kPaged>(a) + int32_t(it * C::kBK);
+        const int64_t t0 = reuse_t_base<kPaged>(a) + int64_t(it) * int64_t(C::kBK);
         {
             const uint32_t n_flat = a.T * a.G;
             const uint32_t f0     = (gridDim.x - 1u - blockIdx.x) * C::kBM;
             const uint32_t f_end  = (f0 + C::kBM < n_flat) ? f0 + C::kBM : n_flat;
-            const int32_t  blk_hi = a.base + int32_t((f_end - 1u) / a.G) + 1;
+            const int64_t  blk_hi = mg_reuse_row_pos(a.base, f_end - 1u, a.G) + 1;
             (void)reuse_issue<kPaged, true>(a, blockIdx.y, s_base + C::kVOff, gqa_smem + C::kFlagOff, t0,
                                             reuse_key_min<kPaged>(a), blk_hi, threadIdx.x);
             cp_async_commit();
@@ -670,37 +678,30 @@ __global__ void mg_prefill_gqa_attn_kvreuse_kernel(const GqaMmaArgs a) {
 
             const uint32_t n_flat   = a.T * a.G;
             const uint32_t f0       = (gridDim.x - 1u - blockIdx.x) * C::kBM;
-            const int32_t  qp_first = a.base + int32_t(f0 / a.G);
-            bool           full_tile = all_valid && t0 + int32_t(C::kBK) - 1 <= qp_first;
-            if constexpr (!kPaged) {  // no row's window may start inside the tile
-                const uint32_t f_last = (f0 + C::kBM < n_flat ? f0 + C::kBM : n_flat) - 1u;
-                full_tile = full_tile && t0 >= gqa_mma_key_lo<kPaged>(a, a.base + int32_t(f_last / a.G));
-            }
-            if (full_tile) {
+            const uint32_t f_end    = (f0 + C::kBM < n_flat) ? f0 + C::kBM : n_flat;
+            const int64_t  lo_last  = reuse_key_lo<kPaged>(a, mg_reuse_row_pos(a.base, f_end - 1u, a.G));
+            if (all_valid && mg_reuse_full_tile(t0, C::kBK, mg_reuse_row_pos(a.base, f0, a.G), lo_last)) {
 #pragma unroll
                 for (uint32_t nt = 0; nt < C::kNT; ++nt) {
 #pragma unroll
                     for (uint32_t c = 0; c < 4u; ++c) s[nt][c] *= a.scale_log2;
                 }
             } else {
-                const uint32_t       f_end = (f0 + C::kBM < n_flat) ? f0 + C::kBM : n_flat;
                 const uint32_t       grp = lane >> 2, tig = lane & 3u;
-                const uint32_t       fA = f0 + warp * 16u + grp, fB = fA + 8u;
-                const int32_t        qpA   = fA < f_end ? a.base + int32_t(fA / a.G) : -1;
-                const int32_t        qpB   = fB < f_end ? a.base + int32_t(fB / a.G) : -1;
-                const int32_t        hiA   = qpA - t0;
-                const int32_t        hiB   = qpB - t0;
-                const int32_t        loA   = gqa_mma_key_lo<kPaged>(a, qpA < 0 ? 0 : qpA) - t0;  // paged: <= 0
-                const int32_t        loB   = gqa_mma_key_lo<kPaged>(a, qpB < 0 ? 0 : qpB) - t0;
+                const uint32_t       fA  = f0 + warp * 16u + grp, fB = fA + 8u;
+                const int64_t        qpA = mg_reuse_row_pos(a.base, fA, a.G);
+                const int64_t        qpB = mg_reuse_row_pos(a.base, fB, a.G);
+                const MgKeySpan      kA  = mg_reuse_key_span(fA < f_end, qpA, reuse_key_lo<kPaged>(a, qpA), t0, C::kBK);
+                const MgKeySpan      kB  = mg_reuse_key_span(fB < f_end, qpB, reuse_key_lo<kPaged>(a, qpB), t0, C::kBK);
                 const uint8_t* const flags = gqa_smem + C::kFlagOff;
 #pragma unroll
                 for (uint32_t nt = 0; nt < C::kNT; ++nt) {
 #pragma unroll
                     for (uint32_t c = 0; c < 4u; ++c) {
                         const int32_t j   = int32_t(nt * 8u + tig * 2u + (c & 1u));
-                        bool          vis = c < 2u ? (j <= hiA) : (j <= hiB);
+                        bool          vis = j <= (c < 2u ? kA.hi : kB.hi);
                         if constexpr (kPaged) vis = vis && flags[uint32_t(j)] != uint8_t(0);
-                        else vis = vis && j >= (c < 2u ? loA : loB);
+                        else vis = vis && j >= (c < 2u ? kA.lo : kB.lo);
                         s[nt][c] = vis ? s[nt][c] * a.scale_log2 : -INFINITY;
                     }
                 }
@@ -762,9 +763,9 @@ __global__ void mg_prefill_gqa_attn_kvreuse_kernel(const GqaMmaArgs a) {
             const uint32_t n_flat = a.T * a.G;
             const uint32_t f0     = (gridDim.x - 1u - blockIdx.x) * C::kBM;
             const uint32_t f_end  = (f0 + C::kBM < n_flat) ? f0 + C::kBM : n_flat;
-            const int32_t  blk_hi = a.base + int32_t((f_end - 1u) / a.G) + 1;
+            const int64_t  blk_hi = mg_reuse_row_pos(a.base, f_end - 1u, a.G) + 1;
             k_ok = reuse_issue<kPaged, false>(a, blockIdx.y, s_base + C::kKOff, gqa_smem + C::kFlagOff,
-                                              t0 + int32_t(C::kBK), reuse_key_min<kPaged>(a), blk_hi, threadIdx.x);
+                                              t0 + int64_t(C::kBK), reuse_key_min<kPaged>(a), blk_hi, threadIdx.x);
         }
         cp_async_commit();
 
