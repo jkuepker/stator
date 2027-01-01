@@ -4525,11 +4525,20 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
     I.g12_prefill_attn_gate_fuse = I.g12_prefill_attn_fast && kn::mg_prefill_attn_gate_fuse_enabled();
     I.w10_quant_opt              = !mg_w10_killed(std::getenv(kMgNoW10QuantOptEnv));
     I.w10_rope_rows              = !mg_w10_killed(std::getenv(kMgNoW10RopeFuseEnv));
-    //   Wave 12 opt-ins (all default OFF; kill switches win; batch_tree disabled under hybrid W4A16 to preserve G1):
-    I.w12_batch_tree = !I.tp && I.tree_verify && !I.hybrid_w4a16_guq && !I.hybrid_w4a16_q_only &&
-                       env_flag(kMgW12BatchTreeEnv) && !env_flag(kMgNoW12BatchTreeEnv);
-    I.w12_prefill_first_tok   = env_flag(kMgW12PrefillFirstTokEnv) && !env_flag(kMgNoW12PrefillFirstTokEnv);
-    I.w12_fused_gate_up_bm128 = I.mxf4_prefill && env_flag(kMgW12FusedGateUpBm128Env) && !env_flag(kMgNoW12FusedGateUpBm128Env);
+    //   Wave 12: BM128 split-col gate_up_swiglu (0-bit exact, +5.7% 4K prefill) and cross-slot batched tree verify
+    //   (+25..28% c=4 agg decode, 0-bit exact vs solo, disabled under hybrid W4A16) promoted to default ON after live
+    //   spark1 30B A/B; explicit =0 or STATOR_NO_MG_W12_*=1 disables. prefill_first_tok stays opt-in OFF (shifted 4K
+    //   token 0 acceptance).
+    {
+        const char* bte    = std::getenv(kMgW12BatchTreeEnv);
+        const bool  bt_off = (bte != nullptr && bte[0] == '0' && bte[1] == '\0');
+        I.w12_batch_tree   = !I.tp && I.tree_verify && !I.hybrid_w4a16_guq && !I.hybrid_w4a16_q_only && !bt_off &&
+                           !env_flag(kMgNoW12BatchTreeEnv);
+        const char* gue           = std::getenv(kMgW12FusedGateUpBm128Env);
+        const bool  gu_off        = (gue != nullptr && gue[0] == '0' && gue[1] == '\0');
+        I.w12_fused_gate_up_bm128 = I.mxf4_prefill && !gu_off && !env_flag(kMgNoW12FusedGateUpBm128Env);
+    }
+    I.w12_prefill_first_tok = env_flag(kMgW12PrefillFirstTokEnv) && !env_flag(kMgNoW12PrefillFirstTokEnv);
     //   The R = 1 GEMV head is not the W4A4 head: R = 1 decode must take the same lm_head + argmax as R = 2..64 verify.
     if (I.verify_mxf4) I.lmhead_r1_gemv = false;
     //   commit || ingest: only tree steps overlap (aux stream + events of `ovl`, created here when prefill_overlap did
