@@ -210,14 +210,55 @@ Status VmmSlabPool::create(const VmmSlabConfig& cfg, std::unique_ptr<VmmSlabPool
     VmmSlabConfig resolved_cfg = cfg;
     resolved_cfg.alignment_bytes = eff_align;
 
-    std::unique_ptr<VmmSlabPool> pool(new VmmSlabPool(resolved_cfg, caps, pcfg));
+    std::unique_ptr<VmmSlabPool> pool(new VmmSlabPool(resolved_cfg, caps, pcfg, nullptr));
+    *out = std::move(pool);
+    return Status::Ok();
+}
+
+Status VmmSlabPool::create_with_ops(const VmmSlabConfig& cfg, const VmmBackendOps& ops,
+                                    std::unique_ptr<VmmSlabPool>* out) {
+    if (out == nullptr) return Status::Err(ErrorCode::InvalidArgument, "VmmSlabPool::create_with_ops: null out");
+    out->reset();
+    if (ops.reserve_va == nullptr || ops.free_va == nullptr || ops.create_granule == nullptr ||
+        ops.destroy_granule == nullptr || ops.map_granule == nullptr || ops.unmap_granule == nullptr) {
+        return Status::Err(ErrorCode::InvalidArgument, "VmmSlabPool::create_with_ops: incomplete backend ops");
+    }
+    if (cfg.device_id < 0) {
+        return Status::Err(ErrorCode::InvalidArgument, "VmmSlabPool::create_with_ops: negative device_id");
+    }
+    if (cfg.max_granules == 0u) {
+        return Status::Err(ErrorCode::InvalidArgument, "VmmSlabPool::create_with_ops: max_granules must be > 0");
+    }
+    if (!detail::is_pow2(cfg.alignment_bytes) || cfg.granule_bytes == 0u ||
+        (cfg.granule_bytes % cfg.alignment_bytes) != 0u) {
+        return Status::Err(ErrorCode::InvalidArgument,
+                           "VmmSlabPool::create_with_ops: granule_bytes must be a positive multiple of pow2 alignment");
+    }
+
+    VmmCapabilities caps{};
+    caps.supported             = true;
+    caps.host_fallback         = true;
+    caps.min_granularity_bytes = cfg.alignment_bytes;
+    caps.rec_granularity_bytes = cfg.alignment_bytes;
+
+    armature::cache::ChunkedSlabConfig pcfg{};
+    pcfg.granule_bytes   = cfg.granule_bytes;
+    pcfg.alignment_bytes = cfg.alignment_bytes;
+    pcfg.max_granules    = cfg.max_granules;
+
+    std::unique_ptr<VmmSlabPool> pool(new VmmSlabPool(cfg, caps, pcfg, &ops));
     *out = std::move(pool);
     return Status::Ok();
 }
 
 VmmSlabPool::VmmSlabPool(const VmmSlabConfig& cfg, const VmmCapabilities& caps,
-                         const armature::cache::ChunkedSlabConfig& planner_cfg)
-    : cfg_(cfg), caps_(caps), eff_align_(planner_cfg.alignment_bytes), planner_(planner_cfg) {}
+                         const armature::cache::ChunkedSlabConfig& planner_cfg, const VmmBackendOps* custom_ops)
+    : cfg_(cfg),
+      caps_(caps),
+      ops_(custom_ops != nullptr ? *custom_ops : VmmBackendOps{}),
+      has_custom_ops_(custom_ops != nullptr),
+      eff_align_(planner_cfg.alignment_bytes),
+      planner_(planner_cfg) {}
 
 VmmSlabPool::~VmmSlabPool() {
     std::vector<uint32_t> live_ids;
@@ -254,6 +295,17 @@ Status VmmSlabPool::reserve_va(uint64_t reserved_bytes, VaRegion* out) {
     }
     VaRegion reg{};
     reg.reserved_bytes = reserved_bytes;
+    if (has_custom_ops_) {
+        const Status st =
+            ops_.reserve_va(ops_.ctx, reserved_bytes, eff_align_, &reg.base_va, &reg.raw_alloc, &reg.raw_size);
+        if (!st.ok()) return st;
+        if (reg.base_va == 0u || (reg.base_va % eff_align_) != 0u) {
+            (void)ops_.free_va(ops_.ctx, reg.base_va, reserved_bytes, reg.raw_alloc, reg.raw_size);
+            return Status::Err(ErrorCode::BackendError, "vmm_slab: backend returned invalid/unaligned VA");
+        }
+        *out = reg;
+        return Status::Ok();
+    }
 #if STATOR_HAS_CUDA
     const VmmDriverApi& api = vmm_driver();
     if (!api.ok || !ensure_cuda_context(cfg_.device_id)) {
@@ -286,18 +338,27 @@ Status VmmSlabPool::reserve_va(uint64_t reserved_bytes, VaRegion* out) {
     return Status::Ok();
 }
 
-void VmmSlabPool::free_va(const VaRegion& r) noexcept {
-    if (r.base_va == 0u || r.reserved_bytes == 0u) return;
+Status VmmSlabPool::free_va(const VaRegion& r) noexcept {
+    if (r.base_va == 0u || r.reserved_bytes == 0u) return Status::Ok();
+    if (has_custom_ops_) {
+        return ops_.free_va(ops_.ctx, r.base_va, r.reserved_bytes, r.raw_alloc, r.raw_size);
+    }
 #if STATOR_HAS_CUDA
     const VmmDriverApi& api = vmm_driver();
-    if (api.ok && ensure_cuda_context(cfg_.device_id)) {
-        (void)api.mem_address_free(static_cast<CUdeviceptr>(r.base_va), static_cast<size_t>(r.reserved_bytes));
+    if (!api.ok || !ensure_cuda_context(cfg_.device_id)) {
+        return Status::Err(ErrorCode::BackendError, "vmm_slab: CUDA context unavailable");
     }
+    const CUresult cr =
+        api.mem_address_free(static_cast<CUdeviceptr>(r.base_va), static_cast<size_t>(r.reserved_bytes));
+    if (cr != CUDA_SUCCESS) return cu_err(api, cr, "cuMemAddressFree");
 #else
     if (r.raw_alloc != nullptr && r.raw_size > 0u) {
-        (void)::munmap(r.raw_alloc, static_cast<size_t>(r.raw_size));
+        if (::munmap(r.raw_alloc, static_cast<size_t>(r.raw_size)) != 0) {
+            return Status::Err(ErrorCode::IoError, "vmm_slab: host munmap failed");
+        }
     }
 #endif
+    return Status::Ok();
 }
 
 void VmmSlabPool::rollback_ops(const std::vector<armature::cache::SlabOp>& ops, size_t count) noexcept {
@@ -310,31 +371,42 @@ void VmmSlabPool::rollback_ops(const std::vector<armature::cache::SlabOp>& ops, 
             const auto rit = regions_.find(op.region);
             if (rit != regions_.end()) {
                 const uint64_t va = rit->second.base_va + op.virtual_offset;
+                if (has_custom_ops_) {
+                    (void)ops_.unmap_granule(ops_.ctx, va, cfg_.granule_bytes);
+                } else {
 #if STATOR_HAS_CUDA
-                if (api.ok) (void)api.mem_unmap(static_cast<CUdeviceptr>(va), static_cast<size_t>(cfg_.granule_bytes));
+                    if (api.ok) (void)api.mem_unmap(static_cast<CUdeviceptr>(va), static_cast<size_t>(cfg_.granule_bytes));
 #else
-                (void)::mprotect(reinterpret_cast<void*>(static_cast<uintptr_t>(va)),
-                                 static_cast<size_t>(cfg_.granule_bytes), PROT_NONE);
+                    (void)::mprotect(reinterpret_cast<void*>(static_cast<uintptr_t>(va)),
+                                     static_cast<size_t>(cfg_.granule_bytes), PROT_NONE);
 #endif
+                }
                 mapped_slots_.erase(SlotKey{op.region, op.virtual_offset});
             }
         } else if (op.kind == armature::cache::SlabOpKind::Create) {
             const auto hit = handles_.find(op.granule);
             if (hit != handles_.end()) {
+                if (has_custom_ops_) {
+                    (void)ops_.destroy_granule(ops_.ctx, hit->second);
+                } else {
 #if STATOR_HAS_CUDA
-                if (api.ok) (void)api.mem_release(static_cast<CUmemGenericAllocationHandle>(hit->second));
+                    if (api.ok) (void)api.mem_release(static_cast<CUmemGenericAllocationHandle>(hit->second));
 #endif
+                }
                 handles_.erase(hit);
+                if (physical_bytes_ >= cfg_.granule_bytes) physical_bytes_ -= cfg_.granule_bytes;
             }
         }
     }
 }
 
-Status VmmSlabPool::execute_ops(const std::vector<armature::cache::SlabOp>& ops, bool rollback_on_error) {
+Status VmmSlabPool::execute_ops(const std::vector<armature::cache::SlabOp>& ops, bool rollback_on_error,
+                                size_t* out_completed) {
+    if (out_completed != nullptr) *out_completed = 0u;
     if (ops.empty()) return Status::Ok();
 #if STATOR_HAS_CUDA
     const VmmDriverApi& api = vmm_driver();
-    if (!api.ok || !ensure_cuda_context(cfg_.device_id)) {
+    if (!has_custom_ops_ && (!api.ok || !ensure_cuda_context(cfg_.device_id))) {
         return Status::Err(ErrorCode::BackendError, "vmm_slab: CUDA driver unavailable");
     }
     const CUmemAllocationProp prop   = make_alloc_prop(cfg_.device_id);
@@ -346,17 +418,25 @@ Status VmmSlabPool::execute_ops(const std::vector<armature::cache::SlabOp>& ops,
         Status st = Status::Ok();
         switch (op.kind) {
             case armature::cache::SlabOpKind::Create: {
+                if (has_custom_ops_) {
+                    uint64_t handle = 0u;
+                    st = ops_.create_granule(ops_.ctx, cfg_.granule_bytes, &handle);
+                    if (!st.ok()) break;
+                    handles_[op.granule] = handle;
+                } else {
 #if STATOR_HAS_CUDA
-                CUmemGenericAllocationHandle handle = 0;
-                const CUresult r = api.mem_create(&handle, static_cast<size_t>(cfg_.granule_bytes), &prop, 0);
-                if (r != CUDA_SUCCESS) {
-                    st = cu_err(api, r, "cuMemCreate");
-                    break;
-                }
-                handles_[op.granule] = static_cast<uint64_t>(handle);
+                    CUmemGenericAllocationHandle handle = 0;
+                    const CUresult r = api.mem_create(&handle, static_cast<size_t>(cfg_.granule_bytes), &prop, 0);
+                    if (r != CUDA_SUCCESS) {
+                        st = cu_err(api, r, "cuMemCreate");
+                        break;
+                    }
+                    handles_[op.granule] = static_cast<uint64_t>(handle);
 #else
-                handles_[op.granule] = 1u;
+                    handles_[op.granule] = 1u;
 #endif
+                }
+                physical_bytes_ += cfg_.granule_bytes;
                 ++total_creates_;
                 break;
             }
@@ -368,27 +448,32 @@ Status VmmSlabPool::execute_ops(const std::vector<armature::cache::SlabOp>& ops,
                     break;
                 }
                 const uint64_t va = rit->second.base_va + op.virtual_offset;
+                if (has_custom_ops_) {
+                    st = ops_.map_granule(ops_.ctx, va, cfg_.granule_bytes, hit->second);
+                    if (!st.ok()) break;
+                } else {
 #if STATOR_HAS_CUDA
-                const CUdeviceptr dptr = static_cast<CUdeviceptr>(va);
-                const CUresult rm = api.mem_map(dptr, static_cast<size_t>(cfg_.granule_bytes), 0,
-                                                static_cast<CUmemGenericAllocationHandle>(hit->second), 0);
-                if (rm != CUDA_SUCCESS) {
-                    st = cu_err(api, rm, "cuMemMap");
-                    break;
-                }
-                const CUresult ra = api.mem_set_access(dptr, static_cast<size_t>(cfg_.granule_bytes), &access, 1);
-                if (ra != CUDA_SUCCESS) {
-                    (void)api.mem_unmap(dptr, static_cast<size_t>(cfg_.granule_bytes));
-                    st = cu_err(api, ra, "cuMemSetAccess");
-                    break;
-                }
+                    const CUdeviceptr dptr = static_cast<CUdeviceptr>(va);
+                    const CUresult rm = api.mem_map(dptr, static_cast<size_t>(cfg_.granule_bytes), 0,
+                                                    static_cast<CUmemGenericAllocationHandle>(hit->second), 0);
+                    if (rm != CUDA_SUCCESS) {
+                        st = cu_err(api, rm, "cuMemMap");
+                        break;
+                    }
+                    const CUresult ra = api.mem_set_access(dptr, static_cast<size_t>(cfg_.granule_bytes), &access, 1);
+                    if (ra != CUDA_SUCCESS) {
+                        (void)api.mem_unmap(dptr, static_cast<size_t>(cfg_.granule_bytes));
+                        st = cu_err(api, ra, "cuMemSetAccess");
+                        break;
+                    }
 #else
-                if (::mprotect(reinterpret_cast<void*>(static_cast<uintptr_t>(va)),
-                               static_cast<size_t>(cfg_.granule_bytes), PROT_READ | PROT_WRITE) != 0) {
-                    st = Status::Err(ErrorCode::OutOfMemory, "vmm_slab: host mprotect(RW) failed");
-                    break;
-                }
+                    if (::mprotect(reinterpret_cast<void*>(static_cast<uintptr_t>(va)),
+                                   static_cast<size_t>(cfg_.granule_bytes), PROT_READ | PROT_WRITE) != 0) {
+                        st = Status::Err(ErrorCode::OutOfMemory, "vmm_slab: host mprotect(RW) failed");
+                        break;
+                    }
 #endif
+                }
                 mapped_slots_[SlotKey{op.region, op.virtual_offset}] = op.granule;
                 ++total_maps_;
                 break;
@@ -400,17 +485,25 @@ Status VmmSlabPool::execute_ops(const std::vector<armature::cache::SlabOp>& ops,
                     break;
                 }
                 const uint64_t va = rit->second.base_va + op.virtual_offset;
+                if (has_custom_ops_) {
+                    st = ops_.unmap_granule(ops_.ctx, va, cfg_.granule_bytes);
+                    if (!st.ok()) break;
+                } else {
 #if STATOR_HAS_CUDA
-                const CUresult ru = api.mem_unmap(static_cast<CUdeviceptr>(va),
-                                                  static_cast<size_t>(cfg_.granule_bytes));
-                if (ru != CUDA_SUCCESS) {
-                    st = cu_err(api, ru, "cuMemUnmap");
-                    break;
-                }
+                    const CUresult ru = api.mem_unmap(static_cast<CUdeviceptr>(va),
+                                                      static_cast<size_t>(cfg_.granule_bytes));
+                    if (ru != CUDA_SUCCESS) {
+                        st = cu_err(api, ru, "cuMemUnmap");
+                        break;
+                    }
 #else
-                (void)::mprotect(reinterpret_cast<void*>(static_cast<uintptr_t>(va)),
-                                 static_cast<size_t>(cfg_.granule_bytes), PROT_NONE);
+                    if (::mprotect(reinterpret_cast<void*>(static_cast<uintptr_t>(va)),
+                                   static_cast<size_t>(cfg_.granule_bytes), PROT_NONE) != 0) {
+                        st = Status::Err(ErrorCode::IoError, "vmm_slab: host mprotect(NONE) failed");
+                        break;
+                    }
 #endif
+                }
                 mapped_slots_.erase(SlotKey{op.region, op.virtual_offset});
                 ++total_unmaps_;
                 break;
@@ -421,23 +514,35 @@ Status VmmSlabPool::execute_ops(const std::vector<armature::cache::SlabOp>& ops,
                     st = Status::Err(ErrorCode::BackendError, "vmm_slab: Destroy references missing handle");
                     break;
                 }
+                if (has_custom_ops_) {
+                    st = ops_.destroy_granule(ops_.ctx, hit->second);
+                    if (!st.ok()) break;
+                } else {
 #if STATOR_HAS_CUDA
-                const CUresult rd = api.mem_release(static_cast<CUmemGenericAllocationHandle>(hit->second));
-                if (rd != CUDA_SUCCESS) {
-                    st = cu_err(api, rd, "cuMemRelease");
-                    break;
-                }
+                    const CUresult rd = api.mem_release(static_cast<CUmemGenericAllocationHandle>(hit->second));
+                    if (rd != CUDA_SUCCESS) {
+                        st = cu_err(api, rd, "cuMemRelease");
+                        break;
+                    }
 #endif
+                }
                 handles_.erase(hit);
+                if (physical_bytes_ >= cfg_.granule_bytes) physical_bytes_ -= cfg_.granule_bytes;
                 ++total_destroys_;
                 break;
             }
         }
         if (!st.ok()) {
-            if (rollback_on_error) rollback_ops(ops, i);
+            if (rollback_on_error) {
+                rollback_ops(ops, i);
+                if (out_completed != nullptr) *out_completed = 0u;
+            } else if (out_completed != nullptr) {
+                *out_completed = i;
+            }
             return st;
         }
     }
+    if (out_completed != nullptr) *out_completed = ops.size();
     return Status::Ok();
 }
 
@@ -500,10 +605,26 @@ Status VmmSlabPool::shrink(uint32_t region, uint64_t bytes) {
     if (regions_.find(region) == regions_.end()) {
         return Status::Err(ErrorCode::InvalidArgument, "vmm_slab shrink: unknown region");
     }
+    const armature::cache::ChunkedSlabPlanner saved_planner = planner_;
+    const uint64_t                            orig_mapped   = saved_planner.mapped_bytes(region);
     std::vector<armature::cache::SlabOp> ops;
     const Status ps = planner_.shrink(region, bytes, &ops);
     if (!ps.ok()) return ps;
-    return execute_ops(ops, /*rollback_on_error=*/false);
+
+    size_t completed = 0u;
+    const Status es = execute_ops(ops, /*rollback_on_error=*/false, &completed);
+    if (!es.ok()) {
+        // Reconcile planner_ to reflect ONLY the `completed` tail granules that actually unmapped (pushed to free_).
+        planner_ = saved_planner;
+        if (completed > 0u) {
+            const uint64_t unmapped_bytes = uint64_t(completed) * cfg_.granule_bytes;
+            const uint64_t remain_bytes   = (orig_mapped > unmapped_bytes) ? (orig_mapped - unmapped_bytes) : 0u;
+            std::vector<armature::cache::SlabOp> replay_ops;
+            (void)planner_.shrink(region, remain_bytes, &replay_ops);
+        }
+        return es;
+    }
+    return Status::Ok();
 }
 
 Status VmmSlabPool::lease_scratch(uint64_t bytes, uint32_t* out_region) {
@@ -536,7 +657,7 @@ Status VmmSlabPool::lease_scratch(uint64_t bytes, uint32_t* out_region) {
 
     const Status es = execute_ops(ops, /*rollback_on_error=*/true);
     if (!es.ok()) {
-        free_va(va_reg);
+        (void)free_va(va_reg);
         regions_.erase(region_id);
         planner_ = saved_planner;
         return es;
@@ -549,21 +670,63 @@ Status VmmSlabPool::release(uint32_t region) {
     const auto rit = regions_.find(region);
     if (rit == regions_.end()) return Status::Err(ErrorCode::InvalidArgument, "vmm_slab release: unknown region");
 
+    const armature::cache::ChunkedSlabPlanner saved_planner = planner_;
+    const uint64_t                            orig_mapped   = saved_planner.mapped_bytes(region);
     std::vector<armature::cache::SlabOp> ops;
     const Status ps = planner_.release(region, &ops);
     if (!ps.ok()) return ps;
 
-    const Status es = execute_ops(ops, /*rollback_on_error=*/false);
+    size_t completed = 0u;
+    const Status es = execute_ops(ops, /*rollback_on_error=*/false, &completed);
+    if (!es.ok()) {
+        // Keep the region and its VA reservation alive with ONLY the remaining still-mapped granules so neither VA
+        // nor physical chunks are leaked; already-unmapped tail granules move cleanly to free_.
+        planner_ = saved_planner;
+        if (completed > 0u) {
+            const uint64_t unmapped_bytes = uint64_t(completed) * cfg_.granule_bytes;
+            const uint64_t remain_bytes   = (orig_mapped > unmapped_bytes) ? (orig_mapped - unmapped_bytes) : 0u;
+            std::vector<armature::cache::SlabOp> replay_ops;
+            (void)planner_.shrink(region, remain_bytes, &replay_ops);
+        }
+        return es;
+    }
+
     const VaRegion va = rit->second;
+    const Status   fs = free_va(va);
+    if (!fs.ok()) {
+        // All granules were unmapped, but VA free failed: retain the empty region so caller can retry release().
+        planner_ = saved_planner;
+        if (orig_mapped > 0u) {
+            std::vector<armature::cache::SlabOp> replay_ops;
+            (void)planner_.shrink(region, 0u, &replay_ops);
+        }
+        return fs;
+    }
     regions_.erase(rit);
-    free_va(va);
-    return es;
+    return Status::Ok();
 }
 
 Status VmmSlabPool::trim(uint32_t keep_free) {
+    const armature::cache::ChunkedSlabPlanner saved_planner = planner_;
+    const uint32_t                            orig_free     = saved_planner.stats().free_granules;
     std::vector<armature::cache::SlabOp> ops;
     planner_.trim(keep_free, &ops);
-    return execute_ops(ops, /*rollback_on_error=*/false);
+    if (ops.empty()) return Status::Ok();
+
+    size_t completed = 0u;
+    const Status es = execute_ops(ops, /*rollback_on_error=*/false, &completed);
+    if (!es.ok()) {
+        // Only pop granules whose cuMemRelease / destroy_granule actually succeeded (never undercount physical_bytes_).
+        planner_ = saved_planner;
+        if (completed > 0u) {
+            const uint32_t keep_actual =
+                (orig_free > static_cast<uint32_t>(completed)) ? (orig_free - static_cast<uint32_t>(completed)) : 0u;
+            std::vector<armature::cache::SlabOp> replay_ops;
+            planner_.trim(keep_actual, &replay_ops);
+        }
+        return es;
+    }
+    return Status::Ok();
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -624,6 +787,9 @@ bool VmmSlabPool::check_invariants(std::string* why) const {
     if (handles_.size() != st.allocated_granules) {
         return fail("handles_ count (" + std::to_string(handles_.size()) + ") != allocated granules (" +
                     std::to_string(st.allocated_granules) + ")");
+    }
+    if (physical_bytes_ != uint64_t(st.allocated_granules) * cfg_.granule_bytes) {
+        return fail("physical_bytes_ (" + std::to_string(physical_bytes_) + ") != allocated_granules * granule_bytes");
     }
     if (mapped_slots_.size() != st.mapped_granules) {
         return fail("mapped_slots_ count (" + std::to_string(mapped_slots_.size()) + ") != mapped granules (" +

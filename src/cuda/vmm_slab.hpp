@@ -44,11 +44,26 @@ struct VmmCapabilities {
     uint64_t rec_granularity_bytes = 0;
 };
 
+// Pure-C++20 mockable backend seam for deterministic host-side fault-injection testing of VmmSlabPool error recovery.
+// When created via `create()`, VmmSlabPool uses the real CUDA driver (or host mmap fallback when STATOR_HAS_CUDA == 0).
+struct VmmBackendOps {
+    void*  ctx = nullptr;
+    Status (*reserve_va)(void* ctx, uint64_t bytes, uint64_t align, uint64_t* out_va,
+                         void** out_raw_alloc, uint64_t* out_raw_size) = nullptr;
+    Status (*free_va)(void* ctx, uint64_t base_va, uint64_t bytes, void* raw_alloc, uint64_t raw_size) = nullptr;
+    Status (*create_granule)(void* ctx, uint64_t bytes, uint64_t* out_handle) = nullptr;
+    Status (*destroy_granule)(void* ctx, uint64_t handle) = nullptr;
+    Status (*map_granule)(void* ctx, uint64_t va, uint64_t bytes, uint64_t handle) = nullptr;
+    Status (*unmap_granule)(void* ctx, uint64_t va, uint64_t bytes) = nullptr;
+};
+
 // Not thread-safe; external synchronization required if shared across threads.
 class VmmSlabPool final {
 public:
     static VmmCapabilities probe(int device_id = 0) noexcept;
     static Status          create(const VmmSlabConfig& cfg, std::unique_ptr<VmmSlabPool>* out);
+    static Status          create_with_ops(const VmmSlabConfig& cfg, const VmmBackendOps& ops,
+                                           std::unique_ptr<VmmSlabPool>* out);
 
     ~VmmSlabPool();
     VmmSlabPool(const VmmSlabPool&)            = delete;
@@ -62,6 +77,8 @@ public:
     Status grow(uint32_t region, uint64_t bytes);
 
     // Unmap tail granules beyond `bytes` (returned to free list; never shrinks below 0).
+    // On partial driver failure, rolls back un-executed planner steps while preserving already-unmapped granules on
+    // the free list so zero physical chunks are leaked or desynced.
     // Caller must ensure no GPU work is in flight on the unmapped range.
     Status shrink(uint32_t region, uint64_t bytes);
 
@@ -70,9 +87,11 @@ public:
     Status lease_scratch(uint64_t bytes, uint32_t* out_region);
 
     // Unmap all granules of `region` (returning them to the free list) and release its VA reservation.
+    // On partial failure, preserves remaining mapped granules + VA reservation cleanly so retry never leaks VA/chunks.
     Status release(uint32_t region);
 
     // Release physical handles on the free list until at most `keep_free` remain.
+    // Only pops granules whose destroy/cuMemRelease succeeded (never undercounts physical_bytes on driver error).
     Status trim(uint32_t keep_free = 0);
 
     // Region introspection (returns 0 / nullptr / invalid BufferView for unknown regions).
@@ -83,6 +102,7 @@ public:
     BufferView region_view(uint32_t region) const noexcept;
 
     armature::cache::SlabStats stats() const noexcept;
+    uint64_t                   physical_bytes() const noexcept { return physical_bytes_; }
     const VmmSlabConfig&       config() const noexcept { return cfg_; }
     const VmmCapabilities&     capabilities() const noexcept { return caps_; }
     bool                       check_invariants(std::string* why = nullptr) const;
@@ -114,22 +134,26 @@ private:
     };
 
     VmmSlabPool(const VmmSlabConfig& cfg, const VmmCapabilities& caps,
-                const armature::cache::ChunkedSlabConfig& planner_cfg);
+                const armature::cache::ChunkedSlabConfig& planner_cfg, const VmmBackendOps* custom_ops);
 
     Status reserve_va(uint64_t reserved_bytes, VaRegion* out);
-    void   free_va(const VaRegion& r) noexcept;
-    Status execute_ops(const std::vector<armature::cache::SlabOp>& ops, bool rollback_on_error);
+    Status free_va(const VaRegion& r) noexcept;
+    Status execute_ops(const std::vector<armature::cache::SlabOp>& ops, bool rollback_on_error,
+                       size_t* out_completed = nullptr);
     void   rollback_ops(const std::vector<armature::cache::SlabOp>& ops, size_t count) noexcept;
     Status check_oom_for_new_granules(uint32_t new_granules, const char* what) const;
     uint64_t granules_for(uint64_t bytes) const noexcept;
 
     VmmSlabConfig                          cfg_;
     VmmCapabilities                        caps_;
+    VmmBackendOps                          ops_{};
+    bool                                   has_custom_ops_ = false;
     uint64_t                               eff_align_ = kVmmDefaultAlignmentBytes;
     armature::cache::ChunkedSlabPlanner    planner_;
     std::map<uint32_t, VaRegion>           regions_;
     std::unordered_map<uint32_t, uint64_t> handles_; // granule id -> CUmemGenericAllocationHandle (or 1 on host)
     std::unordered_map<SlotKey, uint32_t, SlotKeyHash> mapped_slots_;
+    uint64_t                               physical_bytes_ = 0;
 
     uint64_t total_creates_  = 0;
     uint64_t total_maps_     = 0;
