@@ -2304,8 +2304,9 @@ Status MgDFlashDrafter::skip_to(uint32_t slot, uint32_t pos) {
 }
 
 uint64_t MgDFlashDrafter::slot_snapshot_bytes(uint32_t prompt_len) const noexcept {
-    const Impl&    m = *impl_;
-    const uint32_t w = std::min(prompt_len, m.cfg.sliding_window);
+    const Impl&    m         = *impl_;
+    const uint32_t first_pos = mg_df_detail::window_lo(prompt_len, m.cfg.sliding_window);
+    const uint32_t w         = prompt_len - first_pos;
     return uint64_t(m.cfg.num_layers) * 2u * uint64_t(w) * uint64_t(m.KVl) * 2u;
 }
 
@@ -2313,12 +2314,12 @@ Status MgDFlashDrafter::export_slot_kv(CudaStream& stream, uint32_t slot, uint32
                                        uint64_t dst_bytes) const {
     const Impl& m = *impl_;
     if (slot >= m.slots.size()) return bad("export_slot_kv: slot out of range");
-    const uint32_t w    = std::min(prompt_len, m.cfg.sliding_window);
-    const uint64_t want = slot_snapshot_bytes(prompt_len);
+    const uint32_t first_pos = mg_df_detail::window_lo(prompt_len, m.cfg.sliding_window);
+    const uint32_t w         = prompt_len - first_pos;
+    const uint64_t want      = slot_snapshot_bytes(prompt_len);
     if (w == 0u || want == 0u) return Status::Ok();
     if (dst == nullptr || dst_bytes < want) return bad("export_slot_kv: destination buffer too small");
-    const mg_df_detail::SlotKv& sk        = m.slots[slot];
-    const uint32_t              first_pos = prompt_len - w;
+    const mg_df_detail::SlotKv& sk = m.slots[slot];
     if (sk.kv_len < prompt_len || sk.lo > first_pos) {
         return bad("export_slot_kv: drafter window not resident for prompt_len");
     }
@@ -2346,8 +2347,9 @@ Status MgDFlashDrafter::import_slot_kv(CudaStream& stream, uint32_t slot, uint32
                                        uint64_t src_bytes) {
     Impl& m = *impl_;
     if (slot >= m.slots.size()) return bad("import_slot_kv: slot out of range");
-    const uint32_t w    = std::min(prompt_len, m.cfg.sliding_window);
-    const uint64_t want = slot_snapshot_bytes(prompt_len);
+    const uint32_t first_pos = mg_df_detail::window_lo(prompt_len, m.cfg.sliding_window);
+    const uint32_t w         = prompt_len - first_pos;
+    const uint64_t want      = slot_snapshot_bytes(prompt_len);
     if (w == 0u || want == 0u) {
         m.slots[slot].kv_len = prompt_len;
         m.slots[slot].lo     = prompt_len;
@@ -2355,7 +2357,7 @@ Status MgDFlashDrafter::import_slot_kv(CudaStream& stream, uint32_t slot, uint32
     }
     if (src == nullptr || src_bytes < want) return bad("import_slot_kv: source buffer too small");
     const uint64_t rb    = uint64_t(m.KVl) * 2u;
-    const uint32_t s0    = mg_df_detail::ring_slot(prompt_len - w, kMgDfRingCap);
+    const uint32_t s0    = mg_df_detail::ring_slot(first_pos, kMgDfRingCap);
     const uint32_t first = std::min(w, kMgDfRingCap - s0);
     const auto*    q     = static_cast<const uint8_t*>(src);
     for (uint32_t l = 0u; l < m.cfg.num_layers; ++l) {
@@ -2372,7 +2374,7 @@ Status MgDFlashDrafter::import_slot_kv(CudaStream& stream, uint32_t slot, uint32
     }
     MDF_TRY(stream.synchronize());
     m.slots[slot].kv_len = prompt_len;
-    m.slots[slot].lo     = prompt_len - w;
+    m.slots[slot].lo     = first_pos;
     return Status::Ok();
 }
 
