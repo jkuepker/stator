@@ -35,6 +35,7 @@
 //                                     synchronous, incl. the fused hc_write / res_norm), so the whole proxy /
 //                                     loopback path runs in the host-fallback build (macOS / CPU CI).
 
+#include "armature/hash.hpp"
 #include "cuda/collective_roce.hpp"
 #include "cuda/cuda_internal.hpp"
 
@@ -166,8 +167,10 @@ int proxy_cpu_choice(int rank) {
 
 // Control-plane frame tags.
 constexpr uint32_t kFrameMagic   = 0x434F5253u;  // "SROC"
-constexpr uint32_t kProtoVersion = 24u;  // v24: 4 slots, per-slot descriptors, up to 4 HCAs in the IbWire exchange
+constexpr uint32_t kProtoVersion = 25u;  // v25: validated WireExchange + optional BLAKE3 challenge-nonce auth
 constexpr uint32_t kTagHello     = 0x48454C4Fu;
+constexpr uint32_t kTagAuthNonce = 0x41554E43u;  // "AUNC": 32 B mutual challenge nonce exchange
+constexpr uint32_t kTagAuthMac   = 0x41554D43u;  // "AUMC": 32 B keyed BLAKE3 auth MAC exchange
 constexpr uint32_t kTagBarrier   = 0x42415252u;
 constexpr uint32_t kTagBcast     = 0x42434153u;
 constexpr uint32_t kTagExchange  = 0x45584348u;  // "EXCH": exchange_host_bytes (asymmetric host payloads)
@@ -357,10 +360,133 @@ Status validate_config(const RoceConfig& cfg, const RoceOptions& opt) {
     if (opt.op_timeout_ms == 0 || opt.connect_timeout_ms == 0) {
         return Status::Err(ErrorCode::InvalidArgument, "RoceCollective: timeouts must be > 0 ms");
     }
+    if (!cfg.bind_ip.empty() && !parse_ipv4_host_order(cfg.bind_ip, nullptr)) {
+        return Status::Err(ErrorCode::InvalidArgument,
+                           "RoceCollective: invalid bind_ip '" + cfg.bind_ip + "' (expected IPv4)");
+    }
+    if (!cfg.peer_ip.empty() && !parse_ipv4_host_order(cfg.peer_ip, nullptr)) {
+        return Status::Err(ErrorCode::InvalidArgument,
+                           "RoceCollective: invalid peer_ip '" + cfg.peer_ip + "' (expected IPv4)");
+    }
     if (!cfg.loopback) {
         std::vector<std::string> names;
         Status st = parse_hca_list(cfg.hca_list, &names);
         if (!st.ok()) return st;
+    }
+    return Status::Ok();
+}
+
+// =====================================================================================================================
+// RDMA bootstrap security helpers (IPv4 filtering, keyed BLAKE3 challenge-nonce MAC, strict WireExchange validation)
+// =====================================================================================================================
+bool parse_ipv4_host_order(std::string_view ip, uint32_t* out_host_order) noexcept {
+    if (ip.empty() || ip.size() >= INET_ADDRSTRLEN) return false;
+    char buf[INET_ADDRSTRLEN]{};
+    std::memcpy(buf, ip.data(), ip.size());
+    buf[ip.size()] = '\0';
+    in_addr a{};
+    if (::inet_pton(AF_INET, buf, &a) != 1) return false;
+    if (out_host_order != nullptr) *out_host_order = ntohl(a.s_addr);
+    return true;
+}
+
+bool peer_ipv4_matches(std::string_view expected_ip, uint32_t actual_ipv4_host_order) noexcept {
+    if (expected_ip.empty()) return true;
+    uint32_t expected_host = 0u;
+    if (!parse_ipv4_host_order(expected_ip, &expected_host)) return false;
+    return expected_host == actual_ipv4_host_order;
+}
+
+std::string resolve_auth_key(std::string_view cfg_token) {
+    if (!cfg_token.empty()) return std::string(cfg_token);
+    const char* env = std::getenv("STATOR_ROCE_AUTH_KEY");
+    return (env != nullptr && env[0] != '\0') ? std::string(env) : std::string();
+}
+
+Hash256 compute_roce_auth_mac(std::string_view key, int sender_rank, int receiver_rank,
+                              const uint8_t sender_nonce[32], const uint8_t receiver_nonce[32]) noexcept {
+    // RFC 2104 HMAC-BLAKE3-256 over a 64-byte block with explicit domain separation.
+    constexpr size_t kBlock = 64u;
+    uint8_t k_block[kBlock]{};
+    if (key.size() > kBlock) {
+        const Hash256 kh = armature::hash::blake3_256(key);
+        std::memcpy(k_block, kh.data(), kh.size());
+    } else if (!key.empty()) {
+        std::memcpy(k_block, key.data(), key.size());
+    }
+    uint8_t ipad[kBlock]{};
+    uint8_t opad[kBlock]{};
+    for (size_t i = 0; i < kBlock; ++i) {
+        ipad[i] = static_cast<uint8_t>(k_block[i] ^ 0x36u);
+        opad[i] = static_cast<uint8_t>(k_block[i] ^ 0x5cu);
+    }
+
+    armature::hash::Blake3Hasher inner;
+    inner.update(ipad, kBlock);
+    inner.update(std::string_view("stator.roce.auth.v1"));
+    inner.update_u32(static_cast<uint32_t>(sender_rank));
+    inner.update_u32(static_cast<uint32_t>(receiver_rank));
+    if (sender_nonce != nullptr) inner.update(sender_nonce, 32u);
+    if (receiver_nonce != nullptr) inner.update(receiver_nonce, 32u);
+    const Hash256 inner_digest = inner.finalize();
+
+    armature::hash::Blake3Hasher outer;
+    outer.update(opad, kBlock);
+    outer.update(inner_digest.data(), inner_digest.size());
+    return outer.finalize();
+}
+
+bool constant_time_hash_eq(const Hash256& a, const Hash256& b) noexcept {
+    uint8_t diff = 0u;
+    for (size_t i = 0; i < a.size(); ++i) diff |= static_cast<uint8_t>(a[i] ^ b[i]);
+    return diff == 0u;
+}
+
+Status validate_wire_exchange(const WireExchange& w, int expected_peer_rank, int expected_tp_size, bool require_gid) {
+    if (w.magic != kRoceWireMagic) {
+        return Status::Err(ErrorCode::FormatError, "RoceCollective: malformed WireExchange (bad magic)");
+    }
+    if (w.version != kRoceWireVersion) {
+        return Status::Err(ErrorCode::FormatError,
+                           "RoceCollective: WireExchange version mismatch (" + std::to_string(w.version) +
+                               ", expected " + std::to_string(kRoceWireVersion) + ")");
+    }
+    if (expected_tp_size != 2 || w.tp_size != static_cast<uint16_t>(expected_tp_size)) {
+        return Status::Err(ErrorCode::InvalidArgument,
+                           "RoceCollective: WireExchange tp_size mismatch (" + std::to_string(w.tp_size) +
+                               ", expected " + std::to_string(expected_tp_size) + ")");
+    }
+    if (expected_peer_rank < 0 || expected_peer_rank >= expected_tp_size ||
+        w.rank != static_cast<uint16_t>(expected_peer_rank)) {
+        return Status::Err(ErrorCode::InvalidArgument,
+                           "RoceCollective: WireExchange rank mismatch (" + std::to_string(w.rank) + ", expected " +
+                               std::to_string(expected_peer_rank) + ")");
+    }
+    if (w.flags != 0u) {
+        return Status::Err(ErrorCode::FormatError, "RoceCollective: WireExchange reserved flags non-zero");
+    }
+    if (w.qpn == 0u || (w.qpn >> 24) != 0u) {
+        return Status::Err(ErrorCode::InvalidArgument, "RoceCollective: WireExchange invalid QPN");
+    }
+    if ((w.psn >> 24) != 0u) {
+        return Status::Err(ErrorCode::InvalidArgument, "RoceCollective: WireExchange invalid PSN (> 24-bit)");
+    }
+    if (w.rkey == 0u) {
+        return Status::Err(ErrorCode::InvalidArgument, "RoceCollective: WireExchange zero rkey");
+    }
+    if (w.mtu < kRoceMtuMin || w.mtu > kRoceMtuMax) {
+        return Status::Err(ErrorCode::InvalidArgument,
+                           "RoceCollective: WireExchange invalid MTU enum " + std::to_string(w.mtu));
+    }
+    if (w.recv_addr == 0u || (w.recv_addr % kRoceRecvAddrAlign) != 0u) {
+        return Status::Err(ErrorCode::InvalidArgument, "RoceCollective: WireExchange null or unaligned recv_addr");
+    }
+    if (require_gid) {
+        uint8_t any = 0u;
+        for (uint8_t b : w.gid) any |= b;
+        if (any == 0u) {
+            return Status::Err(ErrorCode::InvalidArgument, "RoceCollective: WireExchange all-zero GID");
+        }
     }
     return Status::Ok();
 }
@@ -435,16 +561,56 @@ bool TcpControl::peer_signaled() const noexcept {
     return r > 0 && (p.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0;
 }
 
-Status TcpControl::listen_on(uint16_t port, uint16_t* bound_port) {
+namespace {
+
+bool fill_auth_nonce(uint8_t out[32]) noexcept {
+    if (out == nullptr) return false;
+#if defined(__APPLE__)
+    ::arc4random_buf(out, 32u);
+#else
+    const int fd = ::open("/dev/urandom", O_RDONLY);
+    if (fd < 0) return false;
+    size_t got = 0u;
+    while (got < 32u) {
+        const ssize_t n = ::read(fd, out + got, 32u - got);
+        if (n > 0) {
+            got += static_cast<size_t>(n);
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            (void)::close(fd);
+            return false;
+        }
+    }
+    (void)::close(fd);
+#endif
+    uint8_t any = 0u;
+    for (size_t i = 0; i < 32u; ++i) any |= out[i];
+    return any != 0u;
+}
+
+bool nonce_is_all_zero(const uint8_t n[32]) noexcept {
+    uint8_t any = 0u;
+    for (size_t i = 0; i < 32u; ++i) any |= n[i];
+    return any == 0u;
+}
+
+} // namespace
+
+Status TcpControl::listen_on(uint16_t port, uint16_t* bound_port, const std::string& bind_ip) {
     std::lock_guard<std::mutex> lk(mu_);
     if (fd_ >= 0 || listen_fd_ >= 0) return Status::Err(ErrorCode::InvalidArgument, "TcpControl: already open");
+    uint32_t bind_host = INADDR_ANY;
+    if (!bind_ip.empty() && !parse_ipv4_host_order(bind_ip, &bind_host)) {
+        return Status::Err(ErrorCode::InvalidArgument, "TcpControl: invalid bind_ip '" + bind_ip + "'");
+    }
     const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return Status::Err(ErrorCode::IoError, errno_str("socket", errno));
     int one = 1;
     (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     sockaddr_in addr{};
     addr.sin_family      = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_addr.s_addr = htonl(bind_host);
     addr.sin_port        = htons(port);
     if (::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
         const int e = errno;
@@ -470,9 +636,13 @@ Status TcpControl::listen_on(uint16_t port, uint16_t* bound_port) {
     return Status::Ok();
 }
 
-Status TcpControl::accept_peer(uint32_t timeout_ms) {
+Status TcpControl::accept_peer(uint32_t timeout_ms, const std::string& expected_peer_ip) {
     std::lock_guard<std::mutex> lk(mu_);
     if (listen_fd_ < 0) return Status::Err(ErrorCode::InvalidArgument, "TcpControl: accept without listen");
+    if (!expected_peer_ip.empty() && !parse_ipv4_host_order(expected_peer_ip, nullptr)) {
+        return Status::Err(ErrorCode::InvalidArgument,
+                           "TcpControl: invalid expected peer_ip '" + expected_peer_ip + "'");
+    }
     const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
     for (;;) {
         pollfd p{};
@@ -489,10 +659,29 @@ Status TcpControl::accept_peer(uint32_t timeout_ms) {
             }
             continue;
         }
-        const int fd = ::accept(listen_fd_, nullptr, nullptr);
+        sockaddr_in peer_addr{};
+        socklen_t   peer_len = sizeof(peer_addr);
+        const int   fd       = ::accept(listen_fd_, reinterpret_cast<sockaddr*>(&peer_addr), &peer_len);
         if (fd < 0) {
             if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED) continue;
             return Status::Err(ErrorCode::IoError, errno_str("accept", errno));
+        }
+        if (!expected_peer_ip.empty()) {
+            const bool ipv4_ok = (peer_len >= sizeof(sockaddr_in) && peer_addr.sin_family == AF_INET);
+            const uint32_t actual_host = ipv4_ok ? ntohl(peer_addr.sin_addr.s_addr) : 0u;
+            if (!ipv4_ok || !peer_ipv4_matches(expected_peer_ip, actual_host)) {
+                char got_ip[INET_ADDRSTRLEN] = "non-ipv4";
+                if (ipv4_ok) (void)::inet_ntop(AF_INET, &peer_addr.sin_addr, got_ip, sizeof(got_ip));
+                std::fprintf(stderr,
+                             "[stator] TcpControl: rejecting unexpected peer %s (expected %s); continuing to listen\n",
+                             got_ip, expected_peer_ip.c_str());
+                (void)::close(fd);
+                if (Clock::now() >= deadline) {
+                    return Status::Err(ErrorCode::IoError,
+                                       "TcpControl: timed out waiting for expected peer " + expected_peer_ip);
+                }
+                continue;
+            }
         }
         configure_stream_socket(fd);
         fd_ = fd;
@@ -544,10 +733,12 @@ Status TcpControl::connect_peer(const std::string& host, uint16_t port, uint32_t
     }
 }
 
-Status TcpControl::rendezvous(int rank, const std::string& host, uint16_t port, uint32_t timeout_ms) {
+Status TcpControl::rendezvous(int rank, const std::string& host, uint16_t port, uint32_t timeout_ms,
+                              const std::string& bind_ip, const std::string& expected_peer_ip,
+                              const std::string& auth_key) {
     if (rank != 0 && rank != 1) return Status::Err(ErrorCode::InvalidArgument, "TcpControl: rank must be 0 or 1");
-    Status st = (rank == 0) ? listen_on(port) : connect_peer(host, port, timeout_ms);
-    if (st.ok() && rank == 0) st = accept_peer(timeout_ms);
+    Status st = (rank == 0) ? listen_on(port, nullptr, bind_ip) : connect_peer(host, port, timeout_ms);
+    if (st.ok() && rank == 0) st = accept_peer(timeout_ms, expected_peer_ip);
     if (!st.ok()) {
         std::lock_guard<std::mutex> lk(mu_);
         close();
@@ -563,6 +754,32 @@ Status TcpControl::rendezvous(int rank, const std::string& host, uint16_t port, 
         return Status::Err(ErrorCode::InvalidArgument,
                            "TcpControl: peer announced rank " + std::to_string(theirs[1]) + " (expected " +
                                std::to_string(1 - rank) + ")");
+    }
+    if (!auth_key.empty()) {
+        uint8_t my_nonce[32]{};
+        uint8_t peer_nonce[32]{};
+        if (!fill_auth_nonce(my_nonce)) {
+            std::lock_guard<std::mutex> lk(mu_);
+            close();
+            return Status::Err(ErrorCode::IoError, "TcpControl: failed to generate challenge nonce");
+        }
+        st = sendrecv(kTagAuthNonce, 0, my_nonce, sizeof(my_nonce), peer_nonce, sizeof(peer_nonce), timeout_ms);
+        if (!st.ok()) return st;
+        if (nonce_is_all_zero(peer_nonce) || std::memcmp(my_nonce, peer_nonce, sizeof(my_nonce)) == 0) {
+            std::lock_guard<std::mutex> lk(mu_);
+            close();
+            return Status::Err(ErrorCode::InvalidArgument, "TcpControl: invalid or reflected peer challenge nonce");
+        }
+        const Hash256 my_mac   = compute_roce_auth_mac(auth_key, rank, 1 - rank, my_nonce, peer_nonce);
+        const Hash256 want_mac = compute_roce_auth_mac(auth_key, 1 - rank, rank, peer_nonce, my_nonce);
+        Hash256       peer_mac{};
+        st = sendrecv(kTagAuthMac, 0, my_mac.data(), my_mac.size(), peer_mac.data(), peer_mac.size(), timeout_ms);
+        if (!st.ok()) return st;
+        if (!constant_time_hash_eq(peer_mac, want_mac)) {
+            std::lock_guard<std::mutex> lk(mu_);
+            close();
+            return Status::Err(ErrorCode::InvalidArgument, "TcpControl: RoCE peer authentication failed");
+        }
     }
     return Status::Ok();
 }
@@ -1005,21 +1222,7 @@ struct IbHca {
 // Send WRs not yet retired by a polled signaled completion (SQ occupancy).
 uint32_t ib_sq_outstanding(const IbHca& h) noexcept { return (h.sq_posted - h.sq_done) & kIbWrIdxMask; }
 
-// Fixed-layout metadata exchanged over TCP (both Sparks are little-endian aarch64).
-struct IbWire {
-    uint32_t qpn;
-    uint32_t psn;
-    uint32_t rkey;
-    uint32_t mtu;
-    uint16_t lid;
-    uint16_t pad0;
-    uint32_t pad1;
-    uint8_t  gid[16];
-    uint64_t recv_addr;
-};
-static_assert(sizeof(IbWire) == 48, "IbWire wire layout");
-
-// Wave G9b control-QP metadata (kTagCtlQp, aux 0). LID / GID / MTU are HCA 0's, already exchanged in IbWire.
+// Wave G9b control-QP metadata (kTagCtlQp, aux 0). LID / GID / MTU are HCA 0's, already exchanged in WireExchange.
 // enabled == 0: STATOR_NO_ROCE_RDMA_CTL=1 or local creation failed (the other fields are then zero).
 struct CtlQpWire {
     uint32_t enabled;
@@ -1047,9 +1250,9 @@ struct IbCtl {
 constexpr size_t kIbCtlRegionBytes = roce::kRoceCtlSlots * sizeof(roce::RoceCtlSlot);
 
 struct IbState {
-    std::vector<IbHca> hcas;
-    IbWire             remote[roce::kRoceMaxHcas] = {};
-    IbCtl              ctl;
+    std::vector<IbHca>  hcas;
+    roce::WireExchange  remote[roce::kRoceMaxHcas] = {};
+    IbCtl               ctl;
 };
 
 bool gid_is_rocev2(const std::string& dev, int idx) {
@@ -1275,7 +1478,7 @@ Status ib_ctl_create(const IbHca& h, IbCtl& c) {
 }
 
 // INIT -> RTR -> RTS with a RoCEv2 global route (source GID index / name from h, which owns qp's PD).
-Status ib_connect_qp(const IbHca& h, ibv_qp* qp, uint32_t sq_psn, const IbWire& r, int mtu) {
+Status ib_connect_qp(const IbHca& h, ibv_qp* qp, uint32_t sq_psn, const roce::WireExchange& r, int mtu) {
     ibv_qp_attr a;
     std::memset(&a, 0, sizeof(a));
     a.qp_state                  = IBV_QPS_RTR;
@@ -1894,7 +2097,16 @@ void RoceCollective::Impl::proxy_main() {
 #if defined(STATOR_HAS_IBVERBS)
 Status RoceCollective::Impl::ib_connect() {
     const uint32_t tmo = opt.connect_timeout_ms;
-    Status         st  = tcp.rendezvous(rank, cfg.master_addr, cfg.master_port, tmo);
+    std::string bind_ip = cfg.bind_ip;
+    if (bind_ip.empty()) {
+        if (const char* e = std::getenv("STATOR_ROCE_BIND_IP"); e != nullptr && e[0] != '\0') bind_ip = e;
+    }
+    std::string peer_ip = cfg.peer_ip;
+    if (peer_ip.empty()) {
+        if (const char* e = std::getenv("STATOR_ROCE_PEER_IP"); e != nullptr && e[0] != '\0') peer_ip = e;
+    }
+    const std::string auth_key = roce::resolve_auth_key(cfg.auth_token);
+    Status st = tcp.rendezvous(rank, cfg.master_addr, cfg.master_port, tmo, bind_ip, peer_ip, auth_key);
     if (!st.ok()) return st;
     uint64_t peer_slot = 0;
     st = tcp.sendrecv(kTagConfig, 0, &slot_bytes, sizeof(slot_bytes), &peer_slot, sizeof(peer_slot), tmo);
@@ -1939,6 +2151,10 @@ Status RoceCollective::Impl::ib_connect() {
     uint32_t       theirs = 0;
     st = tcp.sendrecv(kTagHcaCount, 0, &mine, sizeof(mine), &theirs, sizeof(theirs), tmo);
     if (!st.ok()) return st;
+    if (theirs > roce::kRoceMaxHcas) {
+        return Status::Err(ErrorCode::FormatError,
+                           "RoceCollective: peer announced invalid HCA count " + std::to_string(theirs));
+    }
     const uint32_t n = std::min(mine, theirs);
     if (n == 0) {
         return Status::Err(ErrorCode::Unsupported, "RoceCollective: no usable RoCE HCA (local " +
@@ -1950,22 +2166,34 @@ Status RoceCollective::Impl::ib_connect() {
         ib.hcas.pop_back();
     }
 
-    IbWire local[roce::kRoceMaxHcas]  = {};
-    IbWire remote[roce::kRoceMaxHcas] = {};
+    roce::WireExchange local[roce::kRoceMaxHcas]  = {};
+    roce::WireExchange remote[roce::kRoceMaxHcas] = {};
     for (uint32_t i = 0; i < n; ++i) {
         IbHca& h = ib.hcas[i];
         st = ib_create(h, send_host, recv_host, region_bytes);
         if (!st.ok()) return st;
+        local[i].magic     = roce::kRoceWireMagic;
+        local[i].version   = roce::kRoceWireVersion;
+        local[i].rank      = static_cast<uint16_t>(rank);
+        local[i].tp_size   = 2u;
+        local[i].lid       = h.lid;
         local[i].qpn       = h.qp->qp_num;
         local[i].psn       = h.psn;
         local[i].rkey      = h.recv_mr->rkey;
         local[i].mtu       = static_cast<uint32_t>(h.active_mtu);
-        local[i].lid       = h.lid;
+        local[i].flags     = 0u;
         local[i].recv_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(recv_host));
         std::memcpy(local[i].gid, h.gid, 16);
     }
     st = tcp.sendrecv(kTagIbInfo, n, local, sizeof(local), remote, sizeof(remote), tmo);
     if (!st.ok()) return st;
+    for (uint32_t i = 0; i < n; ++i) {
+        st = roce::validate_wire_exchange(remote[i], 1 - rank, 2, /*require_gid=*/true);
+        if (!st.ok()) {
+            tcp.close();
+            return st;
+        }
+    }
     for (uint32_t i = 0; i < n; ++i) {
         const int mtu = std::min({ib.hcas[i].active_mtu, static_cast<int>(remote[i].mtu), static_cast<int>(IBV_MTU_4096)});
         st = ib_connect_qp(ib.hcas[i], ib.hcas[i].qp, ib.hcas[i].psn, remote[i], mtu);
@@ -1982,8 +2210,8 @@ Status RoceCollective::Impl::ib_connect() {
 // rounds that BOTH ranks always run, whatever happens locally, so the stream never desyncs:
 //   aux 0: CtlQpWire (enabled = 0 when STATOR_NO_ROCE_RDMA_CTL=1 or the local QP / MRs could not be built);
 //   aux 1: uint32 "my control QP reached RTS" (attempted only when both sides are enabled).
-// rdma_ctl = both RTS. A local failure is never an error (TCP control plane), only a TCP failure is. Called with
-// ib.hcas non-empty (ib_connect returned earlier otherwise).
+// rdma_ctl = both RTS. A local failure is never an error (TCP control plane), only a TCP or wire-validation failure is.
+// Called with ib.hcas non-empty (ib_connect returned earlier otherwise).
 Status RoceCollective::Impl::ib_ctl_connect(uint32_t tmo) {
     const IbHca& h0 = ib.hcas[0];
     CtlQpWire    mine{};
@@ -2004,20 +2232,36 @@ Status RoceCollective::Impl::ib_ctl_connect(uint32_t tmo) {
     }
     Status st = tcp.sendrecv(kTagCtlQp, 0, &mine, sizeof(mine), &theirs, sizeof(theirs), tmo);
     if (!st.ok()) return st;
+    if (theirs.enabled > 1u) {
+        tcp.close();
+        ib_ctl_destroy(ib.ctl);
+        return Status::Err(ErrorCode::FormatError, "RoceCollective: malformed CtlQpWire enabled flag");
+    }
     uint32_t ok = 0;
-    if (mine.enabled != 0 && theirs.enabled != 0) {
-        IbWire rw = ib.remote[0];  // HCA 0's LID / GID / MTU; the control QP's own qpn / psn
-        rw.qpn    = theirs.qpn;
-        rw.psn    = theirs.psn;
-        const int mtu = std::min({h0.active_mtu, static_cast<int>(rw.mtu), static_cast<int>(IBV_MTU_4096)});
-        const Status cs = ib_connect_qp(h0, ib.ctl.qp, ib.ctl.psn, rw, mtu);
-        if (cs.ok()) {
-            ok                 = 1;
-            ib.ctl.remote_addr = theirs.recv_addr;
-            ib.ctl.remote_rkey = theirs.rkey;
-        } else {
-            std::fprintf(stderr, "[stator] RoceCollective rank %d: RDMA control QP connect failed (%s); TCP control\n",
-                         rank, cs.message.c_str());
+    if (theirs.enabled != 0) {
+        roce::WireExchange rw = ib.remote[0];  // HCA 0's LID / GID / MTU; the control QP's own qpn / psn / rkey / addr
+        rw.qpn                = theirs.qpn;
+        rw.psn                = theirs.psn;
+        rw.rkey               = theirs.rkey;
+        rw.recv_addr          = theirs.recv_addr;
+        const Status vs       = roce::validate_wire_exchange(rw, 1 - rank, 2, /*require_gid=*/true);
+        if (!vs.ok()) {
+            tcp.close();
+            ib_ctl_destroy(ib.ctl);
+            return vs;
+        }
+        if (mine.enabled != 0) {
+            const int    mtu = std::min({h0.active_mtu, static_cast<int>(rw.mtu), static_cast<int>(IBV_MTU_4096)});
+            const Status cs  = ib_connect_qp(h0, ib.ctl.qp, ib.ctl.psn, rw, mtu);
+            if (cs.ok()) {
+                ok                 = 1;
+                ib.ctl.remote_addr = theirs.recv_addr;
+                ib.ctl.remote_rkey = theirs.rkey;
+            } else {
+                std::fprintf(stderr,
+                             "[stator] RoceCollective rank %d: RDMA control QP connect failed (%s); TCP control\n",
+                             rank, cs.message.c_str());
+            }
         }
     }
     uint32_t peer_ok = 0;

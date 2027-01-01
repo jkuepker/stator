@@ -549,6 +549,50 @@ bool gid_ipv4(const uint8_t raw[16], uint32_t* ipv4_host_order) noexcept;
 // 0 = unusable (zero GID or not RoCEv2).
 int gid_score(const uint8_t raw[16], bool is_rocev2) noexcept;
 
+// ---- RDMA bootstrap security & WireExchange validation (pure C++20, tested without IB) ------------------------------
+inline constexpr uint32_t kRoceWireMagic     = 0x53545243u;  // "STRC"
+inline constexpr uint16_t kRoceWireVersion   = 2u;
+inline constexpr uint64_t kRoceRecvAddrAlign = 4096u;        // staging / control MR page alignment
+inline constexpr uint32_t kRoceMtuMin        = 1u;           // IBV_MTU_256
+inline constexpr uint32_t kRoceMtuMax        = 5u;           // IBV_MTU_4096
+
+// Fixed-layout QP/MR bootstrap metadata exchanged over the control channel. Validated strictly on ALL connections
+// before transitioning any QP to RTR/RTS.
+struct WireExchange {
+    uint32_t magic     = 0;
+    uint16_t version   = 0;
+    uint16_t rank      = 0;
+    uint16_t tp_size   = 0;
+    uint16_t lid       = 0;
+    uint32_t qpn       = 0;
+    uint32_t psn       = 0;
+    uint32_t rkey      = 0;
+    uint32_t mtu       = 0;  // ibv_mtu enum value in [1, 5]
+    uint32_t flags     = 0;  // reserved (must be 0)
+    uint8_t  gid[16]   = {};
+    uint64_t recv_addr = 0;
+};
+static_assert(sizeof(WireExchange) == 56 && std::is_trivially_copyable_v<WireExchange>,
+              "WireExchange wire layout");
+
+// Strictly validates every field of a peer's WireExchange before QP RTR/RTS transition.
+Status validate_wire_exchange(const WireExchange& w, int expected_peer_rank, int expected_tp_size = 2,
+                              bool require_gid = true);
+
+// Parses dotted-quad IPv4 to host byte order (rejects empty / trailing garbage / non-IPv4).
+bool parse_ipv4_host_order(std::string_view ip, uint32_t* out_host_order) noexcept;
+// True iff expected_ip is empty (allow any) or parses as an IPv4 address equal to actual_ipv4_host_order.
+bool peer_ipv4_matches(std::string_view expected_ip, uint32_t actual_ipv4_host_order) noexcept;
+
+// Resolves effective RoCE auth key: cfg_token if non-empty, else STATOR_ROCE_AUTH_KEY environment variable.
+std::string resolve_auth_key(std::string_view cfg_token);
+
+// Keyed BLAKE3 challenge-nonce MAC (HMAC-BLAKE3-256 with domain separation, binding both ranks and both 32 B nonces).
+Hash256 compute_roce_auth_mac(std::string_view key, int sender_rank, int receiver_rank,
+                              const uint8_t sender_nonce[32], const uint8_t receiver_nonce[32]) noexcept;
+// Constant-time 32-byte digest comparison.
+bool constant_time_hash_eq(const Hash256& a, const Hash256& b) noexcept;
+
 // ---- TCP control plane (rendezvous, broadcast, barrier). Plain POSIX: always compiled, testable without IB. ------
 // Framed full-duplex exchange (poll-driven, EINTR / partial send-recv safe, SIGPIPE-free): both sides send
 // {magic, tag, aux, payload_bytes} + payload and receive the peer's frame. Mismatched tag / aux / size -> error and
@@ -560,14 +604,18 @@ public:
     TcpControl(const TcpControl&) = delete;
     TcpControl& operator=(const TcpControl&) = delete;
 
-    // Rank 0: bind INADDR_ANY:port with SO_REUSEADDR and listen (port 0 = ephemeral; *bound_port receives it).
-    Status listen_on(uint16_t port, uint16_t* bound_port = nullptr);
-    // Rank 0: accept the single peer (bounded); closes the listener.
-    Status accept_peer(uint32_t timeout_ms);
+    // Rank 0: bind bind_ip:port (or INADDR_ANY:port when bind_ip is empty) with SO_REUSEADDR and listen.
+    Status listen_on(uint16_t port, uint16_t* bound_port = nullptr, const std::string& bind_ip = {});
+    // Rank 0: accept the single peer (bounded); if expected_peer_ip is non-empty, rejects mismatched peers and keeps
+    // listening until timeout. Closes the listener on success.
+    Status accept_peer(uint32_t timeout_ms, const std::string& expected_peer_ip = {});
     // Rank 1: bounded connect retry loop (startup order independent).
     Status connect_peer(const std::string& host, uint16_t port, uint32_t timeout_ms);
-    // listen+accept (rank 0) or connect (rank 1), then a HELLO handshake validating the peer rank.
-    Status rendezvous(int rank, const std::string& host, uint16_t port, uint32_t timeout_ms);
+    // listen+accept (rank 0) or connect (rank 1), HELLO handshake validating peer rank, plus mutual BLAKE3
+    // challenge-nonce authentication when auth_key is non-empty.
+    Status rendezvous(int rank, const std::string& host, uint16_t port, uint32_t timeout_ms,
+                      const std::string& bind_ip = {}, const std::string& expected_peer_ip = {},
+                      const std::string& auth_key = {});
 
     Status sendrecv(uint32_t tag, uint64_t aux, const void* send_buf, uint64_t send_bytes, void* recv_buf,
                     uint64_t recv_bytes, uint32_t timeout_ms);

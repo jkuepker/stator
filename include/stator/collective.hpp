@@ -18,6 +18,9 @@ struct RoceConfig {
     uint16_t    master_port = 29500;
     std::string hca_list    = "rocep1s0f0,roceP2p1s0f0";
     bool        loopback    = false;
+    std::string bind_ip;     // optional rank-0 listener IPv4 bind address (empty => INADDR_ANY)
+    std::string peer_ip;     // optional rank-0 expected peer IPv4 address (empty => accept any)
+    std::string auth_token;  // optional shared secret for BLAKE3 challenge-nonce auth (fallback: STATOR_ROCE_AUTH_KEY)
 };
 
 struct CollectiveHcWrite {
