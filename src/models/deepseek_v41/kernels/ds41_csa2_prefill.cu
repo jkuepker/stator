@@ -4,9 +4,12 @@
 //   load (4x less KV DRAM traffic), hardware `uint2` + `cvt.rn.f16x2.e4m3x2` dequantization into BF16 SMEM
 //   (BK=16), `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` for both QK^T and PV (NO tcgen05/TMEM),
 //   and exact FP64-trig inverse RoPE directly in registers (safe out to 1M context).
+// - Wave 8 (default): the online softmax runs on 128 threads (4 per head) with no dynamically indexed local array,
+//   same rounded operations in the same order. `STATOR_NO_DS41_W8_CSA2_SOFTMAX=1` selects the 32-thread loop.
 // - Rollback path (`STATOR_NO_DS41_CSA2_MMA=1`): 8-head/block SIMT prefill with hardware E4M3FN decode.
 
 #include "dsv41_kernels.hpp"
+#include "dsv41_w8_plan.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -195,7 +198,8 @@ __device__ __forceinline__ void ds41_dequant_584_to_bf16_64t(const uint8_t* __re
 //    Grid = (ceil(local_heads / 32), rows), Block = (256) (8 warps = 2 head-groups x 4 dim-slices).
 //    Total SMEM = 26.3 KiB (sK[16][520] + sS[2][4][16][16] + sP[32][16] + scalars).
 // ============================================================================
-__launch_bounds__(256)
+template <bool kW8Softmax>
+__launch_bounds__(256, kW8Softmax ? 2 : 1)
 __global__ void ds41_csa2_attention_prefill_mma(const uint16_t* __restrict__ q_bf16,
                                                 const uint8_t* __restrict__ swa_ring_u8,
                                                 const uint8_t* __restrict__ comp_kv_pool_u8,
@@ -212,6 +216,7 @@ __global__ void ds41_csa2_attention_prefill_mma(const uint16_t* __restrict__ q_b
                                                 uint32_t block_len) {
     constexpr uint32_t kBK = 16u;
     constexpr uint32_t kKStride = 520u; // 512 + 8 -> 1040 B/row (16B aligned + low bank conflict)
+    static_assert(kBK == w8::kSoftmaxKeys, "Wave 8 softmax ownership assumes a 16-key batch");
 
     __shared__ __align__(16) uint16_t sK[kBK][kKStride];
     __shared__ float sS[2][4][16][16];
@@ -291,33 +296,86 @@ __global__ void ds41_csa2_attention_prefill_mma(const uint16_t* __restrict__ q_b
         sS[wg][wd][g + 8u][8u + 2u * t + 1u] = s1[3];
         __syncthreads();
 
-        // Stage 2: Online softmax across all 32 heads (warp 0, 1 lane per head)
-        if (tid < 32u) {
-            const uint32_t wgh = tid >> 4;
-            const uint32_t hl = tid & 15u;
-            float sc[kBK];
-            float bmax = __uint_as_float(0xFF800000u);
-            for (uint32_t ki = 0u; ki < cnt; ++ki) {
-                const float tot = (sS[wgh][0][hl][ki] + sS[wgh][1][hl][ki]) +
-                                  (sS[wgh][2][hl][ki] + sS[wgh][3][hl][ki]);
-                sc[ki] = tot * kInvSqrt512;
-                bmax = fmaxf(bmax, sc[ki]);
+        // Stage 2: Online softmax across all 32 heads
+        if constexpr (kW8Softmax) {
+            // 4 lanes per head, 4 keys each. The row sum is chained lane to lane in key order, so every rounded add
+            // happens in the same sequence as the single-thread loop.
+            if (tid < w8::kSoftmaxThreads) {
+                const uint32_t h = w8::softmax_head(tid);
+                const uint32_t q = w8::softmax_quarter(tid);
+                const uint32_t wgh = h >> 4;
+                const uint32_t hl = h & 15u;
+                float sc[w8::kSoftmaxKeysThread];
+                float bmax = __uint_as_float(0xFF800000u);
+#pragma unroll
+                for (uint32_t i = 0u; i < w8::kSoftmaxKeysThread; ++i) {
+                    const uint32_t ki = w8::softmax_key(tid, i);
+                    const float tot = (sS[wgh][0][hl][ki] + sS[wgh][1][hl][ki]) +
+                                      (sS[wgh][2][hl][ki] + sS[wgh][3][hl][ki]);
+                    sc[i] = __fmul_rn(tot, kInvSqrt512);
+                    if (ki < cnt) {
+                        bmax = fmaxf(bmax, sc[i]);
+                    }
+                }
+                bmax = fmaxf(bmax, __shfl_xor_sync(kFullMask, bmax, 1));
+                bmax = fmaxf(bmax, __shfl_xor_sync(kFullMask, bmax, 2));
+                const float m_old = sM[h];
+                const float m_new = fmaxf(m_old, bmax);
+                const float alpha = __expf(m_old - m_new);
+                float l_new = __fmul_rn(sL[h], alpha);
+                float p[w8::kSoftmaxKeysThread];
+#pragma unroll
+                for (uint32_t i = 0u; i < w8::kSoftmaxKeysThread; ++i) {
+                    const uint32_t ki = w8::softmax_key(tid, i);
+                    p[i] = (ki < cnt) ? __expf(sc[i] - m_new) : 0.0f;
+                    sP[h][ki] = ds41_f2bf(p[i]);
+                }
+#pragma unroll
+                for (uint32_t turn = 0u; turn < w8::kSoftmaxThreadsHead; ++turn) {
+                    float cand = l_new;
+                    if (q == turn) {
+#pragma unroll
+                        for (uint32_t i = 0u; i < w8::kSoftmaxKeysThread; ++i) {
+                            cand = __fadd_rn(cand, p[i]);
+                        }
+                    }
+                    l_new = __shfl_sync(kFullMask, cand, (lane & ~3u) | turn);
+                }
+                __syncwarp();  // all 4 lanes have read sM / sL before lane 0 of the group overwrites them
+                if (q == 0u) {
+                    sM[h] = m_new;
+                    sL[h] = l_new;
+                    sAlpha[h] = alpha;
+                }
             }
-            const float m_old = sM[tid];
-            const float m_new = fmaxf(m_old, bmax);
-            const float alpha = __expf(m_old - m_new);
-            float l_new = sL[tid] * alpha;
-            for (uint32_t ki = 0u; ki < cnt; ++ki) {
-                const float p = __expf(sc[ki] - m_new);
-                l_new += p;
-                sP[tid][ki] = ds41_f2bf(p);
+        } else {
+            if (tid < 32u) {
+                const uint32_t wgh = tid >> 4;
+                const uint32_t hl = tid & 15u;
+                float sc[kBK];
+                float bmax = __uint_as_float(0xFF800000u);
+                for (uint32_t ki = 0u; ki < cnt; ++ki) {
+                    const float tot = (sS[wgh][0][hl][ki] + sS[wgh][1][hl][ki]) +
+                                      (sS[wgh][2][hl][ki] + sS[wgh][3][hl][ki]);
+                    sc[ki] = tot * kInvSqrt512;
+                    bmax = fmaxf(bmax, sc[ki]);
+                }
+                const float m_old = sM[tid];
+                const float m_new = fmaxf(m_old, bmax);
+                const float alpha = __expf(m_old - m_new);
+                float l_new = sL[tid] * alpha;
+                for (uint32_t ki = 0u; ki < cnt; ++ki) {
+                    const float p = __expf(sc[ki] - m_new);
+                    l_new += p;
+                    sP[tid][ki] = ds41_f2bf(p);
+                }
+                for (uint32_t ki = cnt; ki < kBK; ++ki) {
+                    sP[tid][ki] = 0u;
+                }
+                sM[tid] = m_new;
+                sL[tid] = l_new;
+                sAlpha[tid] = alpha;
             }
-            for (uint32_t ki = cnt; ki < kBK; ++ki) {
-                sP[tid][ki] = 0u;
-            }
-            sM[tid] = m_new;
-            sL[tid] = l_new;
-            sAlpha[tid] = alpha;
         }
         __syncthreads();
 
@@ -727,7 +785,10 @@ Status launch_csa2_attention_prefill(CudaStream& stream,
 
     if (!csa2_mma_disabled()) {
         const dim3 grid(ceil_div(local_heads, 32u), rows);
-        ds41_csa2_attention_prefill_mma<<<grid, dim3(256u), 0, s>>>(
+        const auto mma_kernel = w8::env_disables("STATOR_NO_DS41_W8_CSA2_SOFTMAX")
+                                    ? ds41_csa2_attention_prefill_mma<false>
+                                    : ds41_csa2_attention_prefill_mma<true>;
+        mma_kernel<<<grid, dim3(256u), 0, s>>>(
             q_bf16.dev_ptr<uint16_t>(),
             swa_ring_u8.dev_ptr<uint8_t>(),
             use_comp ? comp_kv_pool_u8.dev_ptr<uint8_t>() : nullptr,
