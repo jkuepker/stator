@@ -1781,7 +1781,7 @@ __device__ __forceinline__ void hs_nvfp4_batch_v12_rows(const uint8_t* wq, const
 }
 
 template <uint32_t kBucket>
-__launch_bounds__(256, 2)
+__launch_bounds__(256, kBucket <= 4u ? 2 : 1)
 __global__ void qw4_head_screen_pass1_nvfp4_batch_v12(const Qw4BatchCtrl* ctrl, const uint8_t* wq, const uint8_t* sb,
                                                       const float* s_row, const uint16_t* x, float* approx,
                                                       Qw4HeadScreenWork* work_arr, uint32_t batch_bucket,
