@@ -59,6 +59,7 @@
 #include <limits>
 #include <string>
 #include <utility>
+#include <memory>
 #include <vector>
 
 using namespace stator;
@@ -1623,6 +1624,97 @@ void test_qkvg_and_gate_up_swiglu(bool do_bench) {
     }
 }
 
+void test_r1_qkvg_bm128(bool do_bench) {
+    section("Round 1: BM128 split-col fused q | k | v | gate (0-bit oracle vs 4 separate GEMMs)");
+    struct Case {
+        uint32_t M, NQ, NK, K, T;
+    };
+    const Case cases[] = {
+        {1u, 64u, 16u, 64u, 1u},        // K % 128 != 0 (kGKt=1), single row, partial k / v tile
+        {37u, 63u, 65u, 128u, 1u},      // odd N (unpaired last column) in both pairs, kGKt=2
+        {129u, 193u, 31u, 256u, 2u},    // multi-BM128 tile, T=2
+        {1100u, 256u, 128u, 192u, 1u},  // more than kGroupM = 8 row tiles => several CTA raster groups
+        {130u, 4096u, 256u, 6656u, 1u}, // MG-1.5 TP=1 shapes
+        {257u, 2048u, 128u, 6656u, 2u}, // MG-1.5 TP=2 shapes, T=2
+    };
+    const auto guard = uint16_t(0x7E57u);
+    for (const Case& c : cases) {
+        DBuf<uint16_t> x(size_t(c.M) * c.K);
+        fill_x(x.p, x.n, 0.8);
+        const uint64_t sbytes = mg_nvfp4_prefill_mxf4_scratch_bytes(c.M, c.K, c.T);
+        DBuf<uint8_t>  scr(sbytes);
+        MgMxf4Rows     a{};
+        if (!st_ok(mg_nvfp4_prefill_mxf4_quant_rows(g_s, x.p, c.M, c.K, c.T, scr.p, sbytes, &a), "r1 quant a")) return;
+        const uint32_t n[4]  = {c.NQ, c.NK, c.NK, c.NQ};
+        const float    ss[4] = {0.55f, 0.35f, 0.75f, 0.65f};
+        std::vector<std::unique_ptr<DBuf<uint8_t>>>  w, sb;
+        std::vector<std::unique_ptr<DBuf<uint16_t>>> out, ref;
+        MgNvfp4Weight                                W[4];
+        bool                                         ok = true;
+        for (uint32_t i = 0; i < 4u; ++i) {
+            w.push_back(std::make_unique<DBuf<uint8_t>>(size_t(n[i]) * c.K / 2u));
+            sb.push_back(std::make_unique<DBuf<uint8_t>>(size_t(n[i]) * c.K / 16u));
+            fill_w(w[i]->p, sb[i]->p, n[i], c.K, false);
+            W[i] = MgNvfp4Weight{w[i]->p, sb[i]->p, ss[i], n[i], c.K};
+            out.push_back(std::make_unique<DBuf<uint16_t>>(size_t(c.M) * n[i] + 64u));  // + guard tail
+            ref.push_back(std::make_unique<DBuf<uint16_t>>(size_t(c.M) * n[i]));
+            std::fill_n(out[i]->p, out[i]->n, guard);
+            ok = ok && st_ok(mg_nvfp4_prefill_mxf4_gemm(g_s, a, W[i], ref[i]->p, DType::BF16), "r1 ref gemm");
+        }
+        if (!ok || !st_ok(mg_nvfp4_prefill_mxf4_qkvg_bm128(g_s, a, W[0], W[1], W[2], W[3], out[0]->p, out[1]->p, out[2]->p,
+                                                           out[3]->p),
+                          "r1 qkvg bm128") ||
+            !sync_ok("r1 qkvg bm128"))
+            return;
+        bool eq = true, tail = true;
+        for (uint32_t i = 0; i < 4u; ++i) {
+            eq = eq && std::memcmp(out[i]->p, ref[i]->p, ref[i]->bytes()) == 0;
+            for (size_t j = ref[i]->n; j < out[i]->n; ++j) tail = tail && out[i]->p[j] == guard;
+        }
+        report(eq && tail, "bm128 qkvg M=%u NQ=%u NK=%u K=%u T=%u: 0-bit == 4 GEMMs (%d), no write past the outputs (%d)", c.M,
+               c.NQ, c.NK, c.K, c.T, int(eq), int(tail));
+        if (c.NQ == 64u) {  // pair shape mismatch => Unsupported (the engine then runs the 4 GEMMs)
+            const Status bs = mg_nvfp4_prefill_mxf4_qkvg_bm128(g_s, a, W[0], W[1], W[3], W[3], out[0]->p, out[1]->p,
+                                                               out[2]->p, out[3]->p);
+            report(!bs.ok() && bs.code == ErrorCode::Unsupported, "bm128 qkvg: n(k) != n(v) => Unsupported");
+        }
+    }
+    if (!do_bench) return;
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
+    if (cudaEventCreate(&e0) != cudaSuccess || cudaEventCreate(&e1) != cudaSuccess) return;
+    const uint32_t D = 6656u, NQ = 4096u, NK = 256u;
+    for (const uint32_t M : {1024u, 2048u, 4096u}) {
+        DBuf<uint16_t> x(size_t(M) * D), q(size_t(M) * NQ), g(size_t(M) * NQ), k(size_t(M) * NK), v(size_t(M) * NK);
+        fill_x(x.p, x.n, 0.8);
+        const uint64_t sbytes = mg_nvfp4_prefill_mxf4_scratch_bytes(M, D, 1u);
+        DBuf<uint8_t>  scr(sbytes), w(size_t(NQ) * D / 2u), sb(size_t(NQ) * D / 16u);
+        fill_w(w.p, sb.p, NQ, D, false);
+        const MgNvfp4Weight Wq{w.p, sb.p, 0.5f, NQ, D}, Wk{w.p, sb.p, 0.5f, NK, D};
+        MgMxf4Rows          a{};
+        if (!st_ok(mg_nvfp4_prefill_mxf4_quant_rows(g_s, x.p, M, D, 1u, scr.p, sbytes, &a), "r1 bench quant")) break;
+        float ms4 = 0.0f, ms1 = 0.0f;
+        (void)cudaEventRecord(e0, g_s);
+        for (int i = 0; i < 5; ++i) {
+            (void)mg_nvfp4_prefill_mxf4_gemm(g_s, a, Wq, q.p, DType::BF16);
+            (void)mg_nvfp4_prefill_mxf4_gemm(g_s, a, Wk, k.p, DType::BF16);
+            (void)mg_nvfp4_prefill_mxf4_gemm(g_s, a, Wk, v.p, DType::BF16);
+            (void)mg_nvfp4_prefill_mxf4_gemm(g_s, a, Wq, g.p, DType::BF16);
+        }
+        (void)cudaEventRecord(e1, g_s);
+        (void)cudaEventSynchronize(e1);
+        (void)cudaEventElapsedTime(&ms4, e0, e1);
+        (void)cudaEventRecord(e0, g_s);
+        for (int i = 0; i < 5; ++i) (void)mg_nvfp4_prefill_mxf4_qkvg_bm128(g_s, a, Wq, Wk, Wk, Wq, q.p, k.p, v.p, g.p);
+        (void)cudaEventRecord(e1, g_s);
+        (void)cudaEventSynchronize(e1);
+        (void)cudaEventElapsedTime(&ms1, e0, e1);
+        std::printf("  bench qkvg_bm128 M=%u: 4x gemm %.4f ms vs fused %.4f ms (%.2fx)\n", M, double(ms4) / 5.0,
+                    double(ms1) / 5.0, double(ms4) / double(ms1));
+    }
+    (void)cudaEventDestroy(e0);
+    (void)cudaEventDestroy(e1);
+}
+
 void test_w12_gate_up_swiglu_bm128(bool do_bench) {
     section("Wave 12: BM128 split-col fused gate_up_swiglu (0-bit oracle vs unfused gate_up + glu_quant)");
     struct Case {
@@ -1812,6 +1904,7 @@ int main(int argc, char** argv) {
     test_rows_zero_and_256x3();
     test_qkvg_and_gate_up_swiglu(do_bench);
     test_w12_gate_up_swiglu_bm128(do_bench);
+    test_r1_qkvg_bm128(do_bench);
     section("resource audit");
     test_attrs();
     if (do_bench && lt != nullptr) bench(lt);

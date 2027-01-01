@@ -396,6 +396,13 @@ Status mg_nvfp4_prefill_mxf4_qkvg(cudaStream_t stream, const MgMxf4Rows& a, cons
 Status mg_nvfp4_prefill_mxf4_gate_up_swiglu(cudaStream_t stream, const MgMxf4Rows& a, const MgNvfp4Weight& w_gate,
                                             const MgNvfp4Weight& w_up, uint16_t* out_bf16);
 
+// Round 1 BM128 split-column fused q | k | v | gate (BF16 out, ONE launch over shared quantized `a`): each BM128 CTA
+// computes 64 + 64 columns of the pair (q, gate) or (k, v); kGKt = 2 for T = 1 and k % 128 == 0. 0-bit == 4 x
+// mg_nvfp4_prefill_mxf4_gemm(BF16). Additionally requires n(q) == n(gate) and n(k) == n(v) (else Unsupported).
+Status mg_nvfp4_prefill_mxf4_qkvg_bm128(cudaStream_t stream, const MgMxf4Rows& a, const MgNvfp4Weight& wq,
+                                        const MgNvfp4Weight& wk, const MgNvfp4Weight& wv, const MgNvfp4Weight& wg,
+                                        uint16_t* q_out, uint16_t* k_out, uint16_t* v_out, uint16_t* g_out);
+
 // Wave 12 BM128 split-column fused Gate + Up + SwiGLU prefill projection (BF16 out, ONE launch over shared quantized
 // `a`): splits 64 gate + 64 up columns per BM128 CTA (same 64 FP32 accumulators/thread as plain BM128 GEMM => STACK:0
 // LOCAL:0, REG <= 128, kGKt=2 for T=1 when k % 128 == 0). 0-bit identical to mg_nvfp4_prefill_mxf4_gemm(gate) +
@@ -424,10 +431,10 @@ void mg_nvfp4_prefill_cublaslt_cache_stats(uint64_t* hits, uint64_t* misses, uin
 
 // Test-only resource audit over every instantiated kernel of mg_prefill_mxf4.cu (2 x 6 register-resident quantizers +
 // 2 wide quantizers + 3 x 2 x 2 GEMMs (kGKt=1) + 4 x 2 GEMMs (kGKt=2) + 3 x 2 qkvg + 2 x 2 gate_up_swiglu +
-// 3 BM128 split-col gate_up_swiglu (T1 g1/g2, T2 g1) + 1 dequant + 2 x 2 x 2 fused norm + quant +
-// 2 ops x 2 T x 6 fused gate + quant + 2 x 2 vectorized res norm + quant = 84):
+// 3 BM128 split-col gate_up_swiglu (T1 g1/g2, T2 g1) + 3 BM128 split-col qkvg (same) + 1 dequant + 2 x 2 x 2 fused norm + quant +
+// 2 ops x 2 T x 6 fused gate + quant + 2 x 2 vectorized res norm + quant = 87):
 // max localSizeBytes (must be 0), max numRegs, number of kernels inspected.
-inline constexpr uint32_t kMgMxf4NumKernels = 84;
+inline constexpr uint32_t kMgMxf4NumKernels = 87;
 Status mg_prefill_mxf4_kernel_attrs_for_test(uint32_t* max_local_bytes, uint32_t* max_regs, uint32_t* num_kernels);
 
 }  // namespace stator::muse_glimmer::kernels

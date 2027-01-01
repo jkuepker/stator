@@ -31,6 +31,7 @@
 #include "models/muse_glimmer/kernels/mg_dflash_kernels.hpp"
 #include "models/muse_glimmer/kernels/mg_kernels.hpp"
 #include "models/muse_glimmer/mg_dflash.hpp"
+#include "models/muse_glimmer/mg_r1_helpers.hpp"
 
 #include "format/json_meta.hpp"
 
@@ -1219,6 +1220,35 @@ void test_drafter() {
             CHECK(pg.k == ref.k && std::memcmp(pg.ids, ref.ids, sizeof(ref.ids)) == 0 &&
                   std::memcmp(pg.probs, ref.probs, sizeof(ref.probs)) == 0);
         }
+        // Round 1 lazy ingest: segments replayed through MgPendingTaps leave the drafter in the same state as eager ingests
+        // (same proposal bits), for mixed <= 16-row (merged) and > 16-row (batched path) segments.
+        for (const std::vector<uint32_t>& segs :
+             {std::vector<uint32_t>{5u, 3u, 7u, 9u, 1u}, std::vector<uint32_t>{4u, 20u, 2u, 6u}, std::vector<uint32_t>{33u, 7u}}) {
+            d->reset_slot(0u);
+            d->reset_slot(2u);
+            mg::MgPendingTaps pt{};
+            uint32_t          pos = 0u;
+            for (const uint32_t n : segs) {
+                CHECK_OK(d->ingest(*st, 0u, pos, n, pos));  // eager: tap row == position
+                CHECK(pt.can_append(pos, n) && pt.append(pos, n) == pos);
+                pos += n;
+            }
+            while (!pt.empty()) {
+                const mg::MgPendingTaps::Call pc = pt.next();
+                CHECK(pc.n > 0u);
+                if (pc.n == 0u) break;
+                CHECK_OK(d->ingest(*st, 2u, pc.pos, pc.n, pc.row));
+                pt.advance(pc.n);
+            }
+            CHECK(d->slot_kv_len(0u) == pos && d->slot_kv_len(2u) == pos);
+            mg::MgDFlashProposal pe{}, pl{};
+            CHECK_OK(d->propose(*st, 0u, 7, pos, 15u, &pe));
+            CHECK_OK(d->propose(*st, 2u, 7, pos, 15u, &pl));
+            CHECK(pe.k == pl.k && std::memcmp(pe.ids, pl.ids, sizeof(pe.ids)) == 0 &&
+                  std::memcmp(pe.probs, pl.probs, sizeof(pe.probs)) == 0 &&
+                  std::memcmp(pe.alt_probs, pl.alt_probs, sizeof(pe.alt_probs)) == 0);
+        }
+        d->reset_slot(2u);
         // Long-prompt skip: window rules (window 64).
         CHECK_OK(d->skip_to(1u, 100u));
         CHECK_OK(d->ingest_append(*st, 1u, 100u, 10u, 0u));
