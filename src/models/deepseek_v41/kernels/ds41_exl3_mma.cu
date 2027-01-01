@@ -33,6 +33,7 @@
 // ds41_exl3_exact.cu; A / C rows [start, start + count) are contiguous (buffers sorted by expert).
 
 #include "dsv41_kernels.hpp"
+#include "dsv41_w8_plan.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -118,6 +119,7 @@ struct MmaGemmArgs {
     uint32_t        tiles_m;      // grouped: 64-row tiles per group; tile id = g * tiles_m + tm
     Exl3GroupPtrs   grp;          // grouped: per-group trellis / svh (A of group g at a + g * m_rows * 2k bytes,
                                   // C of group g at column offset g * n of every C row)
+    uint32_t        skip_tail;    // Wave 8: no tensor-core work for m16 row groups >= cnt (their C is never stored)
 };
 
 // arr[g] for a runtime g without dynamic indexing into the kernel parameter struct (no local-memory copy).
@@ -418,7 +420,7 @@ __device__ __forceinline__ void mma_store4(void* c, uint64_t idx, uint32_t c_f32
 // GEMM kernel. grid = (n / 128, min(max_tiles, 65535)), 256 threads.
 // =================================================================================================================
 template <uint32_t K2, bool kFp8>
-__launch_bounds__(256)
+__launch_bounds__(256, 2)
 __global__ void ds41_exl3_mma_gemm_kernel(MmaGemmArgs p) {
     __shared__ __align__(16) uint8_t smem[kSmemBytes];
 
@@ -469,6 +471,8 @@ __global__ void ds41_exl3_mma_gemm_kernel(MmaGemmArgs p) {
         const uint8_t*  a0   = arow + a_off;
         const uint32_t* tcol = tbase + uint64_t(expert) * p.expert_stride_words + uint64_t(nt) * kTileWords;
 
+        const uint32_t mi_n = w8::mma_row_groups(cnt, p.skip_tail != 0u);  // CTA-uniform
+
         float acc[4][2][4];
 #pragma unroll
         for (uint32_t mi = 0u; mi < 4u; ++mi) {
@@ -518,10 +522,12 @@ __global__ void ds41_exl3_mma_gemm_kernel(MmaGemmArgs p) {
                     const uint32_t b11 = mma_pack_e4m3x4(h1[2], h1[3]);  // cols 8..15, k-tile 2 kp + 1
 #pragma unroll
                     for (uint32_t mi = 0u; mi < 4u; ++mi) {
-                        uint32_t a[4];
-                        mma_load_a(stage, mi, kp * 32u, lane, a);
-                        mma_e4m3(acc[mi][0], a, b00, b01);
-                        mma_e4m3(acc[mi][1], a, b10, b11);
+                        if (mi < mi_n) {
+                            uint32_t a[4];
+                            mma_load_a(stage, mi, kp * 32u, lane, a);
+                            mma_e4m3(acc[mi][0], a, b00, b01);
+                            mma_e4m3(acc[mi][1], a, b10, b11);
+                        }
                     }
                 }
             } else {
@@ -531,10 +537,12 @@ __global__ void ds41_exl3_mma_gemm_kernel(MmaGemmArgs p) {
                     mma_decode8<K2>(wc[kk][0], wc[kk][1], wc[kk][2], lc.off, b);
 #pragma unroll
                     for (uint32_t mi = 0u; mi < 4u; ++mi) {
-                        uint32_t a[4];
-                        mma_load_a(stage, mi, kk * 32u, lane, a);
-                        mma_f16(acc[mi][0], a, b[0], b[1]);
-                        mma_f16(acc[mi][1], a, b[2], b[3]);
+                        if (mi < mi_n) {
+                            uint32_t a[4];
+                            mma_load_a(stage, mi, kk * 32u, lane, a);
+                            mma_f16(acc[mi][0], a, b[0], b[1]);
+                            mma_f16(acc[mi][1], a, b[2], b[3]);
+                        }
                     }
                 }
             }
@@ -847,6 +855,7 @@ cudaError_t launch_mma_gemm(cudaStream_t s, uint32_t k2, uint32_t fp8, const uin
     p.ldc                 = n;
     p.num_groups          = 0u;
     p.tiles_m             = 0u;
+    p.skip_tail           = w8::env_disables("STATOR_NO_DS41_W8_MMA_TAIL") ? 0u : 1u;
     const dim3 grid(n / mma::kBN, max_tiles < mma::kMaxGridY ? max_tiles : mma::kMaxGridY);
     switch (k2) {
     case 5u:
@@ -901,6 +910,7 @@ cudaError_t launch_mma_gemm_grouped(cudaStream_t s, uint32_t k2, uint32_t fp8, c
     p.ldc                 = num_groups * n;
     p.num_groups          = num_groups;
     p.tiles_m             = tiles_m;
+    p.skip_tail           = w8::env_disables("STATOR_NO_DS41_W8_MMA_TAIL") ? 0u : 1u;
     p.grp                 = ptrs;
     const uint64_t ty = uint64_t(num_groups) * tiles_m;
     const dim3     grid(n / mma::kBN, uint32_t(ty < mma::kMaxGridY ? ty : mma::kMaxGridY));
