@@ -5668,8 +5668,13 @@ Status MuseGlimmerEngine::create(const EngineConfig& cfg_in, const BundleInfo& i
     //   STATOR_NO_MG_R2_MULTI_GRAFT=1 : revert multi-branch MorphGraft comb grafting to Round 1's single graft
     I.r2_batch_draft = I.w12_batch_tree && !env_flag(kMgNoR2BatchDraftEnv);
     I.r2_multi_graft = I.r1_morph && !env_flag(kMgNoR2MultiGraftEnv);
+    // Campaign 2 Round 1:
+    //   c2r1_swa_bm192: OPT-IN default OFF (pruned on GB10 #21618: 0.94x-0.98x on sliding-window SWA shapes due to
+    //                   aligned-grid mask overhang; opt-in via STATOR_MG_C2R1_SWA_BM192=1).
+    //   c2r1_tap_clip : default ON (0-bit exact, skips prefill tap capture below df_lo; rollback STATOR_NO_MG_C2R1_TAP_CLIP=1).
     I.c2r1_swa_bm192 =
-        I.r1_attn_reuse && !I.cfg.strict_rows_exact && !mg_c2r1_killed(std::getenv(kMgNoC2R1SwaBm192Env));
+        I.r1_attn_reuse && !I.cfg.strict_rows_exact && mg_c2r1_killed(std::getenv(kMgC2R1SwaBm192Env)) &&
+        !mg_c2r1_killed(std::getenv(kMgNoC2R1SwaBm192Env));
     I.c2r1_tap_clip = !mg_c2r1_killed(std::getenv(kMgNoC2R1TapClipEnv));
     // Round 3 (reg_norm_quant + busy_chunk=1024 default ON; L2_STRIP #21575 & MORPH_CURVE #21577 opt-in default OFF):
     I.r3_reg_norm_quant = I.prefill_fused_quant && !I.cfg.strict_rows_exact && !env_flag(kMgNoR3RegNormQuantEnv);

@@ -12,6 +12,7 @@
 
 namespace stator::muse_glimmer {
 
+inline constexpr const char* kMgC2R1SwaBm192Env   = "STATOR_MG_C2R1_SWA_BM192";
 inline constexpr const char* kMgNoC2R1SwaBm192Env = "STATOR_NO_MG_C2R1_SWA_BM192";
 inline constexpr const char* kMgNoC2R1TapClipEnv  = "STATOR_NO_MG_C2R1_TAP_CLIP";
 
