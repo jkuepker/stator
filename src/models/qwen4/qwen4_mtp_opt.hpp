@@ -778,4 +778,121 @@ inline bool mtp_recover_ready(const MtpLookupSyncTracker& sync, uint32_t active_
     return active_decoding == 1u && sync.can_use_mtp() && sync.trunk_pos() == trunk_seq_len;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Round 1 MorphSpec confidence-gated MTP bypass policy (rollback STATOR_NO_Q4_R1_MORPH_SPEC=1, latched at init).
+//
+// Calibrated GB10 Qwen4-35B-A3B-NVFP4 verify latency curve: ms(R) = 11.2 + 2.15 * R.
+// Weak MorphSpec chains (low expected accepted tokens) never replace strong neural MTP drafting; MorphSpec
+// bypasses MTP only when its zero-draft-cost tok/ms beats MTP's expected tok/ms by at least `1 + margin`.
+// ---------------------------------------------------------------------------------------------------------------
+inline constexpr const char* kMorphSpecDisableEnv = "STATOR_NO_Q4_R1_MORPH_SPEC";
+inline constexpr double      kQ4VerifyBaseMs      = 11.2;
+inline constexpr double      kQ4VerifyPerRowMs    = 2.15;
+inline constexpr double      kQ4MtpDraftPerStepMs = 0.40;
+inline constexpr double      kQ4MorphBypassMargin = 0.05;
+
+constexpr double qwen4_verify_latency_ms(uint32_t rows) noexcept {
+    return kQ4VerifyBaseMs + kQ4VerifyPerRowMs * static_cast<double>(rows);
+}
+
+// Expected accepted draft tokens of an MTP chain of length `k_neural` with per-position acceptance probability `p`:
+// E[acc] = sum_{j=1..k} p^j. Clamps `p` to [0, 1] and handles NaN cleanly.
+inline double qwen4_mtp_expected_accepted(double p_per_pos, uint32_t k_neural) noexcept {
+    if (k_neural == 0u || !(p_per_pos > 0.0)) return 0.0;
+    const double p = p_per_pos >= 1.0 ? 1.0 : p_per_pos;
+    double sum = 0.0;
+    double pw  = p;
+    for (uint32_t j = 0u; j < k_neural; ++j) {
+        sum += pw;
+        pw *= p;
+    }
+    return sum;
+}
+
+struct MorphBypassDecision {
+    bool   bypass     = false;
+    double morph_tps  = 0.0;
+    double neural_tps = 0.0;
+};
+
+// Pure cost-aware gate comparing zero-draft-cost MorphSpec chain (length `k_morph`, calibrated `morph_expected_acc`)
+// against neural MTP (length `k_neural`, `neural_expected_acc`, `neural_draft_ms`) under `ms(R) = 11.2 + 2.15 * R`.
+inline MorphBypassDecision qwen4_evaluate_morph_bypass(uint32_t k_morph, double morph_expected_acc,
+                                                       uint32_t k_neural, double neural_expected_acc,
+                                                       double neural_draft_ms,
+                                                       double margin = kQ4MorphBypassMargin) noexcept {
+    MorphBypassDecision d{};
+    if (k_morph == 0u || !(morph_expected_acc > 0.0)) return d;
+    const double m_acc = morph_expected_acc > static_cast<double>(k_morph) ? static_cast<double>(k_morph)
+                                                                           : morph_expected_acc;
+    const double m_ms  = qwen4_verify_latency_ms(1u + k_morph);
+    if (!(m_ms > 0.0)) return d;
+    d.morph_tps = (1.0 + m_acc) / m_ms;
+
+    const double n_acc   = (neural_expected_acc > 0.0) ? neural_expected_acc : 0.0;
+    const double n_draft = (neural_draft_ms > 0.0) ? neural_draft_ms : 0.0;
+    const double n_ms    = n_draft + qwen4_verify_latency_ms(1u + k_neural);
+    if (!(n_ms > 0.0)) return d;
+    d.neural_tps = (1.0 + n_acc) / n_ms;
+
+    const double req_margin = (margin > 0.0) ? margin : 0.0;
+    d.bypass = d.morph_tps >= (1.0 + req_margin) * d.neural_tps;
+    return d;
+}
+
+// Opt-in env knob to route BatchMtp R_total >= 8 routed MoE through grouped nvfp4_moe_mma (default OFF so BatchMtp
+// stays 100% 0-bit rows-exact via nvfp4_moe_exact_chunked vs c = 1 / c = 4 spec=off).
+inline constexpr const char* kBatchMtpMoeMmaEnv = "STATOR_Q4_R1_BATCH_MTP_MOE_MMA";
+
+struct BatchMtpSlotPayoff {
+    uint32_t k_draft            = 0;
+    bool     from_morph         = false;
+    double   morph_expected_acc = 0.0;
+    double   neural_p_ema       = 0.0;
+};
+
+struct BatchMtpPayoffDecision {
+    bool   use_batch_mtp   = false;
+    double batch_mtp_tps   = 0.0;
+    double batch_decode_tps = 0.0;
+    double expected_tokens = 0.0;
+};
+
+// Pure cost-aware payoff gate deciding whether a c = 2..4 BatchMtp step beats plain R = 1 decode_batch
+// (`batch_bucket` rows emitting `n_slots` tokens) under the calibrated GB10 verify curve + serial MTP draft cost.
+// Prevents low-acceptance / high-entropy batches from regressing below decode_batch.
+inline BatchMtpPayoffDecision qwen4_evaluate_batch_mtp_payoff(const BatchMtpSlotPayoff* slots, uint32_t n_slots,
+                                                              uint32_t batch_bucket) noexcept {
+    BatchMtpPayoffDecision d{};
+    if (slots == nullptr || n_slots < 2u || batch_bucket < n_slots) return d;
+    uint32_t total_rows   = 0u;
+    uint32_t total_drafts = 0u;
+    double   exp_tokens   = 0.0;
+    double   draft_ms     = 0.0;
+    for (uint32_t s = 0u; s < n_slots; ++s) {
+        const uint32_t k = slots[s].k_draft;
+        total_rows += 1u + k;
+        total_drafts += k;
+        double acc = 0.0;
+        if (k > 0u) {
+            if (slots[s].from_morph) {
+                const double m = slots[s].morph_expected_acc;
+                acc = (m > 0.0) ? (m > static_cast<double>(k) ? static_cast<double>(k) : m) : 0.0;
+            } else {
+                acc = qwen4_mtp_expected_accepted(slots[s].neural_p_ema, k);
+                draft_ms += kQ4MtpDraftPerStepMs * static_cast<double>(k);
+            }
+        }
+        exp_tokens += 1.0 + acc;
+    }
+    const double bd_ms = qwen4_verify_latency_ms(batch_bucket);
+    const double bm_ms = qwen4_verify_latency_ms(total_rows) + draft_ms;
+    if (!(bd_ms > 0.0) || !(bm_ms > 0.0)) return d;
+    d.expected_tokens  = exp_tokens;
+    d.batch_decode_tps = static_cast<double>(n_slots) / bd_ms;
+    d.batch_mtp_tps    = exp_tokens / bm_ms;
+    d.use_batch_mtp    = (total_drafts > 0u) && (d.batch_mtp_tps > d.batch_decode_tps);
+    return d;
+}
+
 } // namespace stator::qwen4

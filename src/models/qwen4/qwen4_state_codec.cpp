@@ -286,7 +286,8 @@ uint64_t Qwen4StateCodec::snapshot_bytes(const SequenceKVState&, uint32_t prompt
     return compute_layout(cfg_, page_tokens_, mtp_, prompt_len).total;
 }
 
-Status Qwen4StateCodec::mirror_qsa_keys_to_pool(const StateIO& io, const SequenceKVState& slot, uint32_t n_tokens) const {
+Status Qwen4StateCodec::mirror_qsa_keys_to_pool_async(const StateIO& io, const SequenceKVState& slot,
+                                                      uint32_t n_tokens) const {
     if (!pool_bound() || slot.family == nullptr) return cerr("mirror: codec not bound");
     const auto* st = static_cast<const Qwen4SlotState*>(slot.family);
     const uint32_t pt = page_tokens_;
@@ -303,45 +304,78 @@ Status Qwen4StateCodec::mirror_qsa_keys_to_pool(const StateIO& io, const Sequenc
                             st->qsa_keys[f].slice(uint64_t(i) * page_key_bytes, page_key_bytes), page_key_bytes));
         }
     }
+    return Status::Ok();
+}
+
+Status Qwen4StateCodec::mirror_qsa_keys_to_pool(const StateIO& io, const SequenceKVState& slot, uint32_t n_tokens) const {
+    QW4S_TRY(mirror_qsa_keys_to_pool_async(io, slot, n_tokens));
     return io.sync(io.ctx);
 }
 
-Status Qwen4StateCodec::capture_io(const StateIO& io, const SequenceKVState& slot, uint32_t prompt_len,
-                                   RecurrentStateSnapshot* out) {
-    if (out == nullptr || slot.family == nullptr) return cerr("capture: codec/slot not bound");
-    if ((prompt_len % kResumeGranularity) != 0) return cerr("capture: prompt_len off the 64-token grid");
-    if (prompt_len > slot.seq_len) return cerr("capture: prompt_len beyond committed tokens");
+void Qwen4StateCodec::set_prebuilt_snapshot(const SequenceKVState* slot, uint32_t prompt_len,
+                                            RecurrentStateSnapshot&& snap) noexcept {
+    prebuilt_slot_       = slot;
+    prebuilt_prompt_len_ = prompt_len;
+    prebuilt_snap_       = std::move(snap);
+}
+
+void Qwen4StateCodec::clear_prebuilt_snapshot() noexcept {
+    prebuilt_slot_       = nullptr;
+    prebuilt_prompt_len_ = 0;
+    prebuilt_snap_       = RecurrentStateSnapshot{};
+}
+
+Status Qwen4StateCodec::stage_snapshot_d2h_async(const StateIO& io, const SequenceKVState& slot,
+                                                 const MidSnapSource* mid_src, uint32_t prompt_len,
+                                                 void* dst_pinned, uint64_t dst_bytes, Layout* out_layout) const {
+    if (dst_pinned == nullptr || slot.family == nullptr) return cerr("stage: codec/slot/dst not bound");
+    if ((prompt_len % kResumeGranularity) != 0) return cerr("stage: prompt_len off the 64-token grid");
+    if (prompt_len > slot.seq_len) return cerr("stage: prompt_len beyond committed tokens");
     const auto* st = static_cast<const Qwen4SlotState*>(slot.family);
     const Layout L = compute_layout(cfg_, page_tokens_, mtp_, prompt_len);
-    if (L.pkv > 0 && !pool_bound()) return cerr("capture: codec not bound to a KV manager");
-    if (st->num_kv_layers != kv_layers()) return cerr("capture: slot state / codec KV layer count mismatch");
-    RecurrentStateSnapshot snap;
-    Status s = cache::AlignedBuffer::allocate(L.total, &snap.payload);
-    if (!s.ok()) return s;
-    uint8_t* p = snap.payload.ptr;
-    std::memset(p, 0, static_cast<size_t>(L.total)); // deterministic padding (snapshots are hashed / written to SSD)
+    if (dst_bytes < L.total) return cerr("stage: pinned destination buffer smaller than snapshot layout");
+    if (L.pkv > 0 && !pool_bound()) return cerr("stage: codec not bound to a KV manager");
+    if (st->num_kv_layers != kv_layers()) return cerr("stage: slot state / codec KV layer count mismatch");
 
-    QW4S_TRY(io.d2h(io.ctx, p + L.off[0], st->gdn_state[st->gdn_cur], L.gdn_state));
-    QW4S_TRY(io.d2h(io.ctx, p + L.off[1], st->gdn_conv[st->conv_cur], L.gdn_conv));
-    QW4S_TRY(io.d2h(io.ctx, p + L.off[2], st->qsa_tail, L.qsa_tail));
+    const bool use_mid = (mid_src != nullptr && mid_src->slot == &slot && mid_src->prompt_len == prompt_len);
+    const BufferView src_gdn  = use_mid ? mid_src->gdn_state : st->gdn_state[st->gdn_cur];
+    const BufferView src_conv = use_mid ? mid_src->gdn_conv : st->gdn_conv[st->conv_cur];
+    const BufferView src_tail = use_mid ? mid_src->qsa_tail : st->qsa_tail;
+    const BufferView src_ple  = use_mid ? mid_src->ple_ring : st->ple_ring[st->ple_cur];
+    const int32_t*   src_pctx = use_mid ? mid_src->ple_ctx : st->ple_ctx;
+
+    auto* p = static_cast<uint8_t*>(dst_pinned);
+    // Zero ONLY inter-section alignment padding gaps (<= 5 * 16 KiB = 80 KiB, ~2 us) rather than the entire ~65 MB
+    // payload; every byte inside [L.off[i], L.off[i] + L.size_of(i)) is overwritten by the D2H copies below.
+    for (uint32_t i = 0; i < kNumSnapshotSections; ++i) {
+        const uint64_t end  = L.off[i] + L.size_of(i);
+        const uint64_t next = (i + 1u < kNumSnapshotSections) ? L.off[i + 1u] : L.total;
+        if (next > end) {
+            std::memset(p + end, 0, static_cast<size_t>(next - end));
+        }
+    }
+
+    QW4S_TRY(io.d2h(io.ctx, p + L.off[0], src_gdn, L.gdn_state));
+    QW4S_TRY(io.d2h(io.ctx, p + L.off[1], src_conv, L.gdn_conv));
+    QW4S_TRY(io.d2h(io.ctx, p + L.off[2], src_tail, L.qsa_tail));
     if (L.ple > 0) {
         const uint64_t rb = ple_ring_bytes(cfg_);
-        QW4S_TRY(io.d2h(io.ctx, p + L.off[3], st->ple_ring[st->ple_cur], rb));
-        std::memcpy(p + L.off[3] + rb, st->ple_ctx, 2u * sizeof(int32_t));
+        QW4S_TRY(io.d2h(io.ctx, p + L.off[3], src_ple, rb));
+        std::memcpy(p + L.off[3] + rb, src_pctx, 2u * sizeof(int32_t));
     }
     if (L.pkv > 0) {
         const uint32_t pt = page_tokens_;
         const uint32_t pidx = L.base / pt;
-        if (pidx >= slot.full_page_ids.size()) return cerr("capture: partial page not allocated");
+        if (pidx >= slot.full_page_ids.size()) return cerr("stage: partial page not allocated");
         const int32_t pid = slot.full_page_ids[pidx];
-        if (pid < 0) return cerr("capture: bad partial page id");
+        if (pid < 0) return cerr("stage: bad partial page id");
         const uint64_t row_bytes  = uint64_t(cfg_.num_kv_heads) * uint64_t(cfg_.head_dim) * 2u;
         const uint64_t page_bytes = uint64_t(pt) * row_bytes;
         const uint64_t run        = uint64_t(L.partial_rows) * row_bytes;
         uint8_t* q = p + L.off[4];
         for (uint32_t f = 0; f < kv_layers(); ++f) {
             const FullLayerKVViews v = pool_views(slot, f);
-            if (!v.kv_cache_k.valid() || !v.kv_cache_v.valid()) return cerr("capture: pool planes missing");
+            if (!v.kv_cache_k.valid() || !v.kv_cache_v.valid()) return cerr("stage: pool planes missing");
             for (const BufferView* plane : {&v.kv_cache_k, &v.kv_cache_v}) {
                 QW4S_TRY(io.d2h(io.ctx, q, plane->slice(uint64_t(pid) * page_bytes, run), run));
                 q += run;
@@ -351,6 +385,28 @@ Status Qwen4StateCodec::capture_io(const StateIO& io, const SequenceKVState& slo
             q += kn;
         }
     }
+    if (out_layout != nullptr) *out_layout = L;
+    return Status::Ok();
+}
+
+Status Qwen4StateCodec::capture_io(const StateIO& io, const SequenceKVState& slot, uint32_t prompt_len,
+                                   RecurrentStateSnapshot* out) {
+    if (out == nullptr || slot.family == nullptr) return cerr("capture: codec/slot not bound");
+    if ((prompt_len % kResumeGranularity) != 0) return cerr("capture: prompt_len off the 64-token grid");
+    if (prompt_len > slot.seq_len) return cerr("capture: prompt_len beyond committed tokens");
+    if (prebuilt_slot_ == &slot && prebuilt_prompt_len_ == prompt_len && prebuilt_snap_.payload.valid()) {
+        *out = std::move(prebuilt_snap_);
+        clear_prebuilt_snapshot();
+        return Status::Ok();
+    }
+    const auto* st = static_cast<const Qwen4SlotState*>(slot.family);
+    const Layout L = compute_layout(cfg_, page_tokens_, mtp_, prompt_len);
+    if (L.pkv > 0 && !pool_bound()) return cerr("capture: codec not bound to a KV manager");
+    if (st->num_kv_layers != kv_layers()) return cerr("capture: slot state / codec KV layer count mismatch");
+    RecurrentStateSnapshot snap;
+    Status s = cache::AlignedBuffer::allocate(L.total, &snap.payload);
+    if (!s.ok()) return s;
+    QW4S_TRY(stage_snapshot_d2h_async(io, slot, mid_snap_src_, prompt_len, snap.payload.ptr, L.total, nullptr));
     QW4S_TRY(io.sync(io.ctx));
     describe_snapshot(L, prompt_len, &snap);
     *out = std::move(snap);

@@ -1,9 +1,27 @@
 // src/models/qwen4/qwen4_batch_decode.cpp — Qwen4BatchDecodeRunner (pure C++20 host translation unit; no CUDA headers).
 
 #include "models/qwen4/qwen4_batch_decode.hpp"
+#include "models/qwen4/kernels/qw4_graph_ctrl.cuh"
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <string>
+
+#if !defined(STATOR_HAS_CUDA)
+#  if defined(__has_include)
+#    if __has_include(<cuda_runtime.h>)
+#      define STATOR_HAS_CUDA 1
+#    endif
+#  endif
+#endif
+#if !defined(STATOR_HAS_CUDA)
+#  define STATOR_HAS_CUDA 0
+#endif
+
+#if STATOR_HAS_CUDA
+#  include <cuda_runtime.h>
+#endif
 
 namespace stator::qwen4 {
 
@@ -154,5 +172,347 @@ Status Qwen4BatchDecodeRunner::run_step(CudaStream& stream, const GraphKey& key,
 }
 
 void Qwen4BatchDecodeRunner::invalidate(CudaStream& stream) noexcept { stream.invalidate_graphs(); }
+
+// ===============================================================================================================
+// Round 1 Cross-Slot Batched MTP Verify (c = 2..4)
+// ===============================================================================================================
+BatchMtpLayout plan_batch_mtp_layout(const BatchMtpSlotSpec* specs, uint32_t n_slots,
+                                     uint32_t max_total_rows) noexcept {
+    BatchMtpLayout lay{};
+    if (specs == nullptr || n_slots < kBatchMtpMinSlots || n_slots > kBatchMtpMaxSlots) return lay;
+    const uint32_t row_cap = std::min(max_total_rows, kBatchMtpMaxTotalRows);
+    if (row_cap < n_slots) return lay;
+
+    // Canonical order: sort slots by slot_idx ascending so the same live slot set hits the same GraphKey.
+    uint32_t order[kBatchMtpMaxSlots]{};
+    for (uint32_t i = 0; i < n_slots; ++i) order[i] = i;
+    std::sort(order, order + n_slots, [&](uint32_t a, uint32_t b) {
+        return specs[a].slot_idx < specs[b].slot_idx;
+    });
+    for (uint32_t i = 1; i < n_slots; ++i) {
+        if (specs[order[i]].slot_idx == specs[order[i - 1u]].slot_idx) return lay; // duplicate slot_idx
+    }
+
+    uint32_t total = 0u;
+    for (uint32_t s = 0; s < n_slots; ++s) {
+        const BatchMtpSlotSpec& sp = specs[order[s]];
+        const uint32_t k = std::min<uint32_t>(sp.k_draft, kMaxTokensPerStep - 1u);
+        if (sp.pos0 > UINT32_MAX - k) return lay; // overflow guard
+        lay.slot_idx[s] = sp.slot_idx;
+        lay.orig_idx[s] = order[s];
+        lay.pos0[s]     = sp.pos0;
+        lay.k_draft[s]  = k;
+        lay.gdn_cur[s]  = sp.gdn_cur & 1u;
+        lay.conv_cur[s] = sp.conv_cur & 1u;
+        lay.ple_cur[s]  = sp.ple_cur & 1u;
+        total += 1u + k;
+    }
+
+    // Round-robin trim of the largest k_drafts until total_rows fits row_cap.
+    while (total > row_cap) {
+        uint32_t best = 0u;
+        for (uint32_t s = 1; s < n_slots; ++s) {
+            if (lay.k_draft[s] >= lay.k_draft[best]) best = s;
+        }
+        if (lay.k_draft[best] == 0u) return lay;
+        --lay.k_draft[best];
+        --total;
+    }
+
+    lay.n_slots       = n_slots;
+    lay.total_rows    = total;
+    lay.cu_seqlens[0] = 0u;
+    uint32_t r = 0u;
+    for (uint32_t s = 0; s < n_slots; ++s) {
+        const uint32_t rs     = 1u + lay.k_draft[s];
+        lay.row_count[s]      = rs;
+        lay.cu_seqlens[s + 1] = lay.cu_seqlens[s] + rs;
+        for (uint32_t j = 0; j < rs; ++j) {
+            lay.row_to_slot[r] = s;
+            lay.row_pos[r]     = lay.pos0[s] + j;
+            ++r;
+        }
+    }
+    lay.valid = (r == total && total >= n_slots && total <= row_cap);
+    return lay;
+}
+
+uint32_t batch_mtp_verify_slot_chain(const int32_t* dtok_slot, const int32_t* mb_slot, uint32_t k_draft,
+                                     uint32_t* out_accepted, int32_t* out_emitted) noexcept {
+    uint32_t accepted = 0u;
+    if (dtok_slot != nullptr && mb_slot != nullptr) {
+        while (accepted < k_draft && dtok_slot[accepted + 1u] == mb_slot[accepted]) {
+            ++accepted;
+        }
+        if (out_emitted != nullptr) {
+            for (uint32_t i = 0; i < accepted; ++i) out_emitted[i] = dtok_slot[i + 1u];
+            out_emitted[accepted] = mb_slot[accepted];
+        }
+    }
+    if (out_accepted != nullptr) *out_accepted = accepted;
+    return accepted + 1u;
+}
+
+BatchMtpDraftPlan plan_batch_mtp_draft_phases(uint32_t n_slots, const uint32_t* k_draft, const bool* used_morph,
+                                              const bool* needs_catchup) noexcept {
+    BatchMtpDraftPlan plan{};
+    if (n_slots < kBatchMtpMinSlots || n_slots > kBatchMtpMaxSlots || k_draft == nullptr || used_morph == nullptr ||
+        needs_catchup == nullptr) {
+        return plan;
+    }
+    // Phase 1a: flush EVERY slot that needs MTP catch-up BEFORE any GPU neural draft chain runs, so host writes
+    // into shared pinned sc.mtp_ids / sc.mtp_pos never race with an in-flight MTP chain on another slot.
+    for (uint32_t s = 0; s < n_slots; ++s) {
+        if (needs_catchup[s]) {
+            plan.ops[plan.count++] = BatchMtpDraftOp{BatchMtpDraftOpKind::Catchup, s};
+        }
+    }
+    // Phase 1b: populate host-side MorphSpec / K=0 draft rows into 64B-aligned bmtp.draft_tok slices before any
+    // GPU D2D writes into bmtp.draft_tok.
+    for (uint32_t s = 0; s < n_slots; ++s) {
+        if (used_morph[s] || k_draft[s] == 0u) {
+            plan.ops[plan.count++] = BatchMtpDraftOp{BatchMtpDraftOpKind::MorphFill, s};
+        }
+    }
+    // Phase 1c: enqueue GPU neural MTP draft chains (strictly after all catch-ups and host fills).
+    for (uint32_t s = 0; s < n_slots; ++s) {
+        if (!used_morph[s] && k_draft[s] > 0u) {
+            plan.ops[plan.count++] = BatchMtpDraftOp{BatchMtpDraftOpKind::NeuralDraft, s};
+        }
+    }
+    return plan;
+}
+
+BatchMtpGraphCache::Lookup BatchMtpGraphCache::lookup_or_reserve(const BatchMtpGraphDesc& desc, uint32_t* out_slot,
+                                                                 void** out_evicted_exec) noexcept {
+    if (out_evicted_exec != nullptr) *out_evicted_exec = nullptr;
+    ++clock_;
+    uint32_t first_free = kBatchMtpGraphCap;
+    for (uint32_t i = 0; i < kBatchMtpGraphCap; ++i) {
+        if (entries_[i].valid) {
+            if (entries_[i].desc == desc) {
+                entries_[i].last_used = clock_;
+                ++hits_;
+                if (out_slot != nullptr) *out_slot = i;
+                return Lookup::Hit;
+            }
+        } else if (first_free == kBatchMtpGraphCap) {
+            first_free = i;
+        }
+    }
+    if (first_free < kBatchMtpGraphCap) {
+        entries_[first_free] = Entry{desc, clock_, nullptr, true};
+        ++count_;
+        ++captures_;
+        if (out_slot != nullptr) *out_slot = first_free;
+        return Lookup::Capture;
+    }
+    // Full: evict least-recently-used slot.
+    uint32_t victim = 0u;
+    for (uint32_t i = 1u; i < kBatchMtpGraphCap; ++i) {
+        if (entries_[i].last_used < entries_[victim].last_used) victim = i;
+    }
+    if (out_evicted_exec != nullptr) *out_evicted_exec = entries_[victim].exec;
+    entries_[victim] = Entry{desc, clock_, nullptr, true};
+    ++evictions_;
+    ++captures_;
+    if (out_slot != nullptr) *out_slot = victim;
+    return Lookup::EvictAndCapture;
+}
+
+void BatchMtpGraphCache::set_slot_exec(uint32_t slot, void* exec) noexcept {
+    if (slot < kBatchMtpGraphCap && entries_[slot].valid) entries_[slot].exec = exec;
+}
+
+void* BatchMtpGraphCache::slot_exec(uint32_t slot) const noexcept {
+    return (slot < kBatchMtpGraphCap && entries_[slot].valid) ? entries_[slot].exec : nullptr;
+}
+
+void BatchMtpGraphCache::rollback_slot(uint32_t slot) noexcept {
+    if (slot < kBatchMtpGraphCap && entries_[slot].valid) {
+        entries_[slot] = Entry{};
+        if (count_ > 0u) --count_;
+    }
+}
+
+void BatchMtpGraphCache::clear() noexcept {
+    entries_.fill(Entry{});
+    count_     = 0;
+    clock_     = 0;
+    hits_      = 0;
+    captures_  = 0;
+    evictions_ = 0;
+}
+
+namespace {
+void destroy_graph_exec_handle(void* exec) noexcept {
+#if STATOR_HAS_CUDA
+    if (exec != nullptr) {
+        (void)cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(exec));
+    }
+#else
+    (void)exec;
+#endif
+}
+} // namespace
+
+Qwen4BatchMtpRunner::~Qwen4BatchMtpRunner() { invalidate(nullptr); }
+
+void Qwen4BatchMtpRunner::invalidate(CudaStream* stream) noexcept {
+    if (stream != nullptr) (void)stream->synchronize();
+    for (uint32_t i = 0; i < kBatchMtpGraphCap; ++i) {
+        void* exec = cache_.slot_exec(i);
+        if (exec != nullptr) {
+            destroy_graph_exec_handle(exec);
+            cache_.set_slot_exec(i, nullptr);
+        }
+    }
+    cache_.clear();
+}
+
+Status Qwen4BatchMtpRunner::init(CudaDevice& device) {
+    invalidate(nullptr);
+    const uint64_t ctrl_block_bytes = uint64_t(kBatchMtpMaxSlots) * sizeof(Qw4StepCtrl);
+    Status st = device.alloc_device(ctrl_block_bytes, 256, &ctrls_dev_);
+    if (!st.ok()) return st;
+    st = device.alloc_pinned_mapped(uint64_t(kStagingSlots) * ctrl_block_bytes, &staging_);
+    if (!st.ok()) return st;
+    if (staging_.host_ptr == nullptr) {
+        return Status::Err(ErrorCode::InvalidArgument, "Qwen4BatchMtpRunner: pinned staging has no host pointer");
+    }
+    slot_event_.fill(0);
+    slot_used_   = 0;
+    next_slot_   = 0;
+    eager_steps_ = 0;
+    cache_.clear();
+    inited_ = true;
+    return Status::Ok();
+}
+
+const Qw4StepCtrl* Qwen4BatchMtpRunner::device_ctrl(uint32_t slot_in_batch) const noexcept {
+    if (!inited_ || slot_in_batch >= kBatchMtpMaxSlots) return nullptr;
+    return reinterpret_cast<const Qw4StepCtrl*>(
+        static_cast<uintptr_t>(ctrls_dev_.dev_addr + uint64_t(slot_in_batch) * sizeof(Qw4StepCtrl)));
+}
+
+Status Qwen4BatchMtpRunner::update_ctrls_async(CudaStream& stream, const Qw4StepCtrl* ctrls, uint32_t n_slots) {
+    if (!inited_) return Status::Err(ErrorCode::InvalidArgument, "Qwen4BatchMtpRunner: not initialised");
+    if (ctrls == nullptr || n_slots < kBatchMtpMinSlots || n_slots > kBatchMtpMaxSlots) {
+        return Status::Err(ErrorCode::InvalidArgument, "Qwen4BatchMtpRunner: n_slots must be 2..4");
+    }
+    const uint64_t stride = uint64_t(kBatchMtpMaxSlots) * sizeof(Qw4StepCtrl);
+    const uint64_t bytes  = uint64_t(n_slots) * sizeof(Qw4StepCtrl);
+    const uint32_t slot   = next_slot_;
+    next_slot_            = (next_slot_ + 1u) % kStagingSlots;
+    if ((slot_used_ & (1u << slot)) != 0u) {
+        const Status w = stream.wait_event(slot_event_[slot]);
+        if (!w.ok()) return w;
+    }
+    uint8_t* host = static_cast<uint8_t*>(staging_.host_ptr) + uint64_t(slot) * stride;
+    std::memcpy(host, ctrls, static_cast<size_t>(bytes));
+    const Status c = stream.copy_h2d_async(ctrls_dev_.view(0, bytes), host, bytes);
+    if (!c.ok()) return c;
+    uint64_t     ev = 0;
+    const Status r  = stream.record_event(&ev);
+    if (!r.ok()) return r;
+    slot_event_[slot] = ev;
+    slot_used_ |= (1u << slot);
+    return Status::Ok();
+}
+
+Status Qwen4BatchMtpRunner::run_step(CudaStream& stream, const BatchMtpGraphDesc& desc, const Qw4StepCtrl* ctrls,
+                                     uint32_t n_slots, const std::function<Status()>& record_step_fn,
+                                     bool allow_graphs) {
+    if (!record_step_fn) return Status::Err(ErrorCode::InvalidArgument, "Qwen4BatchMtpRunner: empty record function");
+    Status st = update_ctrls_async(stream, ctrls, n_slots); // always OUTSIDE graph capture
+    if (!st.ok()) return st;
+#if STATOR_HAS_CUDA
+    auto* cs = static_cast<cudaStream_t>(stream.raw_stream());
+    if (allow_graphs && cs != nullptr && !qw4_batch_env_flag_set("STATOR_NO_V02_GRAPHS")) {
+        uint32_t slot         = 0;
+        void*    evicted_exec = nullptr;
+        const auto res        = cache_.lookup_or_reserve(desc, &slot, &evicted_exec);
+        if (evicted_exec != nullptr) {
+            (void)cudaStreamSynchronize(cs);
+            destroy_graph_exec_handle(evicted_exec);
+        }
+        if (res == BatchMtpGraphCache::Lookup::Hit) {
+            void* exec = cache_.slot_exec(slot);
+            if (exec != nullptr) {
+                const cudaError_t le = cudaGraphLaunch(static_cast<cudaGraphExec_t>(exec), cs);
+                if (le == cudaSuccess) return Status::Ok();
+                return Status::Err(ErrorCode::BackendError,
+                                   std::string("Qwen4BatchMtpRunner: cudaGraphLaunch: ") + cudaGetErrorString(le));
+            }
+        }
+        // Capture and launch into the reserved LRU slot.
+        cudaError_t ce = cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal);
+        if (ce != cudaSuccess) {
+            cache_.rollback_slot(slot);
+            st = record_step_fn();
+            if (st.ok()) ++eager_steps_;
+            return st;
+        }
+        Status fn_st = record_step_fn();
+        cudaGraph_t graph = nullptr;
+        ce                = cudaStreamEndCapture(cs, &graph);
+        if (!fn_st.ok()) {
+            if (graph != nullptr) (void)cudaGraphDestroy(graph);
+            cache_.rollback_slot(slot);
+            return fn_st;
+        }
+        if (ce != cudaSuccess || graph == nullptr) {
+            if (graph != nullptr) (void)cudaGraphDestroy(graph);
+            cache_.rollback_slot(slot);
+            st = record_step_fn();
+            if (st.ok()) ++eager_steps_;
+            return st;
+        }
+        cudaGraphExec_t exec = nullptr;
+        ce                   = cudaGraphInstantiate(&exec, graph, 0ULL);
+        (void)cudaGraphDestroy(graph);
+        if (ce != cudaSuccess || exec == nullptr) {
+            if (exec != nullptr) (void)cudaGraphExecDestroy(exec);
+            cache_.rollback_slot(slot);
+            st = record_step_fn();
+            if (st.ok()) ++eager_steps_;
+            return st;
+        }
+        ce = cudaGraphLaunch(exec, cs);
+        if (ce != cudaSuccess) {
+            (void)cudaGraphExecDestroy(exec);
+            cache_.rollback_slot(slot);
+            return Status::Err(ErrorCode::BackendError,
+                               std::string("Qwen4BatchMtpRunner: cudaGraphLaunch(new): ") + cudaGetErrorString(ce));
+        }
+        cache_.set_slot_exec(slot, static_cast<void*>(exec));
+        return Status::Ok();
+    }
+#else
+    (void)desc;
+    (void)allow_graphs;
+#endif
+    st = record_step_fn();
+    if (st.ok()) ++eager_steps_;
+    return st;
+}
+
+namespace {
+std::atomic<uint64_t> g_r1_batch_mtp_steps{0};
+std::atomic<uint64_t> g_r1_single_pass_mid_snaps{0};
+} // namespace
+
+void qwen4_r1_reset_counters() noexcept {
+    g_r1_batch_mtp_steps.store(0u, std::memory_order_relaxed);
+    g_r1_single_pass_mid_snaps.store(0u, std::memory_order_relaxed);
+}
+void qwen4_r1_note_batch_mtp_step() noexcept { g_r1_batch_mtp_steps.fetch_add(1u, std::memory_order_relaxed); }
+void qwen4_r1_note_single_pass_mid_snap() noexcept {
+    g_r1_single_pass_mid_snaps.fetch_add(1u, std::memory_order_relaxed);
+}
+uint64_t qwen4_r1_batch_mtp_steps() noexcept { return g_r1_batch_mtp_steps.load(std::memory_order_relaxed); }
+uint64_t qwen4_r1_single_pass_mid_snaps() noexcept {
+    return g_r1_single_pass_mid_snaps.load(std::memory_order_relaxed);
+}
 
 } // namespace stator::qwen4

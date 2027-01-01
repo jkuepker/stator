@@ -26,6 +26,7 @@
 // exposed by this engine's debug hook, so the near-tie classification is replaced by per-row top-1 gating with a golden
 // near-tie allowance (gap < 2e-2) and separate dense / sparse max_abs gates.
 
+#include "models/qwen4/qwen4_batch_decode.hpp"
 #include "models/qwen4/qwen4_config.hpp"
 #include "models/qwen4/qwen4_constants.hpp"
 #include "models/qwen4/qwen4_cuda_graph.hpp"
@@ -1073,8 +1074,143 @@ void test_g1_spec(const fs::path& fx) {
         std::printf("  [T=0.9 seeded] %zu tokens, repeat identical: %s\n", a.toks.size(), a.toks == b.toks ? "yes" : "NO");
         CHECK(a.fr == FinishReason::Length && a.toks.size() == 32 && range && a.toks == b.toks);
     }
+    // Round 1: c = 2..4 concurrent greedy BatchMtp parity (0-bit identical to c = 1 spec=off).
+    // Slot 2 uses a repeated pattern to exercise mixed MorphSpec + catch-up + neural MTP phase ordering on GPU.
+    {
+        const uint32_t plens[4] = {33u, 48u, 65u, 130u};
+        std::vector<std::vector<int32_t>> prompts(4);
+        std::vector<std::vector<int32_t>> solo(4);
+        SamplingParams g;
+        g.temperature = 0.0f;
+        g.max_tokens  = 24;
+        g.ignore_eos  = true;
+        for (uint32_t i = 0; i < 4; ++i) {
+            if (i == 2u) {
+                prompts[i].reserve(plens[i]);
+                for (uint32_t p = 0; p < plens[i]; ++p) {
+                    prompts[i].push_back(static_cast<int32_t>(10u + (p % 12u)));
+                }
+            } else {
+                prompts[i] = make_ids(plens[i], 500u + i * 37u, on->config().eos_id, {});
+            }
+            Collector c;
+            run_request(*off, prompts[i], g, 100 + i, &c);
+            CHECK(c.fr == FinishReason::Length && c.toks.size() == 24);
+            solo[i] = std::move(c.toks);
+        }
+        for (uint32_t B : {2u, 3u, 4u}) {
+            qwen4_r1_reset_counters();
+            std::vector<std::unique_ptr<Collector>> cols(B);
+            for (uint32_t i = 0; i < B; ++i) {
+                cols[i] = std::make_unique<Collector>();
+                GenerationRequest req;
+                req.request_id    = 200u + B * 10u + i;
+                req.prompt_tokens = prompts[i];
+                req.sampling      = g;
+                CHECK_OK(on->submit(std::move(req), cols[i]->cb()));
+            }
+            bool     all_eq   = true;
+            uint64_t tot_prop = 0;
+            for (uint32_t i = 0; i < B; ++i) {
+                CHECK(cols[i]->wait());
+                CHECK(cols[i]->fr == FinishReason::Length);
+                all_eq = all_eq && (cols[i]->toks == solo[i]);
+                tot_prop += cols[i]->metrics.spec_proposed;
+            }
+            const uint64_t bmtp_steps = qwen4_r1_batch_mtp_steps();
+            std::printf("  [R1 c=%u BatchMtp T=0 parity] all_exact=%s bmtp_steps=%llu total_proposed=%llu\n",
+                        B, all_eq ? "yes" : "NO", static_cast<unsigned long long>(bmtp_steps),
+                        static_cast<unsigned long long>(tot_prop));
+            CHECK(all_eq && bmtp_steps > 0 && tot_prop > 0);
+        }
+    }
     on->stop();
     off->stop();
+
+    // Round 1: single-pass floor64(P) prefix-cache capture, max_tokens==1, & warm resume logit parity across P={127,128,129}.
+    {
+        std::unique_ptr<Qwen4Engine> sp_off, sp_on;
+        CHECK_OK(open_engine(make_cfg(fx / "tiny.stator", 256, false), &sp_off));
+        CHECK_OK(open_engine(make_cfg(fx / "tiny.stator", 256, true, {}, SpecMode::Mtp), &sp_on));
+        if (sp_off && sp_on) {
+            CHECK_OK(sp_off->start());
+            CHECK_OK(sp_on->start());
+            SamplingParams g;
+            g.temperature = 0.0f;
+            g.max_tokens  = 16;
+            g.ignore_eos  = true;
+            for (uint32_t plen : {127u, 128u, 129u}) {
+                qwen4_r1_reset_counters();
+                const auto p1 = make_ids(plen, 700u + plen, sp_on->config().eos_id, {});
+                auto p2 = p1;
+                p2.push_back(42);
+                p2.push_back(43);
+                Collector ref1, ref2, got1, got2;
+                run_request(*sp_off, p1, g, 300u + plen, &ref1);
+                run_request(*sp_off, p2, g, 400u + plen, &ref2);
+                run_request(*sp_on, p1, g, 500u + plen, &got1);
+                const uint64_t mid_snaps = qwen4_r1_single_pass_mid_snaps();
+                run_request(*sp_on, p2, g, 600u + plen, &got2);
+                const uint32_t expect_cached = (plen / kResumeGranularity) * kResumeGranularity;
+                std::printf("  [R1 single-pass P=%u] cold_eq=%s warm_eq=%s mid_snaps=%llu cached=%u (expect %u)\n",
+                            plen, got1.toks == ref1.toks ? "yes" : "NO", got2.toks == ref2.toks ? "yes" : "NO",
+                            static_cast<unsigned long long>(mid_snaps), got2.metrics.cached_tokens, expect_cached);
+                CHECK(got1.toks == ref1.toks && got2.toks == ref2.toks);
+                CHECK(got2.metrics.cached_tokens == expect_cached);
+                if ((plen % kResumeGranularity) != 0u) CHECK(mid_snaps > 0);
+            }
+            // max_tokens == 1 on P = 129: token 0 must emit cleanly AND still populate floor64(129) = 128 in prefix cache.
+            {
+                const auto p129 = make_ids(129u, 9129u, sp_on->config().eos_id, {});
+                auto p131 = p129;
+                p131.push_back(11);
+                p131.push_back(12);
+                SamplingParams g1 = g;
+                g1.max_tokens = 1;
+                Collector r1, g_one, g_warm;
+                run_request(*sp_off, p129, g1, 701, &r1);
+                run_request(*sp_on, p129, g1, 702, &g_one);
+                run_request(*sp_on, p131, g, 703, &g_warm);
+                std::printf("  [R1 single-pass max_tokens=1 P=129] tok0_eq=%s next_cached=%u\n",
+                            g_one.toks == r1.toks ? "yes" : "NO", g_warm.metrics.cached_tokens);
+                CHECK(g_one.fr == FinishReason::Length && g_one.toks.size() == 1 && g_one.toks == r1.toks);
+                CHECK(g_warm.metrics.cached_tokens == 128u);
+            }
+            sp_on->stop();
+            sp_off->stop();
+        }
+        // Logit-level cold vs warm resume check on single-pass mid-snap (P = 129, prefill_chunk = 256, exact TC off).
+        const char* prev_tc = std::getenv("STATOR_NO_V02_TC_PREFILL");
+        std::string saved_tc = prev_tc ? prev_tc : "";
+        setenv("STATOR_NO_V02_TC_PREFILL", "1", 1);
+        std::unique_ptr<Qwen4Engine> sp_exact;
+        CHECK_OK(open_engine(make_cfg(fx / "tiny.stator", 256, true), &sp_exact));
+        if (sp_exact) {
+            const auto p1 = make_ids(129u, 8129u, sp_exact->config().eos_id, {});
+            auto p2 = p1;
+            p2.push_back(17);
+            p2.push_back(19);
+            qwen4_r1_reset_counters();
+            DebugForwardOptions cap_opt;
+            cap_opt.use_prefix_cache = true;
+            DebugForwardResult rcap;
+            CHECK_OK(sp_exact->debug_forward(p1, cap_opt, &rcap));
+            const uint64_t mid_snaps = qwen4_r1_single_pass_mid_snaps();
+            DebugForwardOptions cold_opt;
+            cold_opt.greedy_tokens = 4;
+            DebugForwardResult rcold, rwarm;
+            CHECK_OK(sp_exact->debug_forward(p2, cold_opt, &rcold));
+            DebugForwardOptions warm_opt = cold_opt;
+            warm_opt.use_prefix_cache = true;
+            CHECK_OK(sp_exact->debug_forward(p2, warm_opt, &rwarm));
+            const size_t gen_bits = bit_diff(rcold.gen_logits, rwarm.gen_logits);
+            std::printf("  [R1 single-pass logit parity P=129 exact] mid_snaps=%llu cached=%u gen_logit_bit_diff=%zu\n",
+                        static_cast<unsigned long long>(mid_snaps), rwarm.cached_tokens, gen_bits);
+            CHECK(mid_snaps > 0 && rwarm.cached_tokens == 128u && gen_bits == 0 && rcold.gen_tokens == rwarm.gen_tokens);
+        }
+        if (prev_tc) setenv("STATOR_NO_V02_TC_PREFILL", saved_tc.c_str(), 1);
+        else unsetenv("STATOR_NO_V02_TC_PREFILL");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------
