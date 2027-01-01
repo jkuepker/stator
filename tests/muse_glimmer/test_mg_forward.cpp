@@ -1256,21 +1256,40 @@ void test_gpu(const std::string& path, const MgConfig& c, const RefModel& ref) {
                 }
             }
 
-            // 8e. Round 2: mixed MorphSpec + DFlash BatchTree (propose_batch + ingest_batch + in-batch MorphSpec),
-            //     multi-graft comb packing, busy_chunk throttling during active decode, and 128-row tail absorb.
-            //     Verifies 0-bit parity vs solo spec=off reference at c=4 (both default ON and every R2 rollback).
+            // 8e. Round 2 GPU verification:
+            //   8e-1: Mixed MorphSpec + DFlash BatchTree (propose_batch + body_batch sweep + ingest_batch + in-batch
+            //         MorphSpec + multi-graft comb packing), asserting both 0-bit parity vs solo spec=off AND positive
+            //         execution counters on default R2 (and == 0 under each matching rollback).
+            //   8e-2: TAIL128 (> 64-row tail absorption in one prefill pass) with prefill_chunk=256 and a 100-row tail.
+            //   8e-3: Throttled batched busy_chunk (> 16 rows) during active decode with prefill_chunk=256, busy_chunk=64.
             {
                 W12ScopedEnv e_no_mma("STATOR_NO_MG_TREE_ATTN_MMA", "1");
+
+                // ---- 8e-1: Mixed MorphSpec + DFlash BatchTree + multi-grafts ---------------------------------------
                 std::vector<std::vector<int32_t>> mixed4(4);
-                // Prompts 0 & 2: highly repetitive (trigger in-batch MorphSpec bypass & multi-grafts).
-                // Prompts 1 & 3: non-repetitive (trigger batched DFlash propose_batch & ingest_batch).
+                // Prompts 0 & 2: highly repetitive -> trigger in-batch MorphSpec bypass inside BatchTree.
                 for (uint32_t i : {0u, 2u}) {
                     const std::vector<int32_t> unit = make_prompt(7u + i, 311u + i, V);
                     while (mixed4[i].size() < 76u) mixed4[i].insert(mixed4[i].end(), unit.begin(), unit.end());
                     mixed4[i].resize(76u);
                 }
-                mixed4[1] = make_prompt(72u, 401u, V);
-                mixed4[3] = make_prompt(80u, 403u, V);
+                // Prompts 1 & 3: non-repetitive prefix + 2x3 disjoint 4-token continuations after the final 4-token
+                // context -> p ~ 0.33 (does NOT bypass DFlash, so n_df == 2 hits propose_batch + ingest_batch) AND
+                // propose_multi_grafts emits >= 2 disjoint comb graft branches into adaptive32!
+                auto make_multigraft_prompt = [&](uint32_t seed, int32_t base_tok) {
+                    std::vector<int32_t> p = make_prompt(16u, seed, V);
+                    const int32_t c0 = base_tok, c1 = base_tok + 1, c2 = base_tok + 2, c3 = base_tok + 3;
+                    for (int32_t rep = 0; rep < 2; ++rep) {
+                        for (int32_t b = 0; b < 3; ++b) {
+                            const int32_t t0 = base_tok + 100 * (b + 1);
+                            p.insert(p.end(), {c0, c1, c2, c3, t0, t0 + 1, t0 + 2, t0 + 3, 700 + rep * 10 + b});
+                        }
+                    }
+                    p.insert(p.end(), {c0, c1, c2, c3});
+                    return p;
+                };
+                mixed4[1] = make_multigraft_prompt(401u, 41);
+                mixed4[3] = make_multigraft_prompt(403u, 51);
 
                 std::vector<std::vector<int32_t>> solo_ref(4);
                 {
@@ -1292,40 +1311,46 @@ void test_gpu(const std::string& path, const MgConfig& c, const RefModel& ref) {
                     }
                 }
 
-                // Exercise default R2 ON (busy_chunk=16 during active decode, mixed BatchTree, multi-graft, tail128)
-                // plus rollback checks.
-                const char* const r2_envs[][2] = {
+                const char* const r2_bt_envs[][2] = {
                     {nullptr, nullptr},
                     {kMgNoR2BatchDraftEnv, "1"},
                     {kMgNoR2MultiGraftEnv, "1"},
-                    {kMgNoR2BusyChunkEnv, "1"},
-                    {kMgNoR2Tail128Env, "1"},
                 };
-                for (const auto& kv : r2_envs) {
-                    W12ScopedEnv e_busy(kMgR2BusyChunkEnv, "16");
+                for (const auto& kv : r2_bt_envs) {
                     W12ScopedEnv e_rb(kv[0] != nullptr ? kv[0] : "STATOR_MG_R2_TEST_NOOP", kv[1]);
-                    EngineConfig bc  = engine_cfg(path, false, true);
-                    bc.max_model_len = 256;
-                    bc.prefill_chunk = 48;  // > busy_chunk=16 so busy_chunk throttling engages
-                    bc.max_num_seqs  = 4;
+                    EngineConfig bc           = engine_cfg(path, false, true);
+                    bc.max_model_len          = 256;
+                    bc.prefill_chunk          = 32;
+                    bc.max_num_seqs           = 4;
                     bc.spec.mode              = SpecMode::DFlash;
                     bc.spec.dflash_model_path = df_dir.string();
                     bc.spec.max_draft_k       = 15;
                     std::unique_ptr<MuseGlimmerEngine> be;
                     CHECK_OK(open_engine(bc, &be));
                     if (!be) continue;
-                    if (kv[0] == nullptr) {
-                        CHECK(be->server_info().busy_chunk == 16u);
-                    } else if (std::strcmp(kv[0], kMgNoR2BusyChunkEnv) == 0) {
-                        CHECK(be->server_info().busy_chunk == 48u);
-                    }
                     CHECK_OK(be->start());
-                    const uint64_t                    steps_before = be->report().batch_tree_steps;
                     std::vector<std::vector<int32_t>> outs;
                     std::vector<RequestMetrics>       mets;
                     std::vector<double>               fms, walls;
                     CHECK(run_serve_batch(*be, mixed4, 32u, &outs, &mets, &fms, &walls));
-                    CHECK(be->report().batch_tree_steps > steps_before);
+                    const MgEngineReport rep = be->report();
+                    CHECK(rep.batch_tree_steps > 0u);
+                    if (kv[0] == nullptr) {
+                        CHECK(rep.r2_batch_propose_calls > 0u);
+                        if (rep.r2_batch_sweep_enabled) CHECK(rep.r2_batch_propose_sweeps > 0u);
+                        CHECK(rep.r2_batch_ingest_calls > 0u);
+                        CHECK(rep.r2_in_batch_morph_slots > 0u);
+                        CHECK(rep.r2_multi_graft_branches > 0u);
+                        CHECK(rep.r2_multi_graft_nodes > 0u);
+                    } else if (std::strcmp(kv[0], kMgNoR2BatchDraftEnv) == 0) {
+                        CHECK(rep.r2_batch_propose_calls == 0u);
+                        CHECK(rep.r2_batch_propose_sweeps == 0u);
+                        CHECK(rep.r2_batch_ingest_calls == 0u);
+                        CHECK(rep.r2_in_batch_morph_slots == 0u);
+                    } else if (std::strcmp(kv[0], kMgNoR2MultiGraftEnv) == 0) {
+                        CHECK(rep.r2_multi_graft_branches == 0u);
+                        CHECK(rep.r2_multi_graft_nodes == 0u);
+                    }
                     bool exact = true;
                     for (size_t i = 0; i < 4; ++i) {
                         if (outs[i] != solo_ref[i]) {
@@ -1336,6 +1361,183 @@ void test_gpu(const std::string& path, const MgConfig& c, const RefModel& ref) {
                     }
                     CHECK(exact);
                     be->stop();
+                }
+
+                // ---- 8e-2: TAIL128 (> 64-row tail absorption: chunk=256, 356 prefill rows = 256 + 100) -------------
+                {
+                    const std::vector<int32_t> p_tail128 = make_prompt(357u, 501u, V);
+                    for (const char* tail_off : {static_cast<const char*>(nullptr), "1"}) {
+                        W12ScopedEnv et(kMgNoR2Tail128Env, tail_off);
+                        EngineConfig c_off  = engine_cfg(path, false, true);
+                        c_off.max_model_len = 512;
+                        c_off.prefill_chunk = 256;
+                        c_off.max_num_seqs  = 2;
+                        EngineConfig c_on   = c_off;
+                        c_on.spec.mode              = SpecMode::DFlash;
+                        c_on.spec.dflash_model_path = df_dir.string();
+                        c_on.spec.max_draft_k       = 15;
+                        std::unique_ptr<MuseGlimmerEngine> e_off, e_on;
+                        CHECK_OK(open_engine(c_off, &e_off));
+                        CHECK_OK(open_engine(c_on, &e_on));
+                        if (e_off && e_on) {
+                            CHECK_OK(e_off->start());
+                            CHECK_OK(e_on->start());
+                            std::vector<std::vector<int32_t>> o_off, o_on;
+                            std::vector<RequestMetrics>       m_off, m_on;
+                            std::vector<double>               f_off, f_on, w_off, w_on;
+                            CHECK(run_serve_batch(*e_off, {p_tail128}, 24u, &o_off, &m_off, &f_off, &w_off));
+                            CHECK(run_serve_batch(*e_on, {p_tail128}, 24u, &o_on, &m_on, &f_on, &w_on));
+                            CHECK(o_on[0] == o_off[0]);
+                            if (tail_off == nullptr) {
+                                CHECK(e_off->report().r2_tail128_absorbs > 0u);
+                                CHECK(e_on->report().r2_tail128_absorbs > 0u);
+                            } else {
+                                CHECK(e_off->report().r2_tail128_absorbs == 0u);
+                                CHECK(e_on->report().r2_tail128_absorbs == 0u);
+                            }
+                            e_off->stop();
+                            e_on->stop();
+                        }
+                    }
+                }
+
+                // ---- 8e-3: Throttled batched busy_chunk (> 16 rows) during active decode ---------------------------
+                // Request 0 enters decode first (max_tokens=120, ignore_eos=true); then Request 1 (220 tokens -> 219
+                // prefill rows = 64 + 64 + 91) arrives while decoding_count == 1, exercising the > 16-row batched
+                // prefill path under busy_chunk=64 (vs unthrottled 256 under STATOR_NO_MG_R2_BUSY_CHUNK=1).
+                {
+                    const std::vector<int32_t> p_dec = make_prompt(20u, 601u, V);
+                    const std::vector<int32_t> p_arr = make_prompt(220u, 602u, V);
+                    auto run_solo_ref = [&](uint32_t chunk, std::vector<int32_t>* d_out, std::vector<int32_t>* a_out) {
+                        EngineConfig rc  = engine_cfg(path, false, true);
+                        rc.max_model_len = 512;
+                        rc.prefill_chunk = chunk;
+                        rc.max_num_seqs  = 2;
+                        std::unique_ptr<MuseGlimmerEngine> re;
+                        CHECK_OK(open_engine(rc, &re));
+                        if (!re) return;
+                        CHECK_OK(re->start());
+                        std::vector<std::vector<int32_t>> o;
+                        std::vector<RequestMetrics>       m;
+                        std::vector<double>               f, wl;
+                        CHECK(run_serve_batch(*re, {p_dec}, 120u, &o, &m, &f, &wl));
+                        *d_out = std::move(o[0]);
+                        CHECK(run_serve_batch(*re, {p_arr}, 24u, &o, &m, &f, &wl));
+                        *a_out = std::move(o[0]);
+                        re->stop();
+                    };
+                    std::vector<int32_t> solo64_dec, solo64_arr, solo256_dec, solo256_arr;
+                    run_solo_ref(64u, &solo64_dec, &solo64_arr);
+                    run_solo_ref(256u, &solo256_dec, &solo256_arr);
+
+                    auto run_staggered = [&](MuseGlimmerEngine& eng, std::vector<int32_t>* d_out,
+                                             std::vector<int32_t>* a_out) -> bool {
+                        d_out->clear();
+                        a_out->clear();
+                        std::mutex              mu;
+                        std::condition_variable cv;
+                        bool                    dec_started = false;
+                        uint32_t                finished    = 0u;
+                        bool                    all_ok      = true;
+                        GenerationRequest       r_dec;
+                        r_dec.request_id           = 701;
+                        r_dec.prompt_tokens        = p_dec;
+                        r_dec.sampling.temperature = 0.0f;
+                        r_dec.sampling.max_tokens  = 120u;
+                        r_dec.sampling.ignore_eos  = true;
+                        const Status s0 = eng.submit(r_dec, [&](const TokenStreamEvent& ev) {
+                            std::lock_guard<std::mutex> lk(mu);
+                            d_out->insert(d_out->end(), ev.token_ids.begin(), ev.token_ids.end());
+                            if (!dec_started && (!ev.token_ids.empty() || ev.finish_reason != FinishReason::None)) {
+                                dec_started = true;
+                                cv.notify_all();
+                            }
+                            if (ev.finish_reason != FinishReason::None) {
+                                if (ev.finish_reason != FinishReason::Length) all_ok = false;
+                                ++finished;
+                                cv.notify_all();
+                            }
+                        });
+                        if (!s0.ok()) return false;
+                        {
+                            std::unique_lock<std::mutex> lk(mu);
+                            cv.wait_for(lk, std::chrono::seconds(60), [&] { return dec_started; });
+                        }
+                        if (!dec_started) return false;
+                        GenerationRequest r_arr;
+                        r_arr.request_id           = 702;
+                        r_arr.prompt_tokens        = p_arr;
+                        r_arr.sampling.temperature = 0.0f;
+                        r_arr.sampling.max_tokens  = 24u;
+                        r_arr.sampling.ignore_eos  = true;
+                        const Status s1 = eng.submit(r_arr, [&](const TokenStreamEvent& ev) {
+                            std::lock_guard<std::mutex> lk(mu);
+                            a_out->insert(a_out->end(), ev.token_ids.begin(), ev.token_ids.end());
+                            if (ev.finish_reason != FinishReason::None) {
+                                if (ev.finish_reason != FinishReason::Length) all_ok = false;
+                                ++finished;
+                                cv.notify_all();
+                            }
+                        });
+                        if (!s1.ok()) return false;
+                        {
+                            std::unique_lock<std::mutex> lk(mu);
+                            cv.wait_for(lk, std::chrono::seconds(180), [&] { return finished == 2u; });
+                        }
+                        return all_ok && finished == 2u;
+                    };
+
+                    // Default busy_chunk=64 (> 16 => throttled batched prefill path) with spec=off and spec=dflash.
+                    for (bool use_spec : {false, true}) {
+                        W12ScopedEnv e_busy(kMgR2BusyChunkEnv, "64");
+                        EngineConfig bc  = engine_cfg(path, false, true);
+                        bc.max_model_len = 512;
+                        bc.prefill_chunk = 256;
+                        bc.max_num_seqs  = 2;
+                        if (use_spec) {
+                            bc.spec.mode              = SpecMode::DFlash;
+                            bc.spec.dflash_model_path = df_dir.string();
+                            bc.spec.max_draft_k       = 15;
+                        }
+                        std::unique_ptr<MuseGlimmerEngine> be;
+                        CHECK_OK(open_engine(bc, &be));
+                        if (!be) continue;
+                        CHECK(be->server_info().busy_chunk == 64u);
+                        CHECK_OK(be->start());
+                        std::vector<int32_t> d_out, a_out;
+                        CHECK(run_staggered(*be, &d_out, &a_out));
+                        const MgEngineReport rep = be->report();
+                        CHECK(rep.r2_busy_chunk_prefills > 0u);
+                        CHECK(rep.r2_busy_chunk_batched_prefills > 0u);
+                        CHECK(d_out == solo64_dec && a_out == solo64_arr);
+                        be->stop();
+                    }
+
+                    // Rollback STATOR_NO_MG_R2_BUSY_CHUNK=1: full 256-row unthrottled prefill matches solo256.
+                    {
+                        W12ScopedEnv e_busy(kMgR2BusyChunkEnv, "64");
+                        W12ScopedEnv e_rb(kMgNoR2BusyChunkEnv, "1");
+                        EngineConfig bc           = engine_cfg(path, false, true);
+                        bc.max_model_len          = 512;
+                        bc.prefill_chunk          = 256;
+                        bc.max_num_seqs           = 2;
+                        bc.spec.mode              = SpecMode::DFlash;
+                        bc.spec.dflash_model_path = df_dir.string();
+                        bc.spec.max_draft_k       = 15;
+                        std::unique_ptr<MuseGlimmerEngine> be;
+                        CHECK_OK(open_engine(bc, &be));
+                        if (be) {
+                            CHECK(be->server_info().busy_chunk == 256u);
+                            CHECK_OK(be->start());
+                            std::vector<int32_t> d_out, a_out;
+                            CHECK(run_staggered(*be, &d_out, &a_out));
+                            const MgEngineReport rep = be->report();
+                            CHECK(rep.r2_busy_chunk_prefills == 0u);
+                            CHECK(rep.r2_busy_chunk_batched_prefills == 0u);
+                            CHECK(d_out == solo256_dec && a_out == solo256_arr);
+                            be->stop();
+                        }
+                    }
                 }
             }
         } else {

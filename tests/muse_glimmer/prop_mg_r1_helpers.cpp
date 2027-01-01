@@ -392,6 +392,44 @@ void prop_multi_grafts_flat32() {
             CHECK(eq);
         }
     }
+    // 3. Exact 2x3 branching prompt pattern (mirrors GPU test 8e-1): MUST NOT bypass DFlash-2 in BatchTree,
+    //    and MUST emit >= 2 disjoint multi-graft branches into adaptive32 even at budget=16!
+    {
+        ac::MorphSpecDrafter d8e(ac::MorphSpecConfig::default_preset(), stops);
+        std::vector<int32_t> p8e;
+        for (int32_t i = 0; i < 16; ++i) p8e.push_back(800 + i);
+        const int32_t c0 = 41, c1 = 42, c2 = 43, c3 = 44;
+        for (int32_t rep = 0; rep < 2; ++rep) {
+            for (int32_t b = 0; b < 3; ++b) {
+                const int32_t t0 = 41 + 100 * (b + 1);
+                p8e.insert(p8e.end(), {c0, c1, c2, c3, t0, t0 + 1, t0 + 2, t0 + 3, 700 + rep * 10 + b});
+            }
+        }
+        p8e.insert(p8e.end(), {c0, c1, c2, c3});
+        d8e.ingest_prompt(p8e);
+        int32_t ch[kMgTreeMaxChain] = {};
+        double  exp_acc             = 0.0;
+        const uint32_t cn = d8e.propose_chain(std::span<int32_t>(ch, 15u), &exp_acc);
+        CHECK(!mg_morph_bypass_in_batch(exp_acc, cn, kMgNeuralAcceptPrior, 4u, 16u, MgMorphCost{}));
+        const MgMultiGraftPack pk8 =
+            mg_propose_multi_grafts_pack(d8e, 15u, vocab, std::span<const int32_t>(dflash_chain, 4));
+        CHECK(pk8.count >= 2u);
+        MgSuffixGraft gr8[kMgMaxSuffixGrafts] = {};
+        for (uint32_t i = 0; i < pk8.count; ++i) {
+            gr8[i].match_depth = 0;
+            gr8[i].ids         = pk8.ids[i];
+            gr8[i].len         = pk8.len[i];
+        }
+        MgTreeBuildOptions bo{};
+        bo.max_nodes = 16u;
+        bo.vocab     = vocab;
+        MgSpecTree tr8{};
+        uint32_t   gn8 = 0u;
+        CHECK(mg_tree_build_adaptive32(c3, dflash_chain, 15u, probs, alt1, nullptr, alt2, alt3, gr8, pk8.count, 100,
+                                       &tr8, bo, &gn8)
+                  .ok());
+        CHECK(gn8 > 0u);
+    }
 }
 
 void prop_batch_tree_mixed() {

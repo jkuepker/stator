@@ -583,6 +583,10 @@ public:
     uint32_t mxf4_terms() const noexcept;           // body activation terms (1 | 2; 0 while the W4A4 body is off)
     uint32_t suffix_max_k() const noexcept;         // STATOR_MG_SUFFIX_MAX_K (latched at create(), 1..63)
     bool     batch_draft_enabled() const noexcept;  // Round 2 batched propose / ingest (rollback STATOR_NO_MG_R2_BATCH_DRAFT=1)
+    bool     batch_sweep_enabled() const noexcept;  // true when batched single-sweep body_batch path is active
+    uint64_t batch_propose_calls() const noexcept;  // multi-slot propose_batch calls executed (count >= 2)
+    uint64_t batch_propose_sweeps() const noexcept; // single-sweep body_batch executions (subset of batch_propose_calls)
+    uint64_t batch_ingest_calls() const noexcept;   // multi-slot ingest_batch single-sweep executions (count >= 2)
     uint64_t graph_captures() const noexcept;
     uint64_t graph_launches() const noexcept;
 

@@ -738,6 +738,7 @@ struct MgDFlashDrafter::Impl {
     float           sm_scale = 0.0f;
     uint64_t        dev_bytes = 0;
     uint64_t        captures = 0, launches = 0;
+    uint64_t        batch_propose_calls_n = 0, batch_propose_sweeps_n = 0, batch_ingest_calls_n = 0;
     uint32_t        inst = 0;  // GraphKey::flags instance id
 
     // ---- weights ----
@@ -2278,6 +2279,10 @@ bool     MgDFlashDrafter::kp_nvfp4_enabled() const noexcept { return impl_->df_k
 uint32_t MgDFlashDrafter::mxf4_terms() const noexcept { return impl_->df_mxf4_terms; }
 uint32_t MgDFlashDrafter::suffix_max_k() const noexcept { return impl_->suffix_max_k; }
 bool     MgDFlashDrafter::batch_draft_enabled() const noexcept { return impl_->batch_propose_on; }
+bool     MgDFlashDrafter::batch_sweep_enabled() const noexcept { return impl_->batch_sweep_on; }
+uint64_t MgDFlashDrafter::batch_propose_calls() const noexcept { return impl_->batch_propose_calls_n; }
+uint64_t MgDFlashDrafter::batch_propose_sweeps() const noexcept { return impl_->batch_propose_sweeps_n; }
+uint64_t MgDFlashDrafter::batch_ingest_calls() const noexcept { return impl_->batch_ingest_calls_n; }
 uint64_t MgDFlashDrafter::graph_captures() const noexcept { return impl_->captures; }
 uint64_t MgDFlashDrafter::graph_launches() const noexcept { return impl_->launches; }
 
@@ -2338,7 +2343,9 @@ Status MgDFlashDrafter::ingest_batch(CudaStream& stream, const MgDfIngestItem* i
         }
         return Status::Ok();
     }
-    return m.ingest_batch_rows(stream, items, count, tap0, total_rows);
+    MDF_TRY(m.ingest_batch_rows(stream, items, count, tap0, total_rows));
+    ++m.batch_ingest_calls_n;
+    return Status::Ok();
 }
 
 Status MgDFlashDrafter::ingest_append(CudaStream& stream, uint32_t slot, uint32_t pos0, uint32_t n, uint32_t tap_row0) {
@@ -2513,6 +2520,9 @@ Status MgDFlashDrafter::propose_batch(CudaStream& stream, const MgDfProposeReq* 
                     ++m.batch_graph_caps;
                     ++m.captures;
                     ran = true;
+                } else {
+                    // Stop retrying batch graph capture on subsequent steps (matches single-slot propose()).
+                    m.batch_graph_caps = kMgBatchTreeMaxGraphCaptures;
                 }
             }
         }
@@ -2537,6 +2547,8 @@ Status MgDFlashDrafter::propose_batch(CudaStream& stream, const MgDfProposeReq* 
             }
         }
         MDF_TRY(stream.synchronize());
+        ++m.batch_propose_calls_n;
+        ++m.batch_propose_sweeps_n;
         for (uint32_t bi = 0; bi < count; ++bi) {
             const uint32_t        orig = order[bi];
             const MgDfProposeReq& r    = reqs[orig];
@@ -2597,6 +2609,7 @@ Status MgDFlashDrafter::propose_batch(CudaStream& stream, const MgDfProposeReq* 
         }
     }
     MDF_TRY(stream.synchronize());
+    ++m.batch_propose_calls_n;
     for (uint32_t i = 0; i < count; ++i) {
         const MgDfProposeReq& r = reqs[i];
         mg_df_detail::propose_commit(&m.slots[r.slot], r.anchor_pos, m.B);

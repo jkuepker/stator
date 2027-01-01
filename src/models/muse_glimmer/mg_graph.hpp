@@ -91,6 +91,16 @@ struct MgEngineReport {
     uint64_t batch_tree_steps = 0;        // Wave 12 cross-slot batched tree verify steps executed
     uint64_t batch_tree_slots_total = 0;  // total slots verified across batched tree steps
     uint32_t batch_tree_graph_captures = 0;
+    bool     r2_batch_sweep_enabled = false;     // Round 2 single-sweep batched DFlash propose active
+    uint64_t r2_batch_propose_calls = 0;         // Round 2 multi-slot propose_batch calls executed
+    uint64_t r2_batch_propose_sweeps = 0;        // Round 2 single-sweep body_batch executions
+    uint64_t r2_batch_ingest_calls = 0;          // Round 2 multi-slot ingest_batch single-sweep calls
+    uint64_t r2_in_batch_morph_slots = 0;        // Round 2 MorphSpec/suffix slots verified in-batch inside BatchTree
+    uint64_t r2_multi_graft_branches = 0;        // Round 2 multi-graft branches returned by propose_multi_grafts
+    uint64_t r2_multi_graft_nodes = 0;           // Round 2 multi-graft nodes placed into adaptive32 trees
+    uint64_t r2_busy_chunk_prefills = 0;         // Round 2 prefill passes throttled by busy_chunk
+    uint64_t r2_busy_chunk_batched_prefills = 0; // Round 2 throttled prefill passes taking the >16-row batched path
+    uint64_t r2_tail128_absorbs = 0;             // Round 2 prefill passes absorbing a 65..128-row prompt tail
     uint32_t spec_k         = 0;  // DFlash-2 max draft length (1..15; 0 when off)
     uint64_t dflash_bytes   = 0;  // drafter device bytes (weights + KV rings + workspace)
     uint64_t dflash_graph_captures = 0;

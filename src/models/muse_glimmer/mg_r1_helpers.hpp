@@ -90,8 +90,10 @@ constexpr uint32_t mg_r2_parse_u32_clamped(const char* s, uint32_t lo, uint32_t 
 
 // Latched busy_chunk at engine init:
 //   * strict_exact || disabled || chunk_rows <= min_chunk => chunk_rows (full chunk; exact determinism)
-//   * STATOR_MG_R2_BUSY_CHUNK set => parsed & clamped to [min_chunk, chunk_rows]
-//   * else => min(kMgR2DefaultBusyChunk (512), explicit smaller cfg_busy_chunk), clamped to [min_chunk, chunk_rows].
+//   * STATOR_MG_R2_BUSY_CHUNK set => parsed & clamped to [min_chunk, chunk_rows] (allows raising above 512)
+//   * else => min(kMgR2DefaultBusyChunk (512), cfg_busy_chunk) clamped to [min_chunk, chunk_rows].
+//     Note: EngineConfig::busy_chunk defaults to 2048 (indistinguishable from unset), so values > 512 are capped
+//     to the Round 2 512-row default unless overridden explicitly via STATOR_MG_R2_BUSY_CHUNK.
 constexpr uint32_t mg_resolve_busy_chunk(uint32_t chunk_rows, uint32_t cfg_busy_chunk, const char* env_busy,
                                          bool disabled, bool strict_exact,
                                          uint32_t min_chunk = kMaxVerifyRows) noexcept {
