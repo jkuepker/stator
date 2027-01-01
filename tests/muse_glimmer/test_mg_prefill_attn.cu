@@ -737,11 +737,76 @@ void run_full_reuse(uint32_t qh, uint32_t kvh, uint32_t pos0, uint32_t T, int32_
     }
 }
 
+// ---- Campaign 2 Round 1: SWA kBM = 192 KV reuse (rollback STATOR_NO_MG_C2R1_SWA_BM192=1) ------------------------------
+// Bit-exact oracle: the 8-warp kernel on the same absolute 64-key tile grid. Rollback (legacy 8-warp grid): bit-exact
+// while the window has not moved, else rel_l2 < 1e-4.
+void run_c2r1_swa(uint32_t qh, uint32_t kvh, uint32_t hist, uint32_t T) {
+    const uint32_t cap = kMgSwaRingCap, window = kMgSlidingWindow, W = kvh * kMgHeadDim, QW = qh * kMgHeadDim;
+    DBuf<uint16_t> kr(size_t(cap) * W), vr(size_t(cap) * W), kc(size_t(T) * W), vc(size_t(T) * W), q(size_t(T) * QW),
+        g(size_t(T) * QW), o_old(size_t(T) * QW), o_ref(size_t(T) * QW), o_new(size_t(T) * QW);
+    fill_bf16(kr.p, kr.n, 1.0f);
+    fill_bf16(vr.p, vr.n, 1.0f);
+    fill_bf16(kc.p, kc.n, 1.0f);
+    fill_bf16(vc.p, vc.n, 1.0f);
+    fill_bf16(q.p, q.n, 2.0f);
+    fill_bf16(g.p, g.n, 1.5f);
+    // Poison (BF16 NaN) the committed slots below the first row's window: no row may see them, and after a prefix restore
+    // they hold nothing meaningful. The aligned tile grid starts below the window, so this checks its zero fill.
+    const uint32_t lo_first = hist + 1u > window ? hist + 1u - window : 0u;
+    for (uint32_t p = hist > cap ? hist - cap : 0u; p < lo_first; ++p) {
+        const size_t off = size_t(p % cap) * W;
+        if (cudaMemsetAsync(kr.p + off, 0xFF, size_t(W) * sizeof(uint16_t), g_s) != cudaSuccess ||
+            cudaMemsetAsync(vr.p + off, 0xFF, size_t(W) * sizeof(uint16_t), g_s) != cudaSuccess) {
+            report(false, "c2r1 swa: NaN fill failed");
+            return;
+        }
+    }
+    for (const bool gated : {false, true}) {
+        const auto run = [&](uint16_t* out, bool bm192, bool aligned_tiles) {
+            return mg_prefill_swa_attn_gqa_mma(g_s, q.p, kc.p, vc.p, kr.p, vr.p, out, T, int32_t(hist), qh, kvh,
+                                               kMgHeadDim, cap, window, kMgSoftmaxScale, gated ? g.p : nullptr, true,
+                                               bm192, aligned_tiles);
+        };
+        if (!st_ok(run(o_old.p, false, false), "c2r1 rollback") || !st_ok(run(o_ref.p, false, true), "c2r1 oracle") ||
+            !st_ok(run(o_new.p, true, false), "c2r1 bm192") || !sync_ok("c2r1 swa"))
+            return;
+        RelL2 exact, legacy;
+        exact.add(o_new, o_ref);
+        legacy.add(o_new, o_old);
+        judge_reuse(gated ? "c2r1 swa vs aligned 8-warp gated  " : "c2r1 swa vs aligned 8-warp ungated", T, hist, true,
+                    exact);
+        judge_reuse(gated ? "c2r1 swa vs rollback gated  " : "c2r1 swa vs rollback ungated", T, hist,
+                    uint64_t(hist) + T <= window, legacy);
+        if (gated) {
+            const int    it = bench_iters(T, window);
+            const double m0 = time_ms([&]() { return run(o_old.p, false, false); }, it);
+            const double m1 = time_ms([&]() { return run(o_new.p, true, false); }, it);
+            std::printf("  [BENCH] c2r1 swa %2u/%u T %4u hist %5u: 8-warp %7.3f ms  12-warp %7.3f ms  x%.2f\n", qh, kvh, T,
+                        hist, m0, m1, m1 > 0.0 ? m0 / m1 : 0.0);
+        }
+    }
+}
+
+void test_c2r1_swa() {
+    section("Campaign 2 Round 1: SWA 12-warp KV reuse");
+    const uint32_t kTp[2][2] = {{32u, 2u}, {16u, 1u}};
+    for (const auto& tp : kTp) {
+        run_c2r1_swa(tp[0], tp[1], 0u, 2048u);
+        run_c2r1_swa(tp[0], tp[1], 37u, 1777u);
+        run_c2r1_swa(tp[0], tp[1], 0u, 4096u);
+        run_c2r1_swa(tp[0], tp[1], 5000u, 4160u);
+    }
+    for (uint32_t i = 0; i < 6u; ++i) {  // randomized shapes (fixed seed)
+        const uint32_t T = 1521u + uint32_t(g_rng.below(2400u)), h = uint32_t(g_rng.below(9000u));
+        run_c2r1_swa(32u, 2u, h, T);
+    }
+}
+
 void test_kv_reuse() {
     section("Round 1: 16-warp KV-reuse prefill attention vs the 8-warp kernel");
     uint32_t     lb = 1, regs = 0, nk = 0;
     const Status st = mg_prefill_attn_kvreuse_kernel_attrs_for_test(&lb, &regs, &nk);
-    report(st.ok() && lb == 0u && nk == 2u && regs <= 168u,
+    report(st.ok() && lb == 0u && nk == 4u && regs <= 168u,
            "%u kernels: max localSizeBytes %u (want 0), max regs %u (want <= 168)%s%s", nk, lb, regs, st.ok() ? "" : " -- ",
            st.ok() ? "" : st.message.c_str());
     const uint32_t kTp[2][2] = {{32u, 2u}, {16u, 1u}};
@@ -832,6 +897,8 @@ int main() {
     }
 
     test_kv_reuse();
+
+    test_c2r1_swa();
 
     (void)cudaStreamDestroy(g_s);
     print_summary();

@@ -7,6 +7,7 @@
 // Warp MMA only (mma.sync m16n8k16 BF16, ldmatrix, cp.async) — NO tcgen05 / TMEM. STACK:0 LOCAL:0.
 
 #include "mg_prefill_attn.hpp"
+#include "../mg_c2r1_helpers.hpp"
 
 #include <cuda_runtime.h>
 
@@ -81,6 +82,7 @@ struct GqaMmaArgs {
     uint32_t        num_pages;
     uint32_t        max_blocks;
     float           scale_log2;  // softmax_scale * log2(e)
+    uint32_t        align_mask;  // 8- / 4-warp SWA: 0 = per-CTA tile grid, 63 = absolute 64-key grid
 };
 
 // =====================================================================================================================
@@ -197,13 +199,11 @@ __device__ __forceinline__ uint32_t pack_bf2(float lo, float hi) {
 // =====================================================================================================================
 template <bool kPaged>
 __device__ __forceinline__ int32_t gqa_mma_key_lo(const GqaMmaArgs& a, int32_t qp) {
-    int64_t lo = 0;
-    if constexpr (!kPaged) {
-        if (a.window != 0u && int64_t(qp) + 1 > int64_t(a.window)) lo = int64_t(qp) + 1 - int64_t(a.window);
-        const int64_t rlo = int64_t(a.base) - int64_t(a.ring_cap);
-        if (rlo > lo) lo = rlo;
+    if constexpr (kPaged) {
+        return 0;
+    } else {
+        return mg_c2r1_swa_key_lo(qp, a.base, a.ring_cap, a.window);
     }
-    return int32_t(lo);
 }
 
 template <bool kPaged>
@@ -238,14 +238,15 @@ __device__ __forceinline__ bool gqa_mma_kv_rows(const GqaMmaArgs& a, uint32_t p,
 
 template <bool kPaged, uint32_t kWarps>
 __device__ __forceinline__ bool gqa_mma_issue_kv(const GqaMmaArgs& a, uint32_t g, uint32_t s_stage,
-                                                 uint8_t* flags_stage, int64_t t0, int64_t blk_hi, uint32_t tid) {
+                                                 uint8_t* flags_stage, int64_t t0, int64_t key_min, int64_t blk_hi,
+                                                 uint32_t tid) {
     using C              = GqaMmaCfg<kWarps>;
     const uint32_t  key  = tid >> 2, sub = tid & 3u;
     const int64_t   p    = t0 + int64_t(key);
     const uint16_t* kr   = a.q;  // valid dummy source for zero-fill copies (never read)
     const uint16_t* vr   = a.q;
     bool            have = false;
-    if (p < blk_hi) have = gqa_mma_kv_rows<kPaged>(a, uint32_t(p), g, &kr, &vr);
+    if (p >= key_min && p < blk_hi) have = gqa_mma_kv_rows<kPaged>(a, uint32_t(p), g, &kr, &vr);
     const uint32_t sz = have ? 16u : 0u;
     const uint32_t dk = s_stage + key * kGRowBytes, dv = dk + C::kTileBytes;
 #pragma unroll
@@ -301,9 +302,11 @@ __global__ void mg_prefill_gqa_attn_mma_kernel(const GqaMmaArgs a) {
     const int32_t  blk_lo   = gqa_mma_key_lo<kPaged>(a, qp_first);
     const int32_t  lo_max   = gqa_mma_key_lo<kPaged>(a, qp_last);
     const int64_t  blk_hi   = int64_t(qp_last) + 1;
-    const uint32_t n_tiles  = uint32_t((blk_hi - int64_t(blk_lo) + int64_t(C::kBK) - 1) / int64_t(C::kBK));
+    const int32_t  t_base   = mg_c2r1_tile_anchor(blk_lo, a.align_mask);
+    const uint32_t n_tiles  = uint32_t((blk_hi - int64_t(t_base) + int64_t(C::kBK) - 1) / int64_t(C::kBK));
 
-    bool v_cur = gqa_mma_issue_kv<kPaged, kWarps>(a, g, s_base, flags, int64_t(blk_lo), blk_hi, tid);
+    // Keys in [t_base, blk_lo) are masked for every row: zero-filled, never read (the ring may hold nothing there).
+    bool v_cur = gqa_mma_issue_kv<kPaged, kWarps>(a, g, s_base, flags, int64_t(t_base), int64_t(blk_lo), blk_hi, tid);
     cp_async_commit();
     cp_async_wait<0>();
     __syncthreads();
@@ -329,11 +332,12 @@ __global__ void mg_prefill_gqa_attn_mma_kernel(const GqaMmaArgs a) {
 
     for (uint32_t it = 0; it < n_tiles; ++it) {
         const uint32_t st = it & 1u;
-        const int64_t  t0 = int64_t(blk_lo) + int64_t(it) * int64_t(C::kBK);
+        const int64_t  t0 = int64_t(t_base) + int64_t(it) * int64_t(C::kBK);
         bool           v_next = true;
         if (it + 1u < n_tiles)
             v_next = gqa_mma_issue_kv<kPaged, kWarps>(a, g, s_base + (st ^ 1u) * C::kStageBytes,
-                                                      flags + (st ^ 1u) * C::kBK, t0 + int64_t(C::kBK), blk_hi, tid);
+                                                      flags + (st ^ 1u) * C::kBK, t0 + int64_t(C::kBK),
+                                                      int64_t(blk_lo), blk_hi, tid);
         cp_async_commit();
         cp_async_wait<1>();
         bool all_valid = true;
@@ -511,7 +515,9 @@ __global__ void mg_prefill_gqa_attn_mma_kernel(const GqaMmaArgs a) {
 // Round 1 KV-reuse kernel (paged full attention): 16 warps x 16 M rows = 256 M rows (16 positions at G = 16) per
 // streamed K / V tile. Twice the Q positions of the 8-warp kernel share every K / V tile (half the K / V global -> SMEM
 // traffic per row), and paged full attention always anchors tiles at key 0 => 0-bit identical to the 8-warp kernel
-// while running 10-23% faster. (SWA stays on the 8-warp kernel where sliding-window boundaries stay exact & faster.)
+// while running 10-23% faster. C2R1 (swa_bm192, rollback STATOR_NO_MG_C2R1_SWA_BM192=1): SWA layers use it too, with
+// tiles on the absolute 64-key grid => 0-bit identical to the 8-warp kernel with swa_align_tiles, and to the legacy
+// 8-warp kernel while the window has not moved (hist + T <= window).
 // Register hygiene: keep loop-invariant pointers/offsets out of the K-tile loop and pack softmax P[8][4] -> bf16x2[16]
 // before O += P V so all 512 threads fit <= 128 regs with STACK:0 LOCAL:0.
 struct GqaReuseCfg {
@@ -539,11 +545,24 @@ __device__ __forceinline__ uint32_t reuse_q_off(uint32_t row, uint32_t part) {
     return row * GqaReuseCfg::kQRowBytes + ((part + row) & 15u) * 16u;
 }
 
-// Issues the K (kV = false; also writes the paged validity bytes) or V tile of keys [t0, t0 + 64) into s_dst. Returns
-// false when this thread's key is inside the range but unmapped.
-template <bool kV>
-__device__ __forceinline__ bool reuse_issue_paged(const GqaMmaArgs& a, uint32_t g, uint32_t s_dst, uint8_t* flags,
-                                                  int32_t t0, int32_t blk_hi, uint32_t tid) {
+// First visible key of the CTA (that of its first grouped row; paged full attention: 0).
+template <bool kPaged>
+__device__ __forceinline__ int32_t reuse_key_min(const GqaMmaArgs& a) {
+    const uint32_t f0 = (gridDim.x - 1u - blockIdx.x) * GqaReuseCfg::kBM;
+    return gqa_mma_key_lo<kPaged>(a, a.base + int32_t(f0 / a.G));
+}
+
+// First key of the CTA's tile grid, on the absolute 64-key grid.
+template <bool kPaged>
+__device__ __forceinline__ int32_t reuse_t_base(const GqaMmaArgs& a) {
+    return mg_c2r1_tile_anchor(reuse_key_min<kPaged>(a), GqaReuseCfg::kBK - 1u);
+}
+
+// Issues the K (kV = false; also writes the paged validity bytes) or V tile of keys [t0, t0 + 64) into s_dst. Keys
+// outside [key_min, blk_hi) are zero-filled. Returns false when this thread's key is inside the range but unmapped.
+template <bool kPaged, bool kV>
+__device__ __forceinline__ bool reuse_issue(const GqaMmaArgs& a, uint32_t g, uint32_t s_dst, uint8_t* flags, int32_t t0,
+                                            int32_t key_min, int32_t blk_hi, uint32_t tid) {
     using C = GqaReuseCfg;
     if (tid >= C::kLoadThrs) return true;
     const uint32_t  key  = tid / C::kLPK, sub = tid % C::kLPK;
@@ -551,7 +570,7 @@ __device__ __forceinline__ bool reuse_issue_paged(const GqaMmaArgs& a, uint32_t 
     const uint16_t* kr   = a.q;  // valid dummy source for zero-fill copies (never read)
     const uint16_t* vr   = a.q;
     bool            have = false;
-    if (p < blk_hi) have = gqa_mma_kv_rows<true>(a, uint32_t(p), g, &kr, &vr);
+    if (p >= key_min && p < blk_hi) have = gqa_mma_kv_rows<kPaged>(a, uint32_t(p), g, &kr, &vr);
     const uint16_t* src = kV ? vr : kr;
     const uint32_t  sz  = have ? 16u : 0u;
 #pragma unroll
@@ -559,13 +578,13 @@ __device__ __forceinline__ bool reuse_issue_paged(const GqaMmaArgs& a, uint32_t 
         const uint32_t part = i * C::kLPK + sub;
         cp_async16(s_dst + key * kGRowBytes + part * 16u, have ? src + part * 8u : src, sz);
     }
-    if constexpr (!kV) {
+    if constexpr (kPaged && !kV) {
         if (sub == 0u) flags[key] = have ? uint8_t(1u) : uint8_t(0u);
     }
     return have || p >= blk_hi;
 }
 
-template <bool kGated>
+template <bool kPaged, bool kGated>
 __launch_bounds__(GqaReuseCfg::kThreads, 1)
 __global__ void mg_prefill_gqa_attn_kvreuse_kernel(const GqaMmaArgs a) {
     using C = GqaReuseCfg;
@@ -594,7 +613,7 @@ __global__ void mg_prefill_gqa_attn_kvreuse_kernel(const GqaMmaArgs a) {
         }
         const int32_t qp_last = a.base + int32_t((f_end - 1u) / a.G);
         const int32_t blk_hi  = qp_last + 1;
-        return uint32_t((blk_hi + int32_t(C::kBK) - 1) / int32_t(C::kBK));
+        return uint32_t((blk_hi - reuse_t_base<kPaged>(a) + int32_t(C::kBK) - 1) / int32_t(C::kBK));
     }();
 
     bool all_valid;
@@ -603,11 +622,12 @@ __global__ void mg_prefill_gqa_attn_kvreuse_kernel(const GqaMmaArgs a) {
         const uint32_t f0     = (gridDim.x - 1u - blockIdx.x) * C::kBM;
         const uint32_t f_end  = (f0 + C::kBM < n_flat) ? f0 + C::kBM : n_flat;
         const int32_t  blk_hi = a.base + int32_t((f_end - 1u) / a.G) + 1;
-        const bool     k_ok   = reuse_issue_paged<false>(a, blockIdx.y, s_base + C::kKOff, gqa_smem + C::kFlagOff, 0,
-                                                         blk_hi, threadIdx.x);
+        const bool     k_ok   = reuse_issue<kPaged, false>(a, blockIdx.y, s_base + C::kKOff, gqa_smem + C::kFlagOff,
+                                                           reuse_t_base<kPaged>(a), reuse_key_min<kPaged>(a), blk_hi,
+                                                           threadIdx.x);
         cp_async_commit();
         cp_async_wait<0>();
-        all_valid = __syncthreads_and(k_ok ? 1 : 0) != 0;
+        all_valid = __syncthreads_and((!kPaged || k_ok) ? 1 : 0) != 0;  // SWA has no validity bytes
     }
 
     float o[16][4];
@@ -616,14 +636,14 @@ __global__ void mg_prefill_gqa_attn_kvreuse_kernel(const GqaMmaArgs a) {
     float mA = -INFINITY, mB = -INFINITY, lA = 0.0f, lB = 0.0f;
 
     for (uint32_t it = 0; it < n_tiles; ++it) {
-        const int32_t t0 = int32_t(it * C::kBK);
+        const int32_t t0 = reuse_t_base<kPaged>(a) + int32_t(it * C::kBK);
         {
             const uint32_t n_flat = a.T * a.G;
             const uint32_t f0     = (gridDim.x - 1u - blockIdx.x) * C::kBM;
             const uint32_t f_end  = (f0 + C::kBM < n_flat) ? f0 + C::kBM : n_flat;
             const int32_t  blk_hi = a.base + int32_t((f_end - 1u) / a.G) + 1;
-            (void)reuse_issue_paged<true>(a, blockIdx.y, s_base + C::kVOff, gqa_smem + C::kFlagOff, t0, blk_hi,
-                                          threadIdx.x);
+            (void)reuse_issue<kPaged, true>(a, blockIdx.y, s_base + C::kVOff, gqa_smem + C::kFlagOff, t0,
+                                            reuse_key_min<kPaged>(a), blk_hi, threadIdx.x);
             cp_async_commit();
         }
 
@@ -651,7 +671,12 @@ __global__ void mg_prefill_gqa_attn_kvreuse_kernel(const GqaMmaArgs a) {
             const uint32_t n_flat   = a.T * a.G;
             const uint32_t f0       = (gridDim.x - 1u - blockIdx.x) * C::kBM;
             const int32_t  qp_first = a.base + int32_t(f0 / a.G);
-            if (all_valid && t0 + int32_t(C::kBK) - 1 <= qp_first) {
+            bool           full_tile = all_valid && t0 + int32_t(C::kBK) - 1 <= qp_first;
+            if constexpr (!kPaged) {  // no row's window may start inside the tile
+                const uint32_t f_last = (f0 + C::kBM < n_flat ? f0 + C::kBM : n_flat) - 1u;
+                full_tile = full_tile && t0 >= gqa_mma_key_lo<kPaged>(a, a.base + int32_t(f_last / a.G));
+            }
+            if (full_tile) {
 #pragma unroll
                 for (uint32_t nt = 0; nt < C::kNT; ++nt) {
 #pragma unroll
@@ -665,14 +690,18 @@ __global__ void mg_prefill_gqa_attn_kvreuse_kernel(const GqaMmaArgs a) {
                 const int32_t        qpB   = fB < f_end ? a.base + int32_t(fB / a.G) : -1;
                 const int32_t        hiA   = qpA - t0;
                 const int32_t        hiB   = qpB - t0;
+                const int32_t        loA   = gqa_mma_key_lo<kPaged>(a, qpA < 0 ? 0 : qpA) - t0;  // paged: <= 0
+                const int32_t        loB   = gqa_mma_key_lo<kPaged>(a, qpB < 0 ? 0 : qpB) - t0;
                 const uint8_t* const flags = gqa_smem + C::kFlagOff;
 #pragma unroll
                 for (uint32_t nt = 0; nt < C::kNT; ++nt) {
 #pragma unroll
                     for (uint32_t c = 0; c < 4u; ++c) {
                         const int32_t j   = int32_t(nt * 8u + tig * 2u + (c & 1u));
-                        const bool    vis = (c < 2u ? (j <= hiA) : (j <= hiB)) && (flags[uint32_t(j)] != uint8_t(0));
-                        s[nt][c]          = vis ? s[nt][c] * a.scale_log2 : -INFINITY;
+                        bool          vis = c < 2u ? (j <= hiA) : (j <= hiB);
+                        if constexpr (kPaged) vis = vis && flags[uint32_t(j)] != uint8_t(0);
+                        else vis = vis && j >= (c < 2u ? loA : loB);
+                        s[nt][c] = vis ? s[nt][c] * a.scale_log2 : -INFINITY;
                     }
                 }
             }
@@ -734,8 +763,8 @@ __global__ void mg_prefill_gqa_attn_kvreuse_kernel(const GqaMmaArgs a) {
             const uint32_t f0     = (gridDim.x - 1u - blockIdx.x) * C::kBM;
             const uint32_t f_end  = (f0 + C::kBM < n_flat) ? f0 + C::kBM : n_flat;
             const int32_t  blk_hi = a.base + int32_t((f_end - 1u) / a.G) + 1;
-            k_ok = reuse_issue_paged<false>(a, blockIdx.y, s_base + C::kKOff, gqa_smem + C::kFlagOff,
-                                            t0 + int32_t(C::kBK), blk_hi, threadIdx.x);
+            k_ok = reuse_issue<kPaged, false>(a, blockIdx.y, s_base + C::kKOff, gqa_smem + C::kFlagOff,
+                                              t0 + int32_t(C::kBK), reuse_key_min<kPaged>(a), blk_hi, threadIdx.x);
         }
         cp_async_commit();
 
@@ -755,7 +784,12 @@ __global__ void mg_prefill_gqa_attn_kvreuse_kernel(const GqaMmaArgs a) {
             }
         }
         cp_async_wait<0>();
-        all_valid = __syncthreads_and(k_ok ? 1 : 0) != 0;
+        if constexpr (kPaged) {
+            all_valid = __syncthreads_and(k_ok ? 1 : 0) != 0;
+        } else {
+            __syncthreads();
+            (void)k_ok;
+        }
     }
 
     // ---- normalise, optional fused attn_gate, stage BF16 O rows over the Q tile
@@ -842,10 +876,10 @@ Status gqa_mma_launch(cudaStream_t stream, const GqaMmaArgs& a, const char* fn) 
     return launch_status(fn);
 }
 
-template <bool kGated>
+template <bool kPaged, bool kGated>
 Status gqa_reuse_launch(cudaStream_t stream, const GqaMmaArgs& a, const char* fn) {
     using C              = GqaReuseCfg;
-    const cudaError_t ea = cudaFuncSetAttribute(mg_prefill_gqa_attn_kvreuse_kernel<kGated>,
+    const cudaError_t ea = cudaFuncSetAttribute(mg_prefill_gqa_attn_kvreuse_kernel<kPaged, kGated>,
                                                 cudaFuncAttributeMaxDynamicSharedMemorySize, int(C::kSmemBytes));
     if (ea != cudaSuccess) {
         (void)cudaGetLastError();
@@ -854,18 +888,16 @@ Status gqa_reuse_launch(cudaStream_t stream, const GqaMmaArgs& a, const char* fn
                                cudaGetErrorString(ea));
     }
     const dim3 grid((a.T * a.G + C::kBM - 1u) / C::kBM, a.kv_heads);
-    mg_prefill_gqa_attn_kvreuse_kernel<kGated><<<grid, C::kThreads, C::kSmemBytes, stream>>>(a);
+    mg_prefill_gqa_attn_kvreuse_kernel<kPaged, kGated><<<grid, C::kThreads, C::kSmemBytes, stream>>>(a);
     return launch_status(fn);
 }
 
 template <bool kPaged>
-Status gqa_mma_dispatch(cudaStream_t stream, const GqaMmaArgs& a, const char* fn, bool kv_reuse) {
+Status gqa_mma_dispatch(cudaStream_t stream, const GqaMmaArgs& a, const char* fn, bool reuse) {
     const bool gated = a.gate != nullptr;
-    if constexpr (kPaged) {
-        if (kv_reuse && mg_prefill_gqa_attn_kv_reuse_selected(a.T, a.q_heads, a.kv_heads)) {
-            if (gated) return gqa_reuse_launch<true>(stream, a, fn);
-            return gqa_reuse_launch<false>(stream, a, fn);
-        }
+    if (reuse && mg_prefill_gqa_attn_kv_reuse_selected(a.T, a.q_heads, a.kv_heads)) {
+        if (gated) return gqa_reuse_launch<kPaged, true>(stream, a, fn);
+        return gqa_reuse_launch<kPaged, false>(stream, a, fn);
     }
     if (mg_prefill_gqa_attn_warps(a.T, a.q_heads, a.kv_heads) == 8u) {
         if (gated) return gqa_mma_launch<kPaged, 8u, true>(stream, a, fn);
@@ -902,7 +934,7 @@ Status mg_prefill_swa_attn_gqa_mma(cudaStream_t stream, const uint16_t* q_bf16, 
                                    const uint16_t* v_ring_bf16, uint16_t* out_bf16, uint32_t chunk_len,
                                    int32_t hist_len, uint32_t num_q_heads, uint32_t num_kv_heads, uint32_t head_dim,
                                    uint32_t ring_cap, uint32_t window, float softmax_scale,
-                                   const uint16_t* gate_bf16, bool kv_reuse) {
+                                   const uint16_t* gate_bf16, bool kv_reuse, bool swa_bm192, bool swa_align_tiles) {
     constexpr const char* fn = "mg_prefill_swa_attn_gqa_mma";
     if (chunk_len == 0u) return Status::Ok();
     if (Status st = check_gqa_mma_common(fn, chunk_len, num_q_heads, num_kv_heads, head_dim, q_bf16, out_bf16,
@@ -932,7 +964,8 @@ Status mg_prefill_swa_attn_gqa_mma(cudaStream_t stream, const uint16_t* q_bf16, 
     a.ring_cap   = ring_cap;
     a.window     = window;
     a.scale_log2 = softmax_scale * kLog2e;
-    return gqa_mma_dispatch<false>(stream, a, fn, kv_reuse);
+    a.align_mask = swa_align_tiles ? 63u : 0u;
+    return gqa_mma_dispatch<false>(stream, a, fn, kv_reuse && swa_bm192);
 }
 
 Status mg_prefill_full_attn_gqa_mma(cudaStream_t stream, const uint16_t* q_bf16, const MgPagedKv& kv,
@@ -1012,9 +1045,11 @@ Status mg_prefill_attn_kvreuse_kernel_attrs_for_test(uint32_t* max_local_bytes, 
                                                      uint32_t* num_kernels) {
     if (max_local_bytes == nullptr || max_regs == nullptr || num_kernels == nullptr)
         return bad("mg_prefill_attn_kvreuse_kernel_attrs_for_test", "null out");
-    const void* fns[2] = {
-        reinterpret_cast<const void*>(&mg_prefill_gqa_attn_kvreuse_kernel<false>),
-        reinterpret_cast<const void*>(&mg_prefill_gqa_attn_kvreuse_kernel<true>),
+    const void* fns[4] = {
+        reinterpret_cast<const void*>(&mg_prefill_gqa_attn_kvreuse_kernel<false, false>),
+        reinterpret_cast<const void*>(&mg_prefill_gqa_attn_kvreuse_kernel<false, true>),
+        reinterpret_cast<const void*>(&mg_prefill_gqa_attn_kvreuse_kernel<true, false>),
+        reinterpret_cast<const void*>(&mg_prefill_gqa_attn_kvreuse_kernel<true, true>),
     };
     uint32_t lb = 0u, rg = 0u;
     for (const void* f : fns) {
@@ -1031,7 +1066,7 @@ Status mg_prefill_attn_kvreuse_kernel_attrs_for_test(uint32_t* max_local_bytes, 
     }
     *max_local_bytes = lb;
     *max_regs        = rg;
-    *num_kernels     = 2u;
+    *num_kernels     = 4u;
     return Status::Ok();
 }
 

@@ -165,7 +165,8 @@ Status mg_prefill_swa_attn_gqa_mma(cudaStream_t stream, const uint16_t* q_bf16, 
                                    int32_t hist_len, uint32_t num_q_heads, uint32_t num_kv_heads, uint32_t head_dim,
                                    uint32_t ring_cap, uint32_t window = kMgSlidingWindow,
                                    float softmax_scale = kMgSoftmaxScale, const uint16_t* gate_bf16 = nullptr,
-                                   bool kv_reuse = false);
+                                   bool kv_reuse = false,
+                                   bool swa_bm192 = false, bool swa_align_tiles = false);
 
 // Fast-math GQA-grouped chunked prefill full causal attention over paged BF16 KV with optional fused output gate.
 Status mg_prefill_full_attn_gqa_mma(cudaStream_t stream, const uint16_t* q_bf16, const MgPagedKv& kv,
