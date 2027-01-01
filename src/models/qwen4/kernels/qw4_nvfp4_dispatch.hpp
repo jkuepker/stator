@@ -174,8 +174,8 @@
 //         Q4_TRY(nvfp4::nvfp4_moe_exact_chunked(k, *stream, a));  // exact fallback (8-row slices)
 //     }
 //
-//   * `false` + OK: disabled by env, rows < 8, unsupported shape (D / I not multiples of 64, I_s not a multiple of 8)
-//     or alignment, grid limits. NOTHING caller-visible (out, hc_x) was written.
+//   * `false` + OK: disabled by env, rows < a.mma_min_rows (default 8), unsupported shape (D / I not multiples of
+//     64, I_s not a multiple of 8) or alignment, grid limits. NOTHING caller-visible (out, hc_x) was written.
 //   * `false` + error: a view is too small (validated for all rows BEFORE the first launch) or a launch failed.
 //   * Router logits, shared scalar gate, ids, weights and probs are BITWISE identical to nvfp4_moe_exact (bitwise
 //     replica of the exact BF16 GEMV + the exact router); combine (+ fused HcWrite) is the exact qw4_moe_combine and
@@ -198,6 +198,8 @@ inline constexpr const char* kDenseW4A8DisableEnv   = "STATOR_NO_V08_NVFP4_DENSE
 inline constexpr uint32_t    kNvfp4GroupSize        = 16;                                // E2M1 elements per E4M3 block scale
 inline constexpr uint32_t    kNvfp4KAlign           = 64;                                // K (and N for the MMA) multiple
 inline constexpr uint32_t    kMmaMinRows            = 8;                                 // MMA fast path only for rows >= 8
+inline constexpr uint32_t    kMmaMinRowsB4          = 4;                                 // Wave 12 opt-in batched-decode minimum
+inline constexpr const char* kMoeMmaB4EnableEnv     = "STATOR_Q4_W12_MOE_MMA_B4";        // Wave 12 opt-in (default off)
 inline constexpr const char* kMmaDisableEnv         = "STATOR_NO_V03_NVFP4_MMA";         // rollback flag
 inline constexpr const char* kGroupedGemvDisableEnv = "STATOR_NO_V06_MOE_GROUPED_GEMV";    // grouped Warp-GEMV rollback
 inline constexpr const char* kHwFp4MmaEnableEnv     = "STATOR_V07_HW_FP4_MMA";           // SM121 mxf4nvf4 MMA opt-in
@@ -556,6 +558,9 @@ struct Nvfp4MoeLayerArgs {
     bool       y_discard = false;
     // SoloSpec block-shared MoE: caller pre-populated ids / weights / union_ids / union_count.
     bool       skip_route = false;
+    // Wave 12: fewest rows nvfp4_moe_mma accepts, clamped to [kMmaMinRowsB4, kMmaMinRows]. Only batched decode lowers it
+    // (STATOR_Q4_W12_MOE_MMA_B4=1 and !strict_rows_exact); the grouped kernels are not rows-exact.
+    uint32_t   mma_min_rows = kMmaMinRows;
 };
 
 // ---------------------------------------------------------------------------------------------------------------

@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -424,6 +426,83 @@ BufferView BundleMmap::external_unwired_slice(uint64_t rel_offset, uint64_t byte
 }
 
 // ---------------------------------------------------------------------------------------------
+// Guarded pre-fault
+// ---------------------------------------------------------------------------------------------
+PrefaultReport BundleMmap::prefault_slab(const Slab& slab, bool explicit_request, bool opt_out) {
+    const auto t0       = std::chrono::steady_clock::now();
+    auto*      base     = static_cast<uint8_t*>(slab.map_base);
+    const bool mapped   = slab.mode == SlabMode::Mmap && base != nullptr;
+    const uint64_t page = os_page_size();
+    bool advised = false;
+    auto read_available = [](uint64_t* bytes) {
+        MemInfoSnapshot snap{};
+        if (!OomGuard::read_meminfo(&snap).ok()) return false;
+        *bytes = snap.mem_available_bytes;
+        return true;
+    };
+    // Offsets are relative to the page-aligned mapping base and the chunk is a page multiple, so every madvise range
+    // starts on a page boundary.
+    auto touch = [&](uint64_t off, uint64_t len) {
+        if (!advised) {
+            (void)::madvise(base, static_cast<size_t>(slab.map_len), MADV_NORMAL);  // re-enable readahead
+            advised = true;
+        }
+        (void)::madvise(base + off, static_cast<size_t>(len), MADV_WILLNEED);
+        const volatile uint8_t* bytes = base + off;
+        uint8_t acc = 0;
+        for (uint64_t i = 0; i < len; i += page) acc = static_cast<uint8_t>(acc ^ bytes[i]);
+        g_prefault_sink = acc;
+    };
+    PrefaultReport r =
+        run_guarded_prefault(mapped ? slab.map_len : 0, explicit_request, opt_out, read_available, touch);
+    if (mapped) (void)::madvise(base, static_cast<size_t>(slab.map_len), MADV_RANDOM);
+    r.elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return r;
+}
+
+PrefaultReport BundleMmap::prefault_unwired(bool explicit_request, bool opt_out) const {
+    return prefault_slab(unwired_, explicit_request, opt_out);
+}
+
+std::string describe_prefault(const PrefaultReport& r, std::string_view what) {
+    constexpr double kGiB = static_cast<double>(1ULL << 30);
+    const double slab  = static_cast<double>(r.slab_bytes) / kGiB;
+    const double done  = static_cast<double>(r.touched_bytes) / kGiB;
+    const double avail = static_cast<double>(r.mem_available_bytes) / kGiB;
+    const double floor = static_cast<double>(kPrefaultAbortHeadroomBytes) / kGiB;
+    const double need  = slab + static_cast<double>(kPrefaultMinHeadroomBytes) / kGiB;
+    const char*  mode  = r.explicit_request ? "explicit" : "auto";
+    char buf[256] = {};
+    switch (r.outcome) {
+        case PrefaultOutcome::NoSlab:
+            std::snprintf(buf, sizeof(buf), "prefault skipped: no unwired slab");
+            break;
+        case PrefaultOutcome::Completed:
+            std::snprintf(buf, sizeof(buf), "prefaulted %.2f GiB in %.0f ms (%s, MemAvailable %.1f GiB)", slab,
+                          r.elapsed_ms, mode, avail);
+            break;
+        case PrefaultOutcome::SkippedOptOut:
+            std::snprintf(buf, sizeof(buf), "prefault skipped: opted out (%.2f GiB stays demand-paged)", slab);
+            break;
+        case PrefaultOutcome::SkippedNoMemInfo:
+            std::snprintf(buf, sizeof(buf), "prefault skipped: MemAvailable unknown (%.2f GiB stays demand-paged)", slab);
+            break;
+        case PrefaultOutcome::SkippedLowMemory:
+            std::snprintf(buf, sizeof(buf),
+                          "prefault skipped: MemAvailable %.1f GiB, need > %.1f GiB (%.2f GiB stays demand-paged)", avail,
+                          need, slab);
+            break;
+        case PrefaultOutcome::AbortedLowMemory:
+            std::snprintf(buf, sizeof(buf),
+                          "prefault stopped at %.2f / %.2f GiB after %.0f ms (%s): headroom below %.0f GiB or unknown "
+                          "(MemAvailable %.1f GiB)",
+                          done, slab, r.elapsed_ms, mode, floor, avail);
+            break;
+    }
+    return std::string(what) + " " + buf;
+}
+
+// ---------------------------------------------------------------------------------------------
 // Load
 // ---------------------------------------------------------------------------------------------
 Status BundleMmap::load(const std::string& path, CudaDevice* device, const BundleLoadOptions& opts,
@@ -531,15 +610,10 @@ Status BundleMmap::load(const std::string& path, CudaDevice* device, const Bundl
         return Status::Ok();
     };
 
-    // Pre-fault the slab or hint random access so the kernel can reclaim cold pages under memory pressure.
+    // Hint random access (the kernel can reclaim cold pages under memory pressure), pre-faulting first on request.
     auto advise_unwired = [&](const Slab& slab) {
         if (opts.prefault_unwired) {
-            (void)::madvise(slab.map_base, static_cast<size_t>(slab.map_len), MADV_WILLNEED);
-            const auto* bytes = static_cast<const volatile uint8_t*>(slab.ptr);
-            const uint64_t step = os_page_size();
-            uint8_t acc = 0;
-            for (uint64_t off = 0; off < slab.len; off += step) acc = static_cast<uint8_t>(acc ^ bytes[off]);
-            g_prefault_sink = acc;
+            (void)prefault_slab(slab, /*explicit_request=*/true, /*opt_out=*/false);  // leaves MADV_RANDOM behind
         } else {
             (void)::madvise(slab.map_base, static_cast<size_t>(slab.map_len), MADV_RANDOM);
         }

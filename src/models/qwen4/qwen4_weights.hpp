@@ -18,6 +18,7 @@
 #include "qwen4_config.hpp"
 #include "qwen4_constants.hpp"
 #include "kernels/qw4_nvfp4_dispatch.hpp"
+#include "qwen4_ple_gather.hpp"
 
 #include "stator/cuda_ctx.hpp"
 #include "stator/format.hpp"
@@ -120,18 +121,6 @@ struct MtpWeights {
     LayerWeights layer;            // full attention + QSA + MoE
 };
 
-struct PleWeights {
-    bool             present = false;
-    BufferView       key, value, norm_key, norm_query, norm_conv, conv;
-    const uint8_t*   table      = nullptr; // UNWIRED host pointer (E4M3 [rows, head_dim])
-    uint64_t         table_rows = 0;
-    uint32_t         head_dim   = 0;
-    uint32_t         num_heads  = 0;
-    uint32_t         embed_dim  = 0;
-    float            scale      = 0.0f;
-    PleHashConsts35b consts{};
-};
-
 struct ResidencyAudit {
     uint64_t unwired_bytes_overlapping_engine_buffers = 0; // MUST be 0 (host or device range of any engine buffer)
     uint32_t audited_buffers                 = 0;
@@ -192,6 +181,10 @@ public:
     // v0.16: populate startup FP8_PerRow cache for static NVFP4 dense projections across trunk layers (OOM-guarded).
     Status build_dense_fp8_cache(CudaDevice& device, CudaStream& stream);
     uint64_t dense_fp8_cache_bytes() const noexcept;
+    // Wave 12: pre-fault the unwired PLE table and register the resident bytes as an OomGuard hot mmap, so later
+    // allocations cannot silently evict it. Call after every large startup allocation. Automatic unless
+    // STATOR_NO_PLE_AUTOPREFAULT=1; `explicit_request` = --prefault-unwired. Logs one line; never fails the load.
+    void prefault_ple(bool explicit_request);
     uint64_t       unwired_bytes_overlapping_engine_buffers() const noexcept;
     ResidencyAudit audit() const noexcept;
 
@@ -203,19 +196,5 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
-
-// ---- CPU PLE (contract §5.2–§5.4) --------------------------------------------------------------------------------
-uint16_t f32_to_bf16_rne(float f) noexcept;
-float    e4m3_to_f32(uint8_t b) noexcept;
-
-// n-gram row ids for `rows` consecutive tokens: `ctx` = the two ids before ids[0] (initially {EOS, EOS}). Writes
-// rows * 16 ids into `out`. Same closed form as the reference tape / `qw4_ple_ngram_ids`.
-void ple_ngram_row_ids_cpu(const int32_t* ids, uint32_t rows, const int32_t ctx[2], int32_t eos,
-                           const PleHashConsts35b& hc, uint32_t* out);
-
-// Gather + dequantise the PLE embedding rows for `rows` tokens into `out_bf16` [rows, embed_dim] (BF16 bit patterns):
-// out[r, h * head_dim + d] = bf16_rne(e4m3(table[row_id[r, h], d]) * scale). `row_scratch` needs rows * 16 u32.
-Status ple_gather_rows_cpu(const PleWeights& p, const int32_t* ids, uint32_t rows, const int32_t ctx[2], int32_t eos,
-                           uint32_t* row_scratch, uint16_t* out_bf16);
 
 } // namespace stator::qwen4

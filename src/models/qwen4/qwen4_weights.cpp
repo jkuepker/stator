@@ -1,5 +1,5 @@
 // src/models/qwen4/qwen4_weights.cpp — Qwen4 weight resolution (device BufferViews), expert stacking, MTP module,
-// PLE table binding + CPU gather, and the unwired-overlap audit. See qwen4_weights.hpp for the residency model.
+// PLE table binding + pre-fault, and the unwired-overlap audit. See qwen4_weights.hpp for the residency model.
 
 #include "qwen4_weights.hpp"
 
@@ -7,6 +7,7 @@
 #include "qwen4_tensor_names.hpp"
 #include "qwen4_tp.hpp" // Qwen4TpLayout + tp_shard_weights (TP = 2 per-rank load)
 
+#include "cuda/oom_guard.hpp"     // ScopedHotMmapRegistration
 #include "format/bundle_mmap.hpp" // stator::BundleMmap / TensorEntry / BundleLoadOptions (src/format, format lane)
 
 #include <algorithm>
@@ -233,63 +234,6 @@ uint32_t count_views_in(Qwen4Weights& w, const DevRange& r) {
 } // namespace
 
 // =============================================================================================================
-// CPU PLE helpers
-// =============================================================================================================
-uint16_t f32_to_bf16_rne(float f) noexcept {
-    uint32_t u = 0;
-    std::memcpy(&u, &f, 4);
-    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;
-    u += 0x7FFFu + ((u >> 16) & 1u);
-    return static_cast<uint16_t>(u >> 16);
-}
-
-float e4m3_to_f32(uint8_t b) noexcept {
-    const uint32_t s = b >> 7, e = (b >> 3) & 0xFu, m = b & 7u;
-    if (e == 0xFu && m == 7u) return std::numeric_limits<float>::quiet_NaN();
-    const float v = (e == 0) ? std::ldexp(float(m) / 8.0f, -6) : std::ldexp(1.0f + float(m) / 8.0f, int(e) - 7);
-    return s ? -v : v;
-}
-
-void ple_ngram_row_ids_cpu(const int32_t* ids, uint32_t rows, const int32_t ctx[2], int32_t eos,
-                           const PleHashConsts35b& hc, uint32_t* out) {
-    auto hist = [&](int64_t t) -> int32_t { return t == 0 ? ctx[0] : (t == 1 ? ctx[1] : ids[t - 2]); };
-    for (uint32_t r = 0; r < rows; ++r) {
-        const int64_t t = int64_t(r) + 2;
-        const int32_t s0 = hist(t);
-        const int32_t s1 = hist(t - 1);
-        const int32_t s2 = (s1 == eos) ? eos : hist(t - 2);
-        const uint64_t m2 = (uint64_t(uint32_t(s0)) * hc.mult[0]) ^ (uint64_t(uint32_t(s1)) * hc.mult[1]);
-        const uint64_t m3 = m2 ^ (uint64_t(uint32_t(s2)) * hc.mult[2]);
-        for (uint32_t h = 0; h < kPleHeads; ++h) {
-            const uint64_t mixed = h < 8 ? m2 : m3;
-            out[size_t(r) * kPleHeads + h] = uint32_t(mixed % hc.prime[h]) + hc.off[h];
-        }
-    }
-}
-
-Status ple_gather_rows_cpu(const PleWeights& p, const int32_t* ids, uint32_t rows, const int32_t ctx[2], int32_t eos,
-                           uint32_t* row_scratch, uint16_t* out_bf16) {
-    if (!p.present || p.table == nullptr) return werr("PLE gather: no table bound");
-    static const std::vector<float> lut = [] {
-        std::vector<float> t(256);
-        for (uint32_t b = 0; b < 256; ++b) t[b] = e4m3_to_f32(static_cast<uint8_t>(b));
-        return t;
-    }();
-    ple_ngram_row_ids_cpu(ids, rows, ctx, eos, p.consts, row_scratch);
-    const uint32_t hd = p.head_dim, nh = p.num_heads, Pd = p.embed_dim;
-    for (uint32_t r = 0; r < rows; ++r) {
-        for (uint32_t h = 0; h < nh; ++h) {
-            const uint32_t row = row_scratch[size_t(r) * kPleHeads + h];
-            if (row >= p.table_rows) return Status::Err(ErrorCode::FormatError, "qwen4 PLE row id out of range");
-            const uint8_t* src = p.table + uint64_t(row) * hd;
-            uint16_t* dst = out_bf16 + size_t(r) * Pd + size_t(h) * hd;
-            for (uint32_t d = 0; d < hd; ++d) dst[d] = f32_to_bf16_rne(lut[src[d]] * p.scale);
-        }
-    }
-    return Status::Ok();
-}
-
-// =============================================================================================================
 // Qwen4Weights
 // =============================================================================================================
 struct Qwen4Weights::Impl {
@@ -305,6 +249,7 @@ struct Qwen4Weights::Impl {
     bool     has_fp8_dense = false;
     bool     has_nvfp4_dense = false;
     Hash256  model_fp{};
+    cuda::ScopedHotMmapRegistration ple_hot; // resident PLE bytes (prefault_ple)
     CudaDevice*  device = nullptr;
     CudaStream*  stream = nullptr;
 
@@ -677,6 +622,15 @@ const Qwen4TpLayout& Qwen4Weights::tp_layout() const noexcept { return impl_->tp
 
 void Qwen4Weights::track_buffer(const BufferView& buf) { impl_->track(buf); }
 uint64_t Qwen4Weights::dense_fp8_cache_bytes() const noexcept { return impl_->dense_fp8_cache_bytes; }
+
+void Qwen4Weights::prefault_ple(bool explicit_request) {
+    if (!ple.present || impl_->bundle == nullptr) return;
+    const PrefaultReport r =
+        impl_->bundle->prefault_unwired(explicit_request, /*opt_out=*/env_flag_set("STATOR_NO_PLE_AUTOPREFAULT"));
+    // Only resident bytes are a hot set: a skipped pass must not shrink anybody's allocation budget.
+    impl_->ple_hot = cuda::ScopedHotMmapRegistration(r.touched_bytes);
+    std::fprintf(stderr, "[qwen4] %s\n", describe_prefault(r, "PLE table").c_str());
+}
 
 Status Qwen4Weights::build_dense_fp8_cache(CudaDevice& device, CudaStream& stream) {
     t_dense_fp8_planned_bytes = 0;

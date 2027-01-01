@@ -51,7 +51,7 @@ struct BundleLoadOptions {
     bool     verify_xxh64_checksums = false;  // verify every non-zero StatorTensorDesc::checksum_xxh64 at load
     bool     require_nonzero_blake3 = false;  // reject an all-zero model_fp_blake3
     bool     wire_weights_on_start  = true;   // stream the wired slab (true) vs demand-map it (false)
-    bool     prefault_unwired       = false;  // pre-fault the unwired slab instead of madvise(MADV_RANDOM)
+    bool     prefault_unwired       = false;  // pre-fault the unwired slab at load (stops below 16 GiB MemAvailable)
     bool     allow_direct_io        = true;   // attempt O_DIRECT for the wired slab (Linux)
     uint64_t bounce_bytes           = kWiredBounceBytes;  // wired streaming chunk (rounded down to 4 KiB)
     // Optional EXTERNAL unwired slab (e.g. a local-NVMe table kept beside a wired-only bundle): the whole file is
@@ -67,6 +67,99 @@ struct BundleLoadStats {
     uint64_t read_calls           = 0;      // pread calls issued for the wired slab
     uint64_t bounce_bytes         = 0;      // chunk size actually used
 };
+
+// -------------------------------------------------------------------------------------------------
+// Guarded pre-fault of the unwired slab (pure policy: no I/O, unit-testable with a simulated MemAvailable).
+//
+// A cold MADV_RANDOM table costs one major fault per row read (Qwen4 PLE: 16 per token). Pre-faulting it once at
+// startup removes them, but GB10 swaps and hangs when unified memory runs out, so the pass is bounded twice:
+//   1. admission: an automatic pass needs MemAvailable > slab + kPrefaultMinHeadroomBytes;
+//   2. abort:     MemAvailable is re-read before EVERY kPrefaultChunkBytes chunk and the pass stops (keeping what is
+//                 already resident) once the headroom is below kPrefaultAbortHeadroomBytes.
+// Linux counts the clean pages we just touched as still available, so an automatic pass measures headroom NET of them
+// (memory left without evicting the table again). An explicit --prefault-unwired skips admission and uses the raw
+// MemAvailable value: the operator accepted a tighter box, but never one below the abort floor.
+// -------------------------------------------------------------------------------------------------
+inline constexpr uint64_t kPrefaultMinHeadroomBytes   = 20ULL << 30;
+inline constexpr uint64_t kPrefaultAbortHeadroomBytes = 16ULL << 30;
+inline constexpr uint64_t kPrefaultChunkBytes         = 1ULL << 30;
+
+enum class PrefaultOutcome : uint8_t {
+    NoSlab,            // nothing to pre-fault
+    Completed,         // every page touched
+    SkippedOptOut,     // automatic pass disabled by the caller
+    SkippedNoMemInfo,  // automatic pass: MemAvailable unknown
+    SkippedLowMemory,  // automatic pass: admission failed
+    AbortedLowMemory,  // stopped early; touched_bytes are resident
+};
+
+struct PrefaultReport {
+    PrefaultOutcome outcome             = PrefaultOutcome::NoSlab;
+    bool            explicit_request    = false;
+    uint64_t        slab_bytes          = 0;
+    uint64_t        touched_bytes       = 0;
+    uint64_t        mem_available_bytes = 0;  // last MemAvailable reading (0 = never read)
+    double          elapsed_ms          = 0.0;
+};
+
+// Admission rule of the automatic pass: mem_available > unwired + min_headroom (strict, overflow-safe).
+constexpr bool should_auto_prefault_unwired(uint64_t unwired_bytes, uint64_t mem_available_bytes,
+                                            uint64_t min_headroom_bytes = kPrefaultMinHeadroomBytes) noexcept {
+    return unwired_bytes > 0 && mem_available_bytes > min_headroom_bytes &&
+           mem_available_bytes - min_headroom_bytes > unwired_bytes;
+}
+
+// May the next chunk be touched, `touched_bytes` into the pass?
+constexpr bool prefault_headroom_ok(uint64_t mem_available_bytes, uint64_t touched_bytes, bool explicit_request,
+                                    uint64_t abort_headroom_bytes = kPrefaultAbortHeadroomBytes) noexcept {
+    const uint64_t pinned = explicit_request ? 0 : touched_bytes;
+    return mem_available_bytes >= pinned && mem_available_bytes - pinned >= abort_headroom_bytes;
+}
+
+// Drives one pass. read_available: bool(uint64_t* bytes), false = unknown. touch: void(uint64_t offset, uint64_t len).
+// An explicit request on a host without meminfo proceeds unguarded; an automatic one never touches a page blind.
+template <class ReadAvailable, class Touch>
+PrefaultReport run_guarded_prefault(uint64_t slab_bytes, bool explicit_request, bool opt_out,
+                                    ReadAvailable&& read_available, Touch&& touch,
+                                    uint64_t chunk_bytes = kPrefaultChunkBytes) {
+    PrefaultReport r{};
+    r.slab_bytes       = slab_bytes;
+    r.explicit_request = explicit_request;
+    if (slab_bytes == 0) return r;
+    if (!explicit_request) {
+        if (opt_out) {
+            r.outcome = PrefaultOutcome::SkippedOptOut;
+            return r;
+        }
+        if (!read_available(&r.mem_available_bytes)) {
+            r.outcome = PrefaultOutcome::SkippedNoMemInfo;
+            return r;
+        }
+        if (!should_auto_prefault_unwired(slab_bytes, r.mem_available_bytes)) {
+            r.outcome = PrefaultOutcome::SkippedLowMemory;
+            return r;
+        }
+    }
+    const uint64_t chunk = chunk_bytes > 0 ? chunk_bytes : kPrefaultChunkBytes;
+    while (r.touched_bytes < slab_bytes) {
+        uint64_t avail = 0;
+        const bool known = read_available(&avail);
+        if (known) r.mem_available_bytes = avail;
+        if (known ? !prefault_headroom_ok(avail, r.touched_bytes, explicit_request) : !explicit_request) {
+            r.outcome = PrefaultOutcome::AbortedLowMemory;
+            return r;
+        }
+        const uint64_t left = slab_bytes - r.touched_bytes;
+        const uint64_t n    = left < chunk ? left : chunk;
+        touch(r.touched_bytes, n);
+        r.touched_bytes += n;
+    }
+    r.outcome = PrefaultOutcome::Completed;
+    return r;
+}
+
+// One-line human-readable summary ("PLE prefaulted 19.07 GiB in 5210 ms ..." / "... skipped: <reason> ...").
+std::string describe_prefault(const PrefaultReport& r, std::string_view what);
 
 // Structural, overflow-safe bundle validation of a decoded header against the actual file size:
 // truncation, JSON range [4096, data_offset), 16 KiB wired size, table size and table range.
@@ -107,6 +200,11 @@ public:
     const void* unwired_host_ptr() const noexcept { return unwired_.ptr; }
     const void* unwired_data_ptr() const noexcept { return unwired_.ptr; }
     const CudaBuffer& wired_device_buffer() const noexcept { return wired_dev_; }
+
+    // Guarded pre-fault of the unwired slab (see run_guarded_prefault): per chunk MADV_WILLNEED + one read per page, then
+    // MADV_RANDOM again so a page evicted later is refaulted alone. Best called once every large allocation is done,
+    // so MemAvailable describes the steady state. Safe to repeat (resident pages only cost the touch).
+    PrefaultReport prefault_unwired(bool explicit_request, bool opt_out = false) const;
 
     // Bounds-checked sub-views of a slab (empty view on zero length or out-of-range).
     BufferView wired_slice(uint64_t rel_offset, uint64_t byte_len) const noexcept;
@@ -152,6 +250,7 @@ private:
 
     void       release() noexcept;
     static void free_slab(Slab* s) noexcept;
+    static PrefaultReport prefault_slab(const Slab& slab, bool explicit_request, bool opt_out);
     BufferView slice(const Slab& slab, bool unwired, uint64_t rel_offset, uint64_t byte_len) const noexcept;
     // Slab holding the external file: unwired_ when it doubles as the unwired slab, else ext_unwired_.
     const Slab& external_slab() const noexcept { return external_is_unwired_ ? unwired_ : ext_unwired_; }

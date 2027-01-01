@@ -758,4 +758,24 @@ private:
     bool     overflowed_     = false;
 };
 
+// ---------------------------------------------------------------------------------------------------------------
+// Wave 12 MTP recovery after batched decode (rollback STATOR_NO_Q4_W12_MTP_RECOVER=1, latched at engine creation).
+//
+// With >= 2 batchable requests the worker demotes them from MTP (Active::mtp_eligible = false) because batched R = 1
+// decode beats serial speculation. Batched steps never run mtp.layers.0, so the demotion used to be permanent. Now each
+// non-speculative step also records its row (token + X_39 xprev) in the slot's MtpLookupSyncTracker, replaying the ring
+// through mtp.layers.0 whenever it fills, so the MTP plane is always at most one catch-up away from the trunk and the
+// request may speculate again once it is alone; spec_step flushes the pending rows before it drafts. Tokens are always
+// picked by the trunk, so this affects acceptance only.
+// ---------------------------------------------------------------------------------------------------------------
+inline constexpr const char* kMtpRecoverDisableEnv = "STATOR_NO_Q4_W12_MTP_RECOVER";
+
+// May a demoted request return to MTP? `active_decoding` counts live decoding requests, including this one. Requires a
+// tracker that is healthy and covers exactly the committed trunk (kv->seq_len): anything else would draft from stale
+// state.
+inline bool mtp_recover_ready(const MtpLookupSyncTracker& sync, uint32_t active_decoding,
+                              uint32_t trunk_seq_len) noexcept {
+    return active_decoding == 1u && sync.can_use_mtp() && sync.trunk_pos() == trunk_seq_len;
+}
+
 } // namespace stator::qwen4

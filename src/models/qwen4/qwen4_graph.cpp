@@ -754,6 +754,8 @@ struct Qwen4Engine::Impl {
     uint32_t V = 0, D = 0, W = 0, HC = 0;
     uint64_t scratch_bytes = 0;
     bool     mtp_on = false;            // SpecMode::Mtp (or dual_drafter_on) AND the bundle carries mtp.layers.0
+    bool     mtp_recover_on = false;    // Wave 12: demoted requests may return to MTP (latched in create())
+    uint32_t batch_moe_mma_min_rows = nvfp4::kMmaMinRows; // Wave 12: 4 with STATOR_Q4_W12_MOE_MMA_B4=1 && !strict
     bool     dflash_on = false;         // SpecMode::DFlash requested (v25 external DFlash2 drafter)
     bool     dual_drafter_on = false;   // Wave 7 opt-in STATOR_Q4_DUAL_DRAFTER=1: DFlash2 <-> MTP online bandit
     DFlashPrec dflash_prec = DFlashPrec::Nvfp4;
@@ -893,10 +895,12 @@ struct Qwen4Engine::Impl {
         bool              prefilling = false;
         bool              acquired = false;
         uint32_t          prefill_done = 0;
-        // v0.8: set to false (STICKY) the first time worker_loop routes this request through the batched R = 1 decode
+        // v0.8: set to false the first time worker_loop routes this request through the batched R = 1 decode
         // (concurrency >= 2) instead of serial MTP spec_step. decode_batch never writes the MTP KV / QSA plane or
         // spec_xprev, so letting the request return to spec_step would read stale MTP state (KV pages are not zeroed on
-        // reuse) and feed junk drafts into the engine-global mtp_opt acceptance tracker. Never reset to true.
+        // reuse) and feed junk drafts into the engine-global mtp_opt acceptance tracker. Wave 12: the skipped rows are
+        // recorded for catch-up (mtp_shadow_*), so worker_loop sets it back to true once mtp_recover_ready(); STICKY
+        // under STATOR_NO_Q4_W12_MTP_RECOVER=1.
         bool                mtp_eligible = true;
         DraftShortlistGuard shortlist_guard;
         // v0.18: per-request K = 2 <-> 3 controller (configured fresh when decode starts; never shared across requests)
@@ -2472,8 +2476,11 @@ struct Qwen4Engine::Impl {
                 a.hf_bitwise = false; a.hc_fuse = !TP; a.hc_count = HC; a.y_discard = !TP && tc;
                 return a;
             };
-            if ((p.mode == Mode::Prompt || p.mode == Mode::BatchDecode) && p.rows >= nvfp4::kMmaMinRows) {
-                const nvfp4::Nvfp4MoeLayerArgs af = fill_nvfp4(0, p.rows);
+            // Wave 12: only batched decode may use the opt-in lower minimum; short prompt tails keep the exact path.
+            const uint32_t mma_min = p.mode == Mode::BatchDecode ? batch_moe_mma_min_rows : nvfp4::kMmaMinRows;
+            if ((p.mode == Mode::Prompt || p.mode == Mode::BatchDecode) && p.rows >= mma_min) {
+                nvfp4::Nvfp4MoeLayerArgs af = fill_nvfp4(0, p.rows);
+                af.mma_min_rows = mma_min;
                 Status ne;
                 if (nvfp4::nvfp4_moe_mma(k, *stream, af, sc.m_group_ws.view(), &ne)) {
                     Q4_TRY(copy_router_decisions(p.rows));
@@ -6120,6 +6127,38 @@ struct Qwen4Engine::Impl {
         if (a.done) active.pop_back();
     }
 
+    // ---- Wave 12 MTP shadowing: rows committed without mtp.layers.0 are recorded so the request can return to MTP ----
+    // logit_bias requests never speculate (mtp_spec_eligible), so they are not worth recording.
+    SlotLookup* mtp_shadow_slot(const Active& a) {
+        if (!mtp_recover_on || a.st == nullptr || a.state_idx >= slot_lookup.size() || !a.st->spec_xprev.valid() ||
+            !a.req.sampling.logit_bias.empty()) {
+            return nullptr;
+        }
+        SlotLookup& sl = slot_lookup[a.state_idx];
+        return sl.sync.can_use_mtp() ? &sl : nullptr;
+    }
+
+    // Before a batched step: makes room for one row (replays the ring once every kDefaultMtpCatchupCap steps).
+    Status mtp_shadow_reserve(Active& a) {
+        SlotLookup* sl = mtp_shadow_slot(a);
+        return sl != nullptr && sl->sync.remaining_capacity() == 0u ? flush_mtp_catchup(a, *sl) : Status::Ok();
+    }
+
+    // After a batched step committed row `b` (token a.toks.back() at `pos`), while sc.X still holds its pre-mixer stream:
+    // ring[pos] = X_39[pos - 1] (the old spec_xprev), then spec_xprev = X_39[pos]. Not called for decode_one fallbacks,
+    // which record for themselves.
+    Status mtp_shadow_commit_batch_row(Active& a, uint32_t b, uint32_t pos, int32_t picked) {
+        SlotLookup* sl = mtp_shadow_slot(a);
+        if (sl == nullptr) return Status::Ok();
+        const uint64_t row_bytes = uint64_t(W) * 2u;
+        uint32_t slot = 0;
+        if (!sl->sync.record_committed_token(pos, a.toks.back(), &slot)) return Status::Ok(); // latched: stays demoted
+        Q4_TRY(stream->copy_d2d_async(sl->xprev_ring.view(uint64_t(slot) * row_bytes), a.st->spec_xprev, row_bytes));
+        Q4_TRY(stream->copy_d2d_async(a.st->spec_xprev, sc.X.view(uint64_t(b) * row_bytes), row_bytes));
+        sl->drafter.append_tokens(&picked, 1u);
+        return Status::Ok();
+    }
+
     void decode_one(Active& a) {
         if (cancelled(a)) {
             finish(a, FinishReason::Cancelled, {});
@@ -6142,7 +6181,9 @@ struct Qwen4Engine::Impl {
         }
         const uint32_t pos0 = a.kv->seq_len;
         const int32_t  anchor_tok = a.toks.back();
-        if (dual_drafter_on && a.state_idx < slot_lookup.size()) {
+        // The pass below refreshes spec_xprev itself, so only its old value is saved here.
+        const bool shadow_mtp = mtp_shadow_slot(a) != nullptr || (dual_drafter_on && a.state_idx < slot_lookup.size());
+        if (shadow_mtp) {
             SlotLookup& sl = slot_lookup[a.state_idx];
             if (sl.sync.remaining_capacity() < 1u) {
                 const Status fs = flush_mtp_catchup(a, sl);
@@ -6173,7 +6214,7 @@ struct Qwen4Engine::Impl {
             finish(a, FinishReason::Error, {}, st.message);
             return;
         }
-        if (dual_drafter_on && a.state_idx < slot_lookup.size()) {
+        if (shadow_mtp) {
             slot_lookup[a.state_idx].drafter.append_tokens(&tok, 1u);
         }
         if (p.capture_dflash_taps && dflash_leader() && dflash->slot_kv_len(a.state_idx) == pos0) {
@@ -6219,6 +6260,13 @@ struct Qwen4Engine::Impl {
             const Status ws = commit_wait();
             if (!ws.ok()) {
                 fail_all(ws);
+                return;
+            }
+        }
+        for (Active* ap : live) {
+            const Status fs = mtp_shadow_reserve(*ap); // uses the shared scratch: before any of this step's staging
+            if (!fs.ok()) {
+                fail_all(fs);
                 return;
             }
         }
@@ -6583,6 +6631,13 @@ struct Qwen4Engine::Impl {
         }
         const auto* picked = static_cast<const int32_t*>(sc.am_ids.host_ptr);
         for (uint32_t b = 0; b < B; ++b) {
+            const Status ss = mtp_shadow_commit_batch_row(*live[b], b, live[b]->kv->seq_len, picked[b]);
+            if (!ss.ok()) {
+                fail_all(ss);
+                return;
+            }
+        }
+        for (uint32_t b = 0; b < B; ++b) {
             Active& a = *live[b];
             a.kv->seq_len += 1u;
             if (mc.num_gdn() > 0) a.st->conv_cur ^= 1u;
@@ -6751,6 +6806,8 @@ struct Qwen4Engine::Impl {
         // mismatched --solospec-* flags across ranks fail fast: block [3,9) tree [9,15) experts [15,23) carry-k [23,28)
         // litetree 28, one-pass 29 (each field masked to its width; zero when SoloSpec is off).
         uint32_t spec_bits = (mtp_on ? 1u : 0u) | (dflash_on ? 2u : 0u) | (solospec_on ? 4u : 0u);
+        // Wave 12: bit 30 = MTP recovery (the catch-up replays must run on both ranks or on neither).
+        spec_bits |= mtp_recover_on ? (1u << 30) : 0u;
         if (solospec_on) {
             spec_bits |= (cfg.spec.solospec_block_size & 0x3Fu) << 3;
             spec_bits |= (cfg.spec.solospec_tree_nodes & 0x3Fu) << 9;
@@ -7249,14 +7306,17 @@ struct Qwen4Engine::Impl {
                 std::vector<Active*> batch_greedy;
                 std::vector<Active*> serial;
                 // v0.8: with >= 2 requests that CAN share a batched R = 1 decode (live, greedy, no logit_bias), batched
-                // decode beats serial MTP spec_step, so those requests are demoted (mtp_eligible = false, sticky: see
-                // Active). The count is of batchable decoding requests, not all live ones: decode_batch only ever
+                // decode beats serial MTP spec_step, so those requests are demoted (mtp_eligible = false: see Active)
+                // until one of them is decoding alone again (Wave 12). The count is of batchable decoding requests, not
+                // all live ones: decode_batch only ever
                 // batches `batch_greedy`, T > 0 / logit_bias requests stay serial, so demoting the lone greedy request
                 // next to a T > 0 one would just lose its speculation (batch of 1 == decode_one). c = 1 never demotes.
                 // spec -> batch is trunk-safe: decode_batch and commit_verify each leave seq_len, the GDN / conv / PLE
                 // cursors, ple_ctx and the trunk QSA tails consistent.
                 uint32_t batchable = 0;
+                uint32_t live_decoding = 0;
                 for (const Active* ap : decoding_reqs) {
+                    if (!ap->done) ++live_decoding;
                     if (!ap->done && ap->req.sampling.temperature <= 0.0f && ap->req.sampling.logit_bias.empty()) {
                         ++batchable;
                     }
@@ -7266,6 +7326,10 @@ struct Qwen4Engine::Impl {
                 for (Active* ap : decoding_reqs) {
                     Active& a = *ap;
                     if (a.done) continue;
+                    if (mtp_recover_on && !a.mtp_eligible && a.kv != nullptr && a.state_idx < slot_lookup.size() &&
+                        mtp_recover_ready(slot_lookup[a.state_idx].sync, live_decoding, a.kv->seq_len)) {
+                        a.mtp_eligible = true; // spec_step replays the recorded rows before it drafts
+                    }
                     if (auto_batch && a.req.sampling.temperature <= 0.0f && a.req.sampling.logit_bias.empty() &&
                         batch_greedy.size() < kMaxBatchDecode) {
                         a.mtp_eligible = false; // lands in batch_greedy below (!use_spec), within the batch capacity
@@ -7372,6 +7436,10 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     I.dual_drafter_on = I.dflash_on && mc.mtp_usable() && qwen4_dual_drafter_enabled();
     I.mtp_on          = (cfg_in.spec.mode == SpecMode::Mtp) || I.dual_drafter_on;
     I.solospec_on     = cfg_in.spec.mode == SpecMode::SoloSpec;
+    I.mtp_recover_on  = I.mtp_on && !qw4_env_flag_set(kMtpRecoverDisableEnv);
+    I.batch_moe_mma_min_rows = (!cfg_in.strict_rows_exact && qw4_env_flag_set(nvfp4::kMoeMmaB4EnableEnv))
+                                   ? nvfp4::kMmaMinRowsB4
+                                   : nvfp4::kMmaMinRows;
     // v25 opt-in DFlash2 phase profiler: latched ONCE here (the hot path tests one bool; zero cost when unset).
     I.dflash_prof_on = I.dflash_on && qw4_env_flag_set("STATOR_DFLASH_PROFILE");
     if (I.mtp_on && !mc.mtp_usable()) {
@@ -7427,7 +7495,7 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
 
     WeightLoadOptions wo{};
     wo.wire_weights_on_start = I.cfg.wire_weights_on_start;
-    wo.prefault_unwired = I.cfg.prefault_unwired;
+    wo.prefault_unwired = false; // prefault_ple() runs at the end of create(), once the KV pool and scratch exist
     wo.load_mtp = I.mtp_on;
     wo.tp_size = I.cfg.tp_size;
     wo.tp_rank = I.cfg.tp_rank;
@@ -7593,6 +7661,8 @@ Status Qwen4Engine::create(const EngineConfig& cfg_in, const BundleInfo& info, s
     }
     I.metrics.spec_enabled = I.mtp_on || I.dflash_on || I.solospec_on;
     I.metrics.ple_gather_seconds = 0.0;
+    // Last, so MemAvailable already reflects the KV pool, slot state and scratch the table has to coexist with.
+    I.w->prefault_ple(I.cfg.prefault_unwired);
     if (I.tp) Q4_TRY(I.tp_check_peer());
     I.tp_created = true;
     *out = std::move(e);
