@@ -1255,6 +1255,89 @@ void test_gpu(const std::string& path, const MgConfig& c, const RefModel& ref) {
                     }
                 }
             }
+
+            // 8e. Round 2: mixed MorphSpec + DFlash BatchTree (propose_batch + ingest_batch + in-batch MorphSpec),
+            //     multi-graft comb packing, busy_chunk throttling during active decode, and 128-row tail absorb.
+            //     Verifies 0-bit parity vs solo spec=off reference at c=4 (both default ON and every R2 rollback).
+            {
+                W12ScopedEnv e_no_mma("STATOR_NO_MG_TREE_ATTN_MMA", "1");
+                std::vector<std::vector<int32_t>> mixed4(4);
+                // Prompts 0 & 2: highly repetitive (trigger in-batch MorphSpec bypass & multi-grafts).
+                // Prompts 1 & 3: non-repetitive (trigger batched DFlash propose_batch & ingest_batch).
+                for (uint32_t i : {0u, 2u}) {
+                    const std::vector<int32_t> unit = make_prompt(7u + i, 311u + i, V);
+                    while (mixed4[i].size() < 76u) mixed4[i].insert(mixed4[i].end(), unit.begin(), unit.end());
+                    mixed4[i].resize(76u);
+                }
+                mixed4[1] = make_prompt(72u, 401u, V);
+                mixed4[3] = make_prompt(80u, 403u, V);
+
+                std::vector<std::vector<int32_t>> solo_ref(4);
+                {
+                    EngineConfig rc  = engine_cfg(path, false, true);
+                    rc.max_model_len = 256;
+                    rc.prefill_chunk = 32;
+                    std::unique_ptr<MuseGlimmerEngine> re;
+                    CHECK_OK(open_engine(rc, &re));
+                    if (re) {
+                        CHECK_OK(re->start());
+                        for (size_t i = 0; i < 4; ++i) {
+                            std::vector<std::vector<int32_t>> o;
+                            std::vector<RequestMetrics>       m;
+                            std::vector<double>               f, wl;
+                            CHECK(run_serve_batch(*re, {mixed4[i]}, 32u, &o, &m, &f, &wl));
+                            solo_ref[i] = std::move(o[0]);
+                        }
+                        re->stop();
+                    }
+                }
+
+                // Exercise default R2 ON (busy_chunk=16 during active decode, mixed BatchTree, multi-graft, tail128)
+                // plus rollback checks.
+                const char* const r2_envs[][2] = {
+                    {nullptr, nullptr},
+                    {kMgNoR2BatchDraftEnv, "1"},
+                    {kMgNoR2MultiGraftEnv, "1"},
+                    {kMgNoR2BusyChunkEnv, "1"},
+                    {kMgNoR2Tail128Env, "1"},
+                };
+                for (const auto& kv : r2_envs) {
+                    W12ScopedEnv e_busy(kMgR2BusyChunkEnv, "16");
+                    W12ScopedEnv e_rb(kv[0] != nullptr ? kv[0] : "STATOR_MG_R2_TEST_NOOP", kv[1]);
+                    EngineConfig bc  = engine_cfg(path, false, true);
+                    bc.max_model_len = 256;
+                    bc.prefill_chunk = 48;  // > busy_chunk=16 so busy_chunk throttling engages
+                    bc.max_num_seqs  = 4;
+                    bc.spec.mode              = SpecMode::DFlash;
+                    bc.spec.dflash_model_path = df_dir.string();
+                    bc.spec.max_draft_k       = 15;
+                    std::unique_ptr<MuseGlimmerEngine> be;
+                    CHECK_OK(open_engine(bc, &be));
+                    if (!be) continue;
+                    if (kv[0] == nullptr) {
+                        CHECK(be->server_info().busy_chunk == 16u);
+                    } else if (std::strcmp(kv[0], kMgNoR2BusyChunkEnv) == 0) {
+                        CHECK(be->server_info().busy_chunk == 48u);
+                    }
+                    CHECK_OK(be->start());
+                    const uint64_t                    steps_before = be->report().batch_tree_steps;
+                    std::vector<std::vector<int32_t>> outs;
+                    std::vector<RequestMetrics>       mets;
+                    std::vector<double>               fms, walls;
+                    CHECK(run_serve_batch(*be, mixed4, 32u, &outs, &mets, &fms, &walls));
+                    CHECK(be->report().batch_tree_steps > steps_before);
+                    bool exact = true;
+                    for (size_t i = 0; i < 4; ++i) {
+                        if (outs[i] != solo_ref[i]) {
+                            exact = false;
+                            std::fprintf(stderr, "R2 mixed BatchTree parity mismatch: env=%s stream=%zu\n",
+                                         kv[0] ? kv[0] : "default", i);
+                        }
+                    }
+                    CHECK(exact);
+                    be->stop();
+                }
+            }
         } else {
             CHECK(false);
         }

@@ -84,7 +84,10 @@
 #include "kernels/mg_dflash_tree_exact.hpp"
 #include "kernels/mg_kernels.hpp"
 #include "kernels/mg_prefill_mxf4.hpp"
+#include "kernels/mg_verify_mxf4.hpp"
+#include "mg_r1_helpers.hpp"
 #include "mg_tree_spec.hpp"
+#include "mg_w12_helpers.hpp"
 #include "mg_weights.hpp"
 
 #include <fcntl.h>
@@ -185,7 +188,32 @@ static_assert(kMgDfMaxTreeNodes == kn::kMgDfTreeMaxNodes && kMgDfMaxTreeNodes <=
 constexpr float kMgDfTreeMinBranchProb = 0.0f;
 static_assert(kn::kMgDfPackInts * 4u <= 256u, "selector pack fits the pinned output slot");
 
-uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1u) / a * a; }
+constexpr uint64_t align_up(uint64_t v, uint64_t a) noexcept { return (v + a - 1u) / a * a; }
+
+// Round 2 batched propose (c = 2..4, TP = 1): up to 4 slots x 16 rows = 64 rows in ONE weight sweep + ONE host sync.
+constexpr uint32_t kBatchMax = kMgDfMaxBatchSlots;
+struct alignas(128) BatchParamSlot {
+    kn::MgDfStepParamsDev sp;
+    uint8_t               pad[128u - sizeof(kn::MgDfStepParamsDev)];
+};
+static_assert(sizeof(BatchParamSlot) == 128u && alignof(BatchParamSlot) == 128u, "128 B aligned batch param slot");
+struct BatchProposeIn {
+    BatchParamSlot slots[kBatchMax];
+    int32_t        ids[kBatchMax * kMgDfMaxBlock];
+};
+static_assert(std::is_trivially_copyable_v<BatchProposeIn> &&
+                  sizeof(BatchProposeIn) == kBatchMax * 128u + kBatchMax * kMgDfMaxBlock * 4u,
+              "BatchProposeIn is a POD");
+constexpr uint64_t kBatchPackStride      = align_up(uint64_t(kn::kMgDfPackInts) * 4u, 64u);
+constexpr uint64_t kBatchTreePackStride  = align_up(sizeof(kn::MgDfTreePackDev), 64u);
+constexpr uint64_t kBatchPinInSlotBytes  = align_up(sizeof(BatchProposeIn), 128u);
+constexpr uint64_t kBatchPinInTotalBytes = kPinParamSlots * kBatchPinInSlotBytes;
+constexpr uint64_t kBatchPinOutPackOff   = 0u;
+constexpr uint64_t kBatchPinOutTopIdsOff = 256u;
+constexpr uint64_t kBatchPinOutTopValOff = kBatchPinOutTopIdsOff + kPinTopBytes;
+constexpr uint64_t kBatchPinOutTreeOff   = kBatchPinOutTopValOff + kPinTopBytes;
+constexpr uint64_t kBatchPinOutSlotBytes = align_up(kBatchPinOutTreeOff + kPinTreeBytes, 64u);
+constexpr uint64_t kBatchPinBytes        = kBatchPinInTotalBytes + kBatchMax * kBatchPinOutSlotBytes;
 
 // Per-instance GraphKey::flags id: a drafter must never replay a graph captured by another (destroyed) instance on the
 // same stream. 8 bits; once 256 instances were created further ones run eager.
@@ -694,6 +722,14 @@ struct MgDFlashDrafter::Impl {
     // Wave G13 (latched ONCE at load; rollbacks STATOR_NO_MG_G13_DF_T2_CFG=1 / STATOR_NO_MG_G13_DF_CONV1_QUANT=1).
     bool            df_g13_t2_cfg      = true;
     bool            df_g13_conv1_quant = false;
+    // Round 2 batched propose / ingest (latched ONCE at load; rollback STATOR_NO_MG_R2_BATCH_DRAFT=1).
+    bool            batch_propose_on   = false;  // TP = 1 && num_slots >= 2 && !STATOR_NO_MG_R2_BATCH_DRAFT
+    bool            batch_sweep_on     = false;  // single weight sweep over 2..4 slots (batch_mxf4_ok || batch_w4a16_ok)
+    bool            batch_mxf4_ok      = false;  // W4A4 verify_mxf4 batched 5-layer body
+    bool            batch_mxf4_head_ok = false;  // W4A4 verify_mxf4 batched lm_head
+    bool            batch_w4a16_ok     = false;  // W4A16 r16 batched 5-layer body fallback
+    uint32_t        batch_graph_caps   = 0;      // bounded graph captures (<= kMgBatchTreeMaxGraphCaptures)
+    uint8_t         batch_warmed_n[kBatchMax + 1u] = {};
     uint32_t        fc_col0 = 0;        // first taps column of this rank's fc K slice (0 unless shard_fc)
     uint32_t        ing_tile = 0;       // rows per batched ingest tile (0 while df_mxf4 is off)
     uint32_t        H = 0, Il = 0, Hql = 0, Hkvl = 0, QDl = 0, KVl = 0, G = 0, kp_n = 0, B = 0, T = 0, Hr = 0, V = 0;
@@ -741,6 +777,11 @@ struct MgDFlashDrafter::Impl {
     uint64_t   plane_bytes = 0, slot_bytes = 0;
     CudaBuffer pin;  // pinned: param ring | selector pack
     uint32_t   param_ring = 0;
+    // Round 2 batched propose workspace (allocated only when batch_propose_on / batch_sweep_on).
+    CudaBuffer bx, bnrm, bcr, bdr, bq, bk, bv, bqr, battn, bo, bg, bu, bhf, bhd;
+    CudaBuffer b_mxf4, b_logits, b_top_ids, b_top_vals, b_pack, b_tree_pack, b_params;
+    CudaBuffer pin_batch;
+    uint32_t   batch_param_ring = 0;
 
     // ---- per-slot state ----
     std::vector<mg_df_detail::SlotKv> slots;
@@ -1032,6 +1073,17 @@ struct MgDFlashDrafter::Impl {
         if (want_screen) {
             est += uint64_t(tgt.vocab_local) * (screen_S + 4u) + uint64_t(screen_S) * H * 2u + kn::kMgDfScreenBuildTempMax;
         }
+        batch_propose_on =
+            W == 1u && opt.num_slots >= 2u && !mg_df_detail::env_flag_disables(std::getenv(kMgNoR2BatchDraftEnv));
+        if (batch_propose_on) {
+            const uint64_t br  = uint64_t(kBatchMax) * B;
+            const uint64_t bhr = uint64_t(kBatchMax) * Hr;
+            est += br * (uint64_t(H) * 12u + uint64_t(kp_n) * 2u + uint64_t(QDl) * 6u + uint64_t(KVl) * 4u +
+                         uint64_t(Il) * 4u) +
+                   kn::mg_nvfp4_prefill_mxf4_scratch_bytes(uint32_t(br), std::max({H, QDl, Il}),
+                                                           kn::kMgMxf4MaxTerms) +
+                   (want_screen ? 0ull : bhr * uint64_t(tgt.vocab_local) * 4u) + (4ull << 20);
+        }
         MDF_TRY(OomGuard::check_budget(est, OomGuard::recommended_os_reserve_bytes(), "muse_glimmer dflash drafter"));
 
         // ---- weights ----
@@ -1146,6 +1198,7 @@ struct MgDFlashDrafter::Impl {
         if (mxf4_bytes != 0u) MDF_TRY(alloc(mxf4_bytes, &mxf4_scr));
         uint64_t top_need = fused_head ? kn::mg_df_lm_head_top16_scratch_bytes(Hr) : kn::mg_df_top16_scratch_bytes(Hr);
         if (df_mxf4_head) top_need = std::max(top_need, kn::mg_df_lm_head_top16_scratch_bytes(Hr));
+        if (batch_propose_on) top_need = std::max(top_need, kn::mg_df_top16_scratch_bytes(Hr));
         if (fused_head) {
             MDF_TRY(alloc(top_need, &top_scr));  // no [Hr, V_local] logits buffer
         } else {
@@ -1220,6 +1273,75 @@ struct MgDFlashDrafter::Impl {
         MDF_TRY(s.memset_async(params.view(0, sizeof(kn::MgDfStepParamsDev)), 0, sizeof(kn::MgDfStepParamsDev)));
         MDF_TRY(dev->alloc_pinned_mapped(kPinBytes, &pin));
         std::memset(pin.host_ptr, 0, kPinBytes);
+        if (batch_propose_on) {
+            MDF_TRY(dev->alloc_pinned_mapped(kBatchPinBytes, &pin_batch));
+            std::memset(pin_batch.host_ptr, 0, kBatchPinBytes);
+            const uint32_t br = kBatchMax * B;
+            bool mxf4_w_ok = df_mxf4_body && br <= kn::kMgVerifyMxf4MaxRows &&
+                             H >= kn::kMgMxf4KAlign && (H % kn::kMgMxf4KAlign) == 0u &&
+                             QDl >= kn::kMgMxf4KAlign && (QDl % kn::kMgMxf4KAlign) == 0u &&
+                             Il >= kn::kMgMxf4KAlign && (Il % kn::kMgMxf4KAlign) == 0u &&
+                             kn::mg_nvfp4_prefill_mxf4_device_ok();
+            for (const Layer& L : layers) {
+                for (const Lin* li : {&L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down}) {
+                    mxf4_w_ok = mxf4_w_ok && kn::mg_nvfp4_prefill_mxf4_eligible(li->w());
+                }
+                mxf4_w_ok = mxf4_w_ok && L.gate.n == L.up.n && L.gate.k == L.up.k;
+                if (df_kp_nvfp4) {
+                    mxf4_w_ok = mxf4_w_ok && kn::mg_nvfp4_prefill_mxf4_eligible(L.a_kpq.w()) &&
+                                kn::mg_nvfp4_prefill_mxf4_eligible(L.m_kpq.w());
+                }
+            }
+            bool w4a16_w_ok = !mxf4_w_ok && w4a16 && br <= kn::kMgW4fPassRows;
+            for (const Layer& L : layers) {
+                for (const Lin* li : {&L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down}) {
+                    w4a16_w_ok = w4a16_w_ok && kn::mg_nvfp4_w4a16_r16_mma_eligible(dptr<const uint16_t>(cr), li->w());
+                }
+                if (df_kp_nvfp4) {
+                    w4a16_w_ok = w4a16_w_ok &&
+                                 kn::mg_nvfp4_w4a16_r16_mma_eligible(dptr<const uint16_t>(nrm), L.a_kpq.w()) &&
+                                 kn::mg_nvfp4_w4a16_r16_mma_eligible(dptr<const uint16_t>(nrm), L.m_kpq.w());
+                }
+            }
+            batch_mxf4_ok      = mxf4_w_ok;
+            batch_w4a16_ok     = w4a16_w_ok;
+            batch_sweep_on     = batch_mxf4_ok || batch_w4a16_ok;
+            batch_mxf4_head_ok = batch_sweep_on && df_mxf4_head && !df_head_screen &&
+                                 kBatchMax * Hr <= kn::kMgVerifyMxf4MaxRows &&
+                                 kn::mg_nvfp4_prefill_mxf4_eligible(lm_weight());
+            if (batch_sweep_on) {
+                const uint64_t bru  = br;
+                const uint64_t bhru = uint64_t(kBatchMax) * Hr;
+                MDF_TRY(alloc(bru * hb, &bx));
+                MDF_TRY(alloc(bru * hb, &bnrm));
+                MDF_TRY(alloc(bru * hb, &bcr));
+                MDF_TRY(alloc(bru * kp_n * 2u, &bdr));
+                MDF_TRY(alloc(bru * QDl * 2u, &bq));
+                MDF_TRY(alloc(bru * KVl * 2u, &bk));
+                MDF_TRY(alloc(bru * KVl * 2u, &bv));
+                MDF_TRY(alloc(bru * QDl * 2u, &bqr));
+                MDF_TRY(alloc(bru * QDl * 2u, &battn));
+                MDF_TRY(alloc(bru * hb, &bo));
+                MDF_TRY(alloc(bru * Il * 2u, &bg));
+                if (!batch_mxf4_ok && !df_w4f) MDF_TRY(alloc(bru * Il * 2u, &bu));
+                MDF_TRY(alloc(bru * hb, &bhf));
+                MDF_TRY(alloc(bhru * hb, &bhd));
+                if (batch_mxf4_ok || batch_mxf4_head_ok) {
+                    MDF_TRY(alloc(kn::mg_nvfp4_prefill_mxf4_scratch_bytes(br, std::max({H, QDl, Il}),
+                                                                          kn::kMgMxf4MaxTerms),
+                                  &b_mxf4));
+                }
+                if (!df_head_screen) {
+                    MDF_TRY(alloc(bhru * tgt.vocab_local * 4u, &b_logits));
+                }
+                MDF_TRY(alloc(bhru * kMgDfTopK * 4u, &b_top_ids));
+                MDF_TRY(alloc(bhru * kMgDfTopK * 4u, &b_top_vals));
+                MDF_TRY(alloc(uint64_t(kBatchMax) * kBatchPackStride, &b_pack));
+                if (df_smart_tree) MDF_TRY(alloc(uint64_t(kBatchMax) * kBatchTreePackStride, &b_tree_pack));
+                MDF_TRY(alloc(sizeof(BatchProposeIn), &b_params));
+                MDF_TRY(s.memset_async(b_params.view(0, sizeof(BatchProposeIn)), 0, sizeof(BatchProposeIn)));
+            }
+        }
         MDF_TRY(s.synchronize());
         slots.assign(opt.num_slots, mg_df_detail::SlotKv{});
         warm.assign(opt.num_slots, 0u);
@@ -1774,6 +1896,350 @@ struct MgDFlashDrafter::Impl {
         mg_df_detail::ingest_commit(&slots[slot], pos0, n);
         return Status::Ok();
     }
+
+    // ---- Round 2 batched ingest across `count` distinct slots in ONE fc + 5 x k|v weight sweep ----------------------
+    Status ingest_batch_rows(CudaStream& stream, const MgDfIngestItem* items, uint32_t count, uint32_t tap0,
+                             uint32_t total_rows) {
+        const cudaStream_t s   = cs(stream);
+        const float        eps = cfg.rms_norm_eps;
+        const uint32_t     TH  = T * H;
+        if (total_rows <= kMgDfChunkRows) {
+            const uint16_t* const tx  = tgt.taps + uint64_t(tap0) * TH;
+            uint16_t* const       hcp = dptr<uint16_t>(hc);
+            MDF_TRY(fc_chunk(stream, tx, total_rows));
+            MDF_TRY(kn::mg_rmsnorm_exact(s, hcp, dptr<const uint16_t>(hidden_norm), hcp, total_rows, H, eps));
+            kn::MgDfMxf4Act ha{};
+            bool            w4a4 = df_mxf4_chunk && mq(s, hcp, total_rows, H, kMgDfIngestTerms, &ha).ok();
+            uint16_t* const kcp  = dptr<uint16_t>(kc);
+            uint16_t* const vcp  = dptr<uint16_t>(vc);
+            for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+                const Layer& L = layers[l];
+                if (w4a4) {
+                    const Status st = kn::mg_df_mxf4_qkv(s, ha, L.q.w(), nullptr, L.k.w(), kcp, L.v.w(), vcp);
+                    if (st.code != ErrorCode::Unsupported && !st.ok()) return st;
+                    w4a4 = st.ok();
+                    if (!w4a4) MDF_TRY(qkv(s, hcp, L, nullptr, kcp, vcp, total_rows));
+                } else {
+                    MDF_TRY(qkv(s, hcp, L, nullptr, kcp, vcp, total_rows));
+                }
+                uint32_t off = 0u;
+                for (uint32_t i = 0; i < count; ++i) {
+                    MDF_TRY(kn::mg_df_qk_norm_rope_ring_exact(
+                        s, nullptr, kcp + uint64_t(off) * KVl, vcp + uint64_t(off) * KVl, nullptr,
+                        dptr<const uint16_t>(L.k_norm), dptr<const float>(inv_freq), nullptr, k_ring(items[i].slot, l),
+                        v_ring(items[i].slot, l), items[i].n, 0u, 0u, Hkvl, kMgDfRingCap, eps, nullptr,
+                        static_cast<int32_t>(items[i].pos0)));
+                    off += items[i].n;
+                }
+            }
+        } else if (df_mxf4 && total_rows <= ing_tile) {
+            const uint16_t* const tx    = tgt.taps + uint64_t(tap0) * TH + fc_col0;
+            void* const           scr   = dptr<void>(ing_scr);
+            const uint64_t        scr_b = ing_scr.size;
+            const DType           fdt   = shard_fc ? odt : DType::BF16;
+            kn::MgMxf4Rows        a{};
+            MDF_TRY(kn::mg_nvfp4_prefill_mxf4_quant_rows(s, tx, total_rows, fc.k, kMgDfIngestTerms, scr, scr_b, &a, TH));
+            MDF_TRY(kn::mg_nvfp4_prefill_mxf4_gemm(s, a, fc.w(), dptr<void>(ing_x), fdt));
+            if (shard_fc) MDF_TRY(allreduce_buf(stream, ing_x, total_rows, fdt));
+            kn::MgMxf4Rows hq{};
+            MDF_TRY(kn::mg_rmsnorm_mxf4_quant_rows(s, dptr<const void>(ing_x), fdt, dptr<const uint16_t>(hidden_norm),
+                                                   eps, /*centered=*/false, total_rows, H, kMgDfIngestTerms, scr, scr_b,
+                                                   &hq));
+            uint16_t* const kcp = dptr<uint16_t>(kc);
+            uint16_t* const vcp = dptr<uint16_t>(vc);
+            for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+                const Layer& L = layers[l];
+                MDF_TRY(kn::mg_nvfp4_prefill_mxf4_gemm(s, hq, L.k.w(), kcp, DType::BF16));
+                MDF_TRY(kn::mg_nvfp4_prefill_mxf4_gemm(s, hq, L.v.w(), vcp, DType::BF16));
+                uint32_t off = 0u;
+                for (uint32_t i = 0; i < count; ++i) {
+                    MDF_TRY(kn::mg_df_qk_norm_rope_ring_exact(
+                        s, nullptr, kcp + uint64_t(off) * KVl, vcp + uint64_t(off) * KVl, nullptr,
+                        dptr<const uint16_t>(L.k_norm), dptr<const float>(inv_freq), nullptr, k_ring(items[i].slot, l),
+                        v_ring(items[i].slot, l), items[i].n, 0u, 0u, Hkvl, kMgDfRingCap, eps, nullptr,
+                        static_cast<int32_t>(items[i].pos0)));
+                    off += items[i].n;
+                }
+            }
+        } else {
+            for (uint32_t i = 0; i < count; ++i) {
+                MDF_TRY(ingest_rows(stream, items[i].slot, items[i].pos0, items[i].n, items[i].tap_row0));
+            }
+            return Status::Ok();
+        }
+        for (uint32_t i = 0; i < count; ++i) mg_df_detail::ingest_commit(&slots[items[i].slot], items[i].pos0, items[i].n);
+        return Status::Ok();
+    }
+
+    // ---- Round 2 batched propose helpers (TP = 1, n in [2, 4] slots, R = n * B <= 64) -------------------------------
+    const kn::MgDfStepParamsDev* d_bparams(uint32_t bi) const noexcept {
+        return dptr<const kn::MgDfStepParamsDev>(b_params, uint64_t(bi) * sizeof(BatchParamSlot));
+    }
+    int32_t* b_top_ids_ptr(uint32_t bi) const noexcept {
+        return dptr<int32_t>(b_top_ids, uint64_t(bi) * Hr * kMgDfTopK * 4u);
+    }
+    float* b_top_vals_ptr(uint32_t bi) const noexcept {
+        return dptr<float>(b_top_vals, uint64_t(bi) * Hr * kMgDfTopK * 4u);
+    }
+    int32_t* b_pack_ptr(uint32_t bi) const noexcept { return dptr<int32_t>(b_pack, uint64_t(bi) * kBatchPackStride); }
+    kn::MgDfTreePackDev* b_tree_pack_ptr(uint32_t bi) const noexcept {
+        return dptr<kn::MgDfTreePackDev>(b_tree_pack, uint64_t(bi) * kBatchTreePackStride);
+    }
+
+    Status upload_batch_params(CudaStream& s, const BatchProposeIn& bp) {
+        uint8_t* const p =
+            static_cast<uint8_t*>(pin_batch.host_ptr) + uint64_t(batch_param_ring++ % kPinParamSlots) * kBatchPinInSlotBytes;
+        std::memcpy(p, &bp, sizeof(bp));
+        return s.copy_h2d_async(b_params.view(0, sizeof(bp)), p, sizeof(bp));
+    }
+
+    Status batch_quant(cudaStream_t s, const uint16_t* xin, uint32_t rows, uint32_t k, uint32_t terms,
+                       kn::MgMxf4Rows* out) {
+        const uint32_t rz = (rows + 63u) & ~63u;
+        return kn::mg_nvfp4_prefill_mxf4_quant_rows(s, xin, rows, k, terms, dptr<void>(b_mxf4), b_mxf4.size, out, 0u, rz);
+    }
+
+    Status batch_lin(cudaStream_t s, const uint16_t* xin, const kn::MgNvfp4Weight& w, void* out, DType dt, uint32_t rows) {
+        if (batch_mxf4_ok) {
+            kn::MgMxf4Rows a{};
+            MDF_TRY(batch_quant(s, xin, rows, w.k, df_mxf4_terms, &a));
+            return kn::mg_verify_mxf4_linear(s, a, w, out, dt);
+        }
+        return kn::mg_nvfp4_w4a16_r16_mma(s, xin, w, out, dt, rows);
+    }
+
+    // ONE batched 5-layer + lm_head weight sweep for `n` in [2, 4] distinct slots (sorted ascending in slot_ids).
+    Status body_batch(CudaStream& stream, const uint32_t* slot_ids, uint32_t n) {
+        const cudaStream_t s   = cs(stream);
+        const float        eps = cfg.rms_norm_eps;
+        const uint32_t     R   = n * B;
+        const uint32_t     nHr = n * Hr;
+        uint16_t* const    xp  = dptr<uint16_t>(bx);
+        uint16_t* const    np  = dptr<uint16_t>(bnrm);
+        uint16_t* const    cp  = dptr<uint16_t>(bcr);
+        uint16_t* const    dk  = dptr<uint16_t>(bdr);
+        uint16_t* const    qp  = dptr<uint16_t>(bq);
+        uint16_t* const    kp  = dptr<uint16_t>(bk);
+        uint16_t* const    vp  = dptr<uint16_t>(bv);
+        uint16_t* const    qrp = dptr<uint16_t>(bqr);
+        uint16_t* const    ap  = dptr<uint16_t>(battn);
+        uint16_t* const    op  = dptr<uint16_t>(bo);
+        uint16_t* const    gp  = dptr<uint16_t>(bg);
+        uint16_t* const    hp_ = dptr<uint16_t>(bhf);
+        uint16_t* const    hdp = dptr<uint16_t>(bhd);
+
+        kn::MgNvfp4Weight emb{};
+        emb.w            = tgt.embed_w;
+        emb.s_block      = tgt.embed_s;
+        emb.scalar_scale = tgt.embed_scale2;
+        emb.n            = V;
+        emb.k            = H;
+        const int32_t* ids = dptr<const int32_t>(b_params, offsetof(BatchProposeIn, ids));
+        MDF_TRY(kn::mg_embed_nvfp4_exact(s, ids, emb, xp, R, 0, /*apply_embed_norm=*/false, eps));
+        MDF_TRY(kn::mg_rmsnorm_exact(s, xp, dptr<const uint16_t>(layers[0].ln1), np, R, H, eps));
+
+        for (uint32_t l = 0; l < cfg.num_layers; ++l) {
+            const Layer& L    = layers[l];
+            const bool   last = l + 1u == cfg.num_layers;
+            // ---- attention kp + per-slot side-0 conv ----
+            if (df_kp_nvfp4) {
+                MDF_TRY(batch_lin(s, np, L.a_kpq.w(), dk, DType::BF16, R));
+                for (uint32_t i = 0; i < n; ++i) {
+                    MDF_TRY(kn::mg_df_dyn_conv_exact(s, np + uint64_t(i) * B * H, DType::BF16,
+                                                     dk + uint64_t(i) * B * kp_n, dptr<const uint16_t>(L.a_base),
+                                                     cp + uint64_t(i) * B * H, nullptr, B, H, cfg.conv_kernel_size,
+                                                     cfg.conv_group_size, 0u));
+                }
+            } else {
+                for (uint32_t i = 0; i < n; ++i) {
+                    MDF_TRY(kp_conv0(s, np + uint64_t(i) * B * H, L.a_kp, L.a_base, dk + uint64_t(i) * B * kp_n,
+                                     cp + uint64_t(i) * B * H, B));
+                }
+            }
+            // ---- batched Q | K | V (1 weight sweep across all n slots) ----
+            if (batch_mxf4_ok) {
+                kn::MgMxf4Rows aq{};
+                MDF_TRY(batch_quant(s, cp, R, H, df_mxf4_terms, &aq));
+                MDF_TRY(kn::mg_verify_mxf4_linear(s, aq, L.q.w(), qp, DType::BF16));
+                MDF_TRY(kn::mg_verify_mxf4_linear(s, aq, L.k.w(), kp, DType::BF16));
+                MDF_TRY(kn::mg_verify_mxf4_linear(s, aq, L.v.w(), vp, DType::BF16));
+            } else {
+                MDF_TRY(kn::mg_nvfp4_w4a16_r16_mma(s, cp, L.q.w(), qp, DType::BF16, R));
+                MDF_TRY(kn::mg_nvfp4_w4a16_r16_mma(s, cp, L.k.w(), kp, DType::BF16, R));
+                MDF_TRY(kn::mg_nvfp4_w4a16_r16_mma(s, cp, L.v.w(), vp, DType::BF16, R));
+            }
+            // ---- per-slot QK norm + RoPE + KV ring + block attention ----
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint32_t sl = slot_ids[i];
+                MDF_TRY(kn::mg_df_qk_norm_rope_ring_exact(
+                    s, qp + uint64_t(i) * B * QDl, kp + uint64_t(i) * B * KVl, vp + uint64_t(i) * B * KVl,
+                    dptr<const uint16_t>(L.q_norm), dptr<const uint16_t>(L.k_norm), dptr<const float>(inv_freq),
+                    qrp + uint64_t(i) * B * QDl, k_ring(sl, l), v_ring(sl, l), B, 0u, Hql, Hkvl, kMgDfRingCap, eps,
+                    d_bparams(i), 0));
+                MDF_TRY(kn::mg_df_block_attn_exact(s, qrp + uint64_t(i) * B * QDl, k_ring(sl, l), v_ring(sl, l),
+                                                   ap + uint64_t(i) * B * QDl, dptr<float>(partial), partial.size, B, Hql,
+                                                   Hkvl, kMgDfRingCap, cfg.sliding_window, cfg.is_causal, d_bparams(i), 0,
+                                                   sm_scale));
+            }
+            // ---- batched o_proj + per-slot side-1 conv + ln2 ----
+            MDF_TRY(batch_lin(s, ap, L.o.w(), op, DType::BF16, R));
+            for (uint32_t i = 0; i < n; ++i) {
+                MDF_TRY(conv1_norm(s, op + uint64_t(i) * B * H, dk + uint64_t(i) * B * kp_n, L.a_base,
+                                   xp + uint64_t(i) * B * H, dptr<const uint16_t>(L.ln2), np + uint64_t(i) * B * H, B));
+            }
+            // ---- MLP kp + per-slot side-0 conv ----
+            if (df_kp_nvfp4) {
+                MDF_TRY(batch_lin(s, np, L.m_kpq.w(), dk, DType::BF16, R));
+                for (uint32_t i = 0; i < n; ++i) {
+                    MDF_TRY(kn::mg_df_dyn_conv_exact(s, np + uint64_t(i) * B * H, DType::BF16,
+                                                     dk + uint64_t(i) * B * kp_n, dptr<const uint16_t>(L.m_base),
+                                                     cp + uint64_t(i) * B * H, nullptr, B, H, cfg.conv_kernel_size,
+                                                     cfg.conv_group_size, 0u));
+                }
+            } else {
+                for (uint32_t i = 0; i < n; ++i) {
+                    MDF_TRY(kp_conv0(s, np + uint64_t(i) * B * H, L.m_kp, L.m_base, dk + uint64_t(i) * B * kp_n,
+                                     cp + uint64_t(i) * B * H, B));
+                }
+            }
+            // ---- batched MLP gate + up + SwiGLU ----
+            if (batch_mxf4_ok) {
+                kn::MgMxf4Rows ag{};
+                MDF_TRY(batch_quant(s, cp, R, H, df_mxf4_terms, &ag));
+                MDF_TRY(kn::mg_verify_mxf4_gate_up_swiglu(s, ag, L.gate.w(), L.up.w(), gp));
+            } else if (df_w4f) {
+                MDF_TRY(kn::mg_nvfp4_gate_up_swiglu_w4a16_mma(s, cp, L.gate.w(), L.up.w(), gp, R));
+            } else {
+                uint16_t* const up = dptr<uint16_t>(bu);
+                MDF_TRY(kn::mg_nvfp4_w4a16_r16_mma(s, cp, L.gate.w(), gp, DType::BF16, R));
+                MDF_TRY(kn::mg_nvfp4_w4a16_r16_mma(s, cp, L.up.w(), up, DType::BF16, R));
+                MDF_TRY(kn::mg_swiglu_exact(s, gp, up, gp, R, Il));
+            }
+            // ---- batched MLP down + per-slot side-1 conv + next/final norm ----
+            MDF_TRY(batch_lin(s, gp, L.down.w(), op, DType::BF16, R));
+            const uint16_t* const next_w = last ? dptr<const uint16_t>(final_norm) : dptr<const uint16_t>(layers[l + 1u].ln1);
+            uint16_t* const       nout   = last ? hp_ : np;
+            for (uint32_t i = 0; i < n; ++i) {
+                MDF_TRY(conv1_norm(s, op + uint64_t(i) * B * H, dk + uint64_t(i) * B * kp_n, L.m_base,
+                                   xp + uint64_t(i) * B * H, next_w, nout + uint64_t(i) * B * H, B));
+            }
+        }
+
+        // ---- head: pack draft rows [1..B-1] of each slot contiguously -> ONE lm_head sweep -> per-slot top-16 + selector ----
+        const uint64_t slice_b = uint64_t(Hr) * H * 2u;
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint64_t src_off = (uint64_t(i) * B + 1u) * H * 2u;
+            const uint64_t dst_off = uint64_t(i) * slice_b;
+            MDF_TRY(stream.copy_d2d_async(bhd.view(dst_off, slice_b), bhf.view(src_off, slice_b), slice_b));
+        }
+        const kn::MgNvfp4Weight lm  = lm_weight();
+        const int32_t           off = static_cast<int32_t>(tgt.vocab_lo);
+        bool                    lm_batched = false;
+        if (batch_mxf4_head_ok && b_logits.valid()) {
+            kn::MgMxf4Rows ah{};
+            MDF_TRY(batch_quant(s, hdp, nHr, H, df_mxf4_head_terms, &ah));
+            MDF_TRY(kn::mg_verify_mxf4_linear(s, ah, lm, dptr<void>(b_logits), DType::F32));
+            lm_batched = true;
+        } else if (!df_head_screen && w4a16 && b_logits.valid() && kn::mg_nvfp4_w4a16_r16_mma_eligible(hdp, lm)) {
+            MDF_TRY(kn::mg_nvfp4_w4a16_r16_mma(s, hdp, lm, dptr<void>(b_logits), DType::F32, nHr));
+            lm_batched = true;
+        }
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint16_t* hdi  = hdp + uint64_t(i) * Hr * H;
+            int32_t*        tids = b_top_ids_ptr(i);
+            float*          tval = b_top_vals_ptr(i);
+            if (lm_batched) {
+                const float* lgi = dptr<const float>(b_logits, uint64_t(i) * Hr * tgt.vocab_local * 4u);
+                MDF_TRY(kn::mg_df_top16_exact(s, lgi, Hr, tgt.vocab_local, 0u, off, dptr<void>(top_scr), top_scr.size,
+                                              tids, tval));
+            } else if (df_head_screen) {
+                MDF_TRY(kn::mg_df_head_screen_top16(s, hdi, head_screen, lm, Hr, off, screen_M, dptr<void>(screen_scr),
+                                                    screen_scr.size, tids, tval));
+            } else if (fused_head) {
+                MDF_TRY(kn::mg_df_lm_head_top16_mma(s, hdi, lm, Hr, off, dptr<void>(top_scr), top_scr.size, tids, tval));
+            } else {
+                MDF_TRY(lin(s, hdi, lm, dptr<void>(logits), DType::F32, Hr));
+                MDF_TRY(kn::mg_df_top16_exact(s, dptr<const float>(logits), Hr, tgt.vocab_local, 0u, off,
+                                              dptr<void>(top_scr), top_scr.size, tids, tval));
+            }
+            MDF_TRY(proj(s, hdi, sel_proj, dptr<void>(hp), DType::F32, Hr, cfg.selector_rank));
+            MDF_TRY(kn::mg_df_candidate_selector_exact(s, dptr<const float>(hp), dptr<const uint16_t>(pred_cb),
+                                                       dptr<const uint16_t>(succ_cb), tids, tval, 0, Hr, V,
+                                                       cfg.selector_rank, tgt.output_multiplier, tgt.final_logit_softcap,
+                                                       b_pack_ptr(i), d_bparams(i)));
+            if (df_smart_tree) {
+                MDF_TRY(kn::mg_df_tree_selector_exact(s, dptr<const float>(hp), dptr<const uint16_t>(pred_cb),
+                                                      dptr<const uint16_t>(succ_cb), tids, tval, 0, Hr, df_tree_nodes, V,
+                                                      cfg.selector_rank, tgt.output_multiplier, tgt.final_logit_softcap,
+                                                      kMgDfTreeMinBranchProb, b_tree_pack_ptr(i), d_bparams(i)));
+            }
+        }
+        return Status::Ok();
+    }
+
+    // Shared host decode of one synchronized pinned output slot (used by both propose() and propose_batch()).
+    void decode_proposal_host(const uint8_t* pack_bytes, const uint8_t* top_ids_bytes, const uint8_t* top_vals_bytes,
+                              const uint8_t* tree_bytes, int32_t anchor_tok, uint32_t k_req,
+                              MgDFlashProposal* out) const noexcept {
+        int32_t words[kn::kMgDfPackInts];
+        std::memcpy(words, pack_bytes, sizeof(words));
+        const uint32_t nk = words[0] < 0 ? 0u : std::min<uint32_t>(uint32_t(words[0]), k_req);
+        uint32_t       kk = 0;
+        for (; kk < nk; ++kk) {
+            const int32_t id = words[1u + kk];
+            if (id < 0 || uint32_t(id) >= V) break;
+            float pr = 0.0f;
+            std::memcpy(&pr, &words[1u + kn::kMgDfTopK + kk], 4u);
+            out->ids[kk]   = id;
+            out->probs[kk] = pr;
+        }
+        out->k           = kk;
+        out->from_suffix = false;
+        if (df_smart_tree && tree_bytes != nullptr) {
+            kn::MgDfTreePackDev pk{};
+            std::memcpy(&pk, tree_bytes, sizeof(pk));
+            tree_from_pack(pk, anchor_tok, out);
+        }
+        static_assert(kPinTopBytes == uint64_t(kMgDfMaxK) * kMgDfTopK * sizeof(int32_t), "pinned top-16 slot");
+        const float mult = tgt.output_multiplier, capv = tgt.final_logit_softcap;
+        for (uint32_t i = 0; i < kk && i < Hr; ++i) {
+            int32_t tid[kMgDfTopK];
+            float   tval[kMgDfTopK];
+            std::memcpy(tid, top_ids_bytes + uint64_t(i) * kMgDfTopK * 4u, sizeof(tid));
+            std::memcpy(tval, top_vals_bytes + uint64_t(i) * kMgDfTopK * 4u, sizeof(tval));
+            float zv[kMgDfTopK] = {};
+            float zmax          = -INFINITY;
+            for (uint32_t j = 0; j < kMgDfTopK; ++j) {
+                const float x = tval[j] * mult;
+                zv[j]         = capv > 0.0f ? capv * std::tanh(x / capv) : x;
+                if (tid[j] >= 0 && uint32_t(tid[j]) < V && std::isfinite(zv[j]) && zv[j] > zmax) zmax = zv[j];
+            }
+            int32_t alt  = -1;
+            int32_t alt2 = -1;
+            int32_t alt3 = -1;
+            float   za   = 0.0f;
+            float   zsum = 0.0f;
+            for (uint32_t j = 0; j < kMgDfTopK; ++j) {
+                if (tid[j] < 0 || uint32_t(tid[j]) >= V || !std::isfinite(zv[j])) continue;
+                zsum += std::exp(zv[j] - zmax);
+                const int32_t c = tid[j];
+                if (c == out->ids[i]) continue;
+                if (alt < 0) {
+                    alt = c;
+                    za  = zv[j];
+                } else if (alt2 < 0 && c != alt) {
+                    alt2 = c;
+                } else if (alt3 < 0 && alt2 >= 0 && c != alt && c != alt2) {
+                    alt3 = c;
+                }
+            }
+            out->alt2_ids[i] = alt2;
+            out->alt3_ids[i] = alt3;
+            if (alt < 0) continue;
+            out->alt_ids[i]   = alt;
+            out->alt_probs[i] = zsum > 0.0f ? std::exp(za - zmax) / zsum : 0.0f;
+        }
+    }
 };
 
 // =====================================================================================================================
@@ -1811,6 +2277,7 @@ bool     MgDFlashDrafter::mxf4_head_enabled() const noexcept { return impl_->df_
 bool     MgDFlashDrafter::kp_nvfp4_enabled() const noexcept { return impl_->df_kp_nvfp4; }
 uint32_t MgDFlashDrafter::mxf4_terms() const noexcept { return impl_->df_mxf4_terms; }
 uint32_t MgDFlashDrafter::suffix_max_k() const noexcept { return impl_->suffix_max_k; }
+bool     MgDFlashDrafter::batch_draft_enabled() const noexcept { return impl_->batch_propose_on; }
 uint64_t MgDFlashDrafter::graph_captures() const noexcept { return impl_->captures; }
 uint64_t MgDFlashDrafter::graph_launches() const noexcept { return impl_->launches; }
 
@@ -1839,6 +2306,39 @@ Status MgDFlashDrafter::ingest(CudaStream& stream, uint32_t slot, uint32_t pos0,
     if (!mg_df_detail::ingest_ok(m.slots[slot], pos0, n, m.cfg.sliding_window))
         return bad("ingest: pos0 > kv_len (hole), position overflow, or ring lost rows below pos0 (re-ingest from 0)");
     return m.ingest_rows(stream, slot, pos0, n, tap_row0);
+}
+
+Status MgDFlashDrafter::ingest_batch(CudaStream& stream, const MgDfIngestItem* items, uint32_t count) {
+    Impl& m = *impl_;
+    if (count == 0u) return Status::Ok();
+    if (items == nullptr) return bad("ingest_batch: null items");
+    if (count == 1u) return ingest(stream, items[0].slot, items[0].pos0, items[0].n, items[0].tap_row0);
+    if (count > 16u) return bad("ingest_batch: count > 16");
+    const uint32_t tap0       = items[0].tap_row0;
+    uint32_t       total_rows = 0u;
+    bool           all_direct = true;
+    for (uint32_t i = 0; i < count; ++i) {
+        const MgDfIngestItem& it = items[i];
+        if (it.slot >= m.slots.size()) return bad("ingest_batch: slot out of range");
+        if (it.n == 0u) return bad("ingest_batch: zero-row item");
+        for (uint32_t j = 0; j < i; ++j) {
+            if (items[j].slot == it.slot) return bad("ingest_batch: duplicate slot");
+        }
+        if (it.tap_row0 != tap0 + total_rows) return bad("ingest_batch: non-contiguous tap_row0");
+        if (!mg_df_detail::ingest_ok(m.slots[it.slot], it.pos0, it.n, m.cfg.sliding_window)) {
+            return bad("ingest_batch: pos0 > kv_len, overflow, or window lost");
+        }
+        if (mg_df_detail::ingest_first_row(it.pos0, it.n) != 0u) all_direct = false;
+        total_rows += it.n;
+    }
+    if (uint64_t(tap0) + total_rows > m.tgt.taps_rows) return bad("ingest_batch: tap rows beyond target tap buffer");
+    if (!all_direct) {
+        for (uint32_t i = 0; i < count; ++i) {
+            MDF_TRY(m.ingest_rows(stream, items[i].slot, items[i].pos0, items[i].n, items[i].tap_row0));
+        }
+        return Status::Ok();
+    }
+    return m.ingest_batch_rows(stream, items, count, tap0, total_rows);
 }
 
 Status MgDFlashDrafter::ingest_append(CudaStream& stream, uint32_t slot, uint32_t pos0, uint32_t n, uint32_t tap_row0) {
@@ -1925,75 +2425,185 @@ Status MgDFlashDrafter::propose(CudaStream& stream, uint32_t slot, int32_t ancho
     }
     MDF_TRY(stream.synchronize());
     mg_df_detail::propose_commit(&st, anchor_pos, m.B);
+    m.decode_proposal_host(host, pin_base + kPinTopIdsOff, pin_base + kPinTopValsOff,
+                           m.df_smart_tree ? (pin_base + kPinTreeOff) : nullptr, anchor_tok, k_req, out);
+    return Status::Ok();
+}
 
-    int32_t words[kn::kMgDfPackInts];
-    std::memcpy(words, host, sizeof(words));
-    const uint32_t nk = words[0] < 0 ? 0u : std::min<uint32_t>(uint32_t(words[0]), k_req);
-    uint32_t       kk = 0;
-    for (; kk < nk; ++kk) {
-        const int32_t id = words[1u + kk];
-        if (id < 0 || uint32_t(id) >= m.V) break;  // defensive: never propose an out-of-vocab id
-        float pr = 0.0f;
-        std::memcpy(&pr, &words[1u + kn::kMgDfTopK + kk], 4u);
-        out->ids[kk]   = id;
-        out->probs[kk] = pr;
+Status MgDFlashDrafter::propose_batch(CudaStream& stream, const MgDfProposeReq* reqs, uint32_t count,
+                                      MgDFlashProposal* outs) {
+    Impl& m = *impl_;
+    if (count == 0u) return Status::Ok();
+    if (reqs == nullptr || outs == nullptr) return bad("propose_batch: null argument");
+    if (count > kBatchMax) return bad("propose_batch: count exceeds kMgDfMaxBatchSlots");
+    for (uint32_t i = 0; i < count; ++i) outs[i] = MgDFlashProposal{};
+    if (count == 1u) {
+        return propose(stream, reqs[0].slot, reqs[0].anchor_tok, reqs[0].anchor_pos, reqs[0].k_req, &outs[0], true);
     }
-    out->k           = kk;
-    out->from_suffix = false;
-    // Best-first general tree (validated, pruned to depth <= k): the engine's smart-tree verify shape.
-    if (m.df_smart_tree) {
-        kn::MgDfTreePackDev pk{};
-        std::memcpy(&pk, pin_base + kPinTreeOff, sizeof(pk));
-        m.tree_from_pack(pk, anchor_tok, out);
-    }
-    // alt_ids[i] = first top-16 entry of row i != ids[i] (lists are descending, missing slots -1); alt_probs[i] = its
-    // share of the row's softcapped top-16 softmax (output_multiplier + final_logit_softcap, as the selector).
-    // Wave E-C comb64: alt2_ids[i] / alt3_ids[i] = the next valid entries distinct from ids[i], alt_ids[i] (and
-    // alt2_ids[i]) — read from the same pinned lists (zero extra D2H / GPU work).
-    static_assert(kPinTopBytes == uint64_t(kMgDfMaxK) * kMgDfTopK * sizeof(int32_t), "pinned top-16 slot");
-    // Wave G10c: F32 (std::tanh / std::exp float overloads) instead of F64 — this loop sits on the GPU-idle critical
-    // path between the drafter's selector and the target's tree-verify embed (up to 15 x 16 tanh + exp per step).
-    // alt_probs ranks / thresholds alternates in adaptive32 (default ON since Wave G10; rank-local in comb64), so the
-    // ~1e-7 relative change never touches target T = 0 parity. Same zmax / isfinite / zsum structure as before; the only
-    // semantic difference is that with final_logit_softcap == 0 a |tval x mult| > FLT_MAX now overflows to inf and is
-    // dropped from the softmax like any other non-finite logit.
-    const float mult = m.tgt.output_multiplier, capv = m.tgt.final_logit_softcap;
-    for (uint32_t i = 0; i < kk && i < m.Hr; ++i) {
-        int32_t tid[kMgDfTopK];
-        float   tval[kMgDfTopK];
-        std::memcpy(tid, pin_base + kPinTopIdsOff + uint64_t(i) * kMgDfTopK * 4u, sizeof(tid));
-        std::memcpy(tval, pin_base + kPinTopValsOff + uint64_t(i) * kMgDfTopK * 4u, sizeof(tval));
-        float zv[kMgDfTopK] = {};
-        float zmax          = -INFINITY;
-        for (uint32_t j = 0; j < kMgDfTopK; ++j) {
-            const float x = tval[j] * mult;
-            zv[j]         = capv > 0.0f ? capv * std::tanh(x / capv) : x;
-            if (tid[j] >= 0 && uint32_t(tid[j]) < m.V && std::isfinite(zv[j]) && zv[j] > zmax) zmax = zv[j];
+    if (!m.batch_propose_on || !m.pin_batch.valid()) {
+        for (uint32_t i = 0; i < count; ++i) {
+            MDF_TRY(propose(stream, reqs[i].slot, reqs[i].anchor_tok, reqs[i].anchor_pos, reqs[i].k_req, &outs[i], true));
         }
-        int32_t alt  = -1;
-        int32_t alt2 = -1;
-        int32_t alt3 = -1;
-        float   za   = 0.0f;
-        float   zsum = 0.0f;
-        for (uint32_t j = 0; j < kMgDfTopK; ++j) {
-            if (tid[j] < 0 || uint32_t(tid[j]) >= m.V || !std::isfinite(zv[j])) continue;
-            zsum += std::exp(zv[j] - zmax);
-            const int32_t c = tid[j];
-            if (c == out->ids[i]) continue;
-            if (alt < 0) {
-                alt = c;
-                za  = zv[j];
-            } else if (alt2 < 0 && c != alt) {
-                alt2 = c;
-            } else if (alt3 < 0 && alt2 >= 0 && c != alt && c != alt2) {
-                alt3 = c;
+        return Status::Ok();
+    }
+
+    // Validate all requests before enqueueing anything (reject duplicate slots so KV rings never alias).
+    for (uint32_t i = 0; i < count; ++i) {
+        const MgDfProposeReq& r = reqs[i];
+        if (r.slot >= m.slots.size()) return bad("propose_batch: slot out of range");
+        if (r.k_req == 0u || r.k_req > m.Hr) return bad("propose_batch: k_req must be in 1..block_size - 1");
+        if (r.anchor_tok < 0 || uint32_t(r.anchor_tok) >= m.V) return bad("propose_batch: anchor token out of vocab");
+        if (uint64_t(r.anchor_pos) + m.B > 0x7fffffffULL) return bad("propose_batch: anchor_pos out of range");
+        if (!mg_df_detail::propose_ok(m.slots[r.slot], r.anchor_pos, m.cfg.sliding_window)) {
+            return bad("propose_batch: draft KV does not cover the window before anchor_pos");
+        }
+        for (uint32_t j = 0; j < i; ++j) {
+            if (reqs[j].slot == r.slot) return bad("propose_batch: duplicate slot");
+        }
+    }
+
+    const uint64_t pack_bytes = uint64_t(kn::kMgDfPackInts) * 4u;
+    const uint64_t top_bytes  = uint64_t(m.Hr) * kMgDfTopK * 4u;
+    uint8_t* const out_base   = static_cast<uint8_t*>(m.pin_batch.host_ptr) + kBatchPinInTotalBytes;
+
+    if (m.batch_sweep_on) {
+        // Canonical order: ascending slot id so (slot_mask, count) uniquely identifies every baked KV ring pointer.
+        uint32_t order[kBatchMax]    = {0u, 1u, 2u, 3u};
+        uint32_t slot_ids[kBatchMax] = {};
+        std::sort(order, order + count, [&](uint32_t a, uint32_t b) { return reqs[a].slot < reqs[b].slot; });
+        BatchProposeIn bp{};
+        uint16_t       slot_mask   = 0u;
+        bool           all_under16 = true;
+        for (uint32_t bi = 0; bi < count; ++bi) {
+            const MgDfProposeReq& r = reqs[order[bi]];
+            slot_ids[bi]            = r.slot;
+            if (r.slot < 16u) {
+                slot_mask = static_cast<uint16_t>(slot_mask | (uint16_t{1u} << r.slot));
+            } else {
+                all_under16 = false;
+            }
+            kn::MgDfStepParamsDev& sp = bp.slots[bi].sp;
+            sp.anchor_pos             = static_cast<int32_t>(r.anchor_pos);
+            sp.rows                   = static_cast<int32_t>(m.B);
+            sp.ids[0]                 = r.anchor_tok;
+            bp.ids[bi * m.B]          = r.anchor_tok;
+            for (uint32_t k = 1u; k < kn::kMgDfMaxBlock; ++k) sp.ids[k] = m.cfg.mask_token_id;
+            for (uint32_t k = 1u; k < m.B; ++k) bp.ids[bi * m.B + k] = m.cfg.mask_token_id;
+        }
+        MDF_TRY(m.upload_batch_params(stream, bp));
+
+        bool ran = false;
+        if (m.graphs && all_under16 && slot_mask != 0u) {
+            GraphKey key{};
+            key.step_kind    = static_cast<uint8_t>(kMgDfStepBodyBatch);
+            key.rows         = static_cast<uint16_t>(count);
+            key.batch_bucket = slot_mask;
+            key.spec_mode    = static_cast<uint8_t>(SpecMode::DFlash);
+            key.flags        = static_cast<uint8_t>(m.inst & 0xffu);
+            if (stream.has_graph(key)) {
+                MDF_TRY(stream.launch_graph(key));
+                ++m.launches;
+                ran = true;
+            } else if (m.batch_warmed_n[count] != 0u && m.batch_graph_caps < kMgBatchTreeMaxGraphCaptures) {
+                std::array<uint32_t, kBatchMax> cap_slots{};
+                for (uint32_t bi = 0; bi < count; ++bi) cap_slots[bi] = slot_ids[bi];
+                const Status cs = stream.capture_and_launch(
+                    key, [&m, &stream, cap_slots, count]() { return m.body_batch(stream, cap_slots.data(), count); });
+                if (cs.ok()) {
+                    ++m.batch_graph_caps;
+                    ++m.captures;
+                    ran = true;
+                }
             }
         }
-        out->alt2_ids[i] = alt2;
-        out->alt3_ids[i] = alt3;
-        if (alt < 0) continue;
-        out->alt_ids[i]   = alt;
-        out->alt_probs[i] = zsum > 0.0f ? std::exp(za - zmax) / zsum : 0.0f;
+        if (!ran) {
+            MDF_TRY(m.body_batch(stream, slot_ids, count));
+            m.batch_warmed_n[count] = 1u;
+        }
+
+        for (uint32_t bi = 0; bi < count; ++bi) {
+            uint8_t* const dst = out_base + uint64_t(bi) * kBatchPinOutSlotBytes;
+            MDF_TRY(stream.copy_d2h_async(dst + kBatchPinOutPackOff,
+                                          m.b_pack.view(uint64_t(bi) * kBatchPackStride, pack_bytes), pack_bytes));
+            MDF_TRY(stream.copy_d2h_async(dst + kBatchPinOutTopIdsOff,
+                                          m.b_top_ids.view(uint64_t(bi) * top_bytes, top_bytes), top_bytes));
+            MDF_TRY(stream.copy_d2h_async(dst + kBatchPinOutTopValOff,
+                                          m.b_top_vals.view(uint64_t(bi) * top_bytes, top_bytes), top_bytes));
+            if (m.df_smart_tree) {
+                MDF_TRY(stream.copy_d2h_async(
+                    dst + kBatchPinOutTreeOff,
+                    m.b_tree_pack.view(uint64_t(bi) * kBatchTreePackStride, sizeof(kn::MgDfTreePackDev)),
+                    sizeof(kn::MgDfTreePackDev)));
+            }
+        }
+        MDF_TRY(stream.synchronize());
+        for (uint32_t bi = 0; bi < count; ++bi) {
+            const uint32_t        orig = order[bi];
+            const MgDfProposeReq& r    = reqs[orig];
+            mg_df_detail::propose_commit(&m.slots[r.slot], r.anchor_pos, m.B);
+            const uint8_t* const src = out_base + uint64_t(bi) * kBatchPinOutSlotBytes;
+            m.decode_proposal_host(src + kBatchPinOutPackOff, src + kBatchPinOutTopIdsOff, src + kBatchPinOutTopValOff,
+                                   m.df_smart_tree ? (src + kBatchPinOutTreeOff) : nullptr, r.anchor_tok, r.k_req,
+                                   &outs[orig]);
+        }
+        return Status::Ok();
+    }
+
+    // Fallback when batched MXF4 / W4A16 sweep is ineligible: pipeline per-slot bodies into disjoint pinned output slots
+    // and perform ONE stream synchronize across all `count` slots instead of `count` serial syncs.
+    for (uint32_t i = 0; i < count; ++i) {
+        const MgDfProposeReq& r = reqs[i];
+        kn::MgDfStepParamsDev sp{};
+        sp.anchor_pos = static_cast<int32_t>(r.anchor_pos);
+        sp.rows       = static_cast<int32_t>(m.B);
+        sp.ids[0]     = r.anchor_tok;
+        for (uint32_t k = 1u; k < kn::kMgDfMaxBlock; ++k) sp.ids[k] = m.cfg.mask_token_id;
+        MDF_TRY(m.upload_params(stream, sp));
+        bool ran = false;
+        if (m.graphs) {
+            GraphKey key{};
+            key.step_kind    = static_cast<uint8_t>(kMgDfStepBody);
+            key.rows         = static_cast<uint16_t>(m.B);
+            key.batch_bucket = static_cast<uint16_t>(r.slot + 1u);
+            key.spec_mode    = static_cast<uint8_t>(SpecMode::DFlash);
+            key.flags        = static_cast<uint8_t>(m.inst & 0xffu);
+            uint8_t& w       = m.warm[r.slot];
+            if (w == 2u && stream.has_graph(key)) {
+                MDF_TRY(stream.launch_graph(key));
+                ++m.launches;
+                ran = true;
+            } else if (w >= 1u) {
+                const Status cs =
+                    stream.capture_and_launch(key, [&m, &stream, sl = r.slot]() { return m.body(stream, sl); });
+                if (cs.ok()) {
+                    w = 2u;
+                    ++m.captures;
+                    ran = true;
+                } else {
+                    m.graphs = false;
+                }
+            } else {
+                w = 1u;
+            }
+        }
+        if (!ran) MDF_TRY(m.body(stream, r.slot));
+        uint8_t* const dst = out_base + uint64_t(i) * kBatchPinOutSlotBytes;
+        MDF_TRY(stream.copy_d2h_async(dst + kBatchPinOutPackOff, m.pack.view(0, pack_bytes), pack_bytes));
+        MDF_TRY(stream.copy_d2h_async(dst + kBatchPinOutTopIdsOff, m.top_ids.view(0, top_bytes), top_bytes));
+        MDF_TRY(stream.copy_d2h_async(dst + kBatchPinOutTopValOff, m.top_vals.view(0, top_bytes), top_bytes));
+        if (m.df_smart_tree) {
+            MDF_TRY(stream.copy_d2h_async(dst + kBatchPinOutTreeOff, m.tree_pack.view(0, sizeof(kn::MgDfTreePackDev)),
+                                          sizeof(kn::MgDfTreePackDev)));
+        }
+    }
+    MDF_TRY(stream.synchronize());
+    for (uint32_t i = 0; i < count; ++i) {
+        const MgDfProposeReq& r = reqs[i];
+        mg_df_detail::propose_commit(&m.slots[r.slot], r.anchor_pos, m.B);
+        const uint8_t* const src = out_base + uint64_t(i) * kBatchPinOutSlotBytes;
+        m.decode_proposal_host(src + kBatchPinOutPackOff, src + kBatchPinOutTopIdsOff, src + kBatchPinOutTopValOff,
+                               m.df_smart_tree ? (src + kBatchPinOutTreeOff) : nullptr, r.anchor_tok, r.k_req,
+                               &outs[i]);
     }
     return Status::Ok();
 }

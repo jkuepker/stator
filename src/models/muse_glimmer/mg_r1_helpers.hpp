@@ -1,21 +1,26 @@
 #pragma once
 
-// src/models/muse_glimmer/mg_r1_helpers.hpp — Pure C++20 Round 1 helpers for Muse-Glimmer-1.5:
-//   1. Rollback flag names (latched once in MuseGlimmerEngine::create).
-//   2. mg_prefill_take_rows: tail-chunk absorption (a <= 64-row prompt tail joins the previous prefill chunk).
-//   3. MgPendingTaps: bookkeeping of the lazily deferred DFlash-2 ingest (rows verified by a neural-bypass step).
-//   4. mg_morph_bypass: cost-aware MorphSpec-vs-DFlash-2 decision.
-//   5. mg_morph_tree_nodes: MgSpecTree -> armature DraftTreeNode view for observe_verify_tree_greedy.
+// src/models/muse_glimmer/mg_r1_helpers.hpp — Pure C++20 Round 1 & Round 2 helpers for Muse-Glimmer-1.5:
+//   1. Rollback / tuning flag names (latched once in MuseGlimmerEngine::create).
+//   2. mg_prefill_take_rows / mg_tail_absorb_rows: tail-chunk absorption (R2: <= 128-row prompt tail; 64 under R2 rollback).
+//   3. mg_resolve_busy_chunk / mg_effective_prefill_chunk: Round 2 busy_chunk throttling while active decoders run.
+//   4. MgPendingTaps: bookkeeping of the lazily deferred DFlash-2 ingest (rows verified by a neural-bypass step).
+//   5. mg_morph_bypass / mg_morph_bypass_in_batch: cost-aware MorphSpec-vs-DFlash-2 decision (solo & in-BatchTree).
+//   6. mg_morph_tree_nodes: MgSpecTree -> armature DraftTreeNode view for observe_verify_tree_greedy.
+//   7. mg_pack_multi_grafts_from_raw / mg_propose_multi_grafts_pack: Round 2 multi-branch MorphGraft -> flat32 comb packing.
+//   8. MgBatchIngestPlan / mg_plan_batch_ingest: Round 2 mixed MorphSpec + DFlash BatchTree tap compaction & ingest plan.
 //
 // ZERO <cuda_runtime.h>: shared by mg_graph.cpp and the host property tests (tests/muse_glimmer/prop_mg_r1_helpers.cpp).
 
 #include "mg_constants.hpp"
 #include "mg_tree_spec.hpp"
 
+#include "armature/morph_spec.hpp"
 #include "armature/spec_sampling.hpp"
 
 #include <algorithm>
 #include <cstdint>
+#include <span>
 
 namespace stator::muse_glimmer {
 
@@ -25,19 +30,89 @@ inline constexpr const char* kMgNoR1QkvgBm128Env    = "STATOR_NO_MG_R1_QKVG_BM12
 inline constexpr const char* kMgNoR1MorphSpecEnv    = "STATOR_NO_MG_R1_MORPH_SPEC";
 inline constexpr const char* kMgNoR1TailAbsorbEnv   = "STATOR_NO_MG_R1_TAIL_ABSORB";
 inline constexpr const char* kMgR1MorphDraftMsEnv   = "STATOR_MG_R1_MORPH_DRAFT_MS";  // MgMorphCost::draft_ms override
+// Round 2 rollbacks & tuning (latched once at engine / drafter init).
+inline constexpr const char* kMgNoR2BusyChunkEnv    = "STATOR_NO_MG_R2_BUSY_CHUNK";
+inline constexpr const char* kMgR2BusyChunkEnv      = "STATOR_MG_R2_BUSY_CHUNK";
+inline constexpr const char* kMgNoR2BatchDraftEnv   = "STATOR_NO_MG_R2_BATCH_DRAFT";
+inline constexpr const char* kMgNoR2MultiGraftEnv   = "STATOR_NO_MG_R2_MULTI_GRAFT";
+inline constexpr const char* kMgNoR2Tail128Env      = "STATOR_NO_MG_R2_TAIL128";
 
 // ---- 2. tail-chunk absorption -----------------------------------------------------------------------------------------
-inline constexpr uint32_t kMgTailAbsorbRows = 64;
+inline constexpr uint32_t kMgTailAbsorbRowsR1 = 64;
+inline constexpr uint32_t kMgTailAbsorbRows   = 128;  // R2: absorbs chat-templated 4096..4224 prompts in 1 pass
 
-// Absorption budget of a chunk size: at most 64 rows and at most half a chunk (0 for exact-sized chunks).
-constexpr uint32_t mg_tail_absorb_rows(uint32_t chunk_rows, uint32_t exact_rows) noexcept {
-    return chunk_rows > exact_rows ? std::min(kMgTailAbsorbRows, chunk_rows / 2u) : 0u;
+// Absorption budget of a chunk size: at most `max_absorb` rows (128 default, 64 under STATOR_NO_MG_R2_TAIL128=1) and at
+// most half a chunk (0 for exact-sized chunks).
+constexpr uint32_t mg_tail_absorb_rows(uint32_t chunk_rows, uint32_t exact_rows,
+                                       uint32_t max_absorb = kMgTailAbsorbRows) noexcept {
+    return chunk_rows > exact_rows ? std::min(max_absorb, chunk_rows / 2u) : 0u;
 }
 
 // Rows of the next prefill pass: everything when it fits `chunk` + `absorb`, else one chunk. The result never exceeds
 // chunk + absorb (=> the activation buffers hold that many rows) and is 0 only for remaining == 0.
 constexpr uint32_t mg_prefill_take_rows(uint32_t chunk, uint32_t remaining, uint32_t absorb) noexcept {
     return uint64_t(remaining) <= uint64_t(chunk) + absorb ? remaining : chunk;
+}
+
+// Per-step absorption budget: only full-engine-chunk non-exact requests absorb a tail (capped to half the step's
+// effective chunk so busy_chunk passes also stay bounded and never exceed chunk_rows + tail_absorb <= Rmax).
+constexpr uint32_t mg_prefill_step_absorb(uint32_t step_chunk, uint32_t req_chunk, uint32_t engine_chunk,
+                                          uint32_t tail_absorb, bool exact_prefill,
+                                          uint32_t exact_rows = kMaxVerifyRows) noexcept {
+    if (exact_prefill || req_chunk != engine_chunk || step_chunk <= exact_rows || tail_absorb == 0u) return 0u;
+    const uint32_t half = step_chunk / 2u;
+    return tail_absorb < half ? tail_absorb : half;
+}
+
+// ---- 2b. Round 2 busy_chunk scheduling during active decode -----------------------------------------------------------
+inline constexpr uint32_t kMgR2DefaultBusyChunk = 512;
+
+// Pure constexpr unsigned decimal parser clamped to [lo, hi]; nullptr / "" / malformed => dflt.
+constexpr uint32_t mg_r2_parse_u32_clamped(const char* s, uint32_t lo, uint32_t hi, uint32_t dflt) noexcept {
+    if (s == nullptr || s[0] == '\0' || lo > hi) return dflt;
+    const char* p   = s;
+    bool        neg = false;
+    if (*p == '+' || *p == '-') {
+        neg = (*p == '-');
+        ++p;
+    }
+    if (*p < '0' || *p > '9') return dflt;
+    uint64_t v = 0u;
+    for (; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') return dflt;
+        if (v <= uint64_t(hi)) v = v * 10u + uint64_t(*p - '0');
+    }
+    if (neg) return lo;
+    if (v < uint64_t(lo)) return lo;
+    if (v > uint64_t(hi)) return hi;
+    return static_cast<uint32_t>(v);
+}
+
+// Latched busy_chunk at engine init:
+//   * strict_exact || disabled || chunk_rows <= min_chunk => chunk_rows (full chunk; exact determinism)
+//   * STATOR_MG_R2_BUSY_CHUNK set => parsed & clamped to [min_chunk, chunk_rows]
+//   * else => min(kMgR2DefaultBusyChunk (512), explicit smaller cfg_busy_chunk), clamped to [min_chunk, chunk_rows].
+constexpr uint32_t mg_resolve_busy_chunk(uint32_t chunk_rows, uint32_t cfg_busy_chunk, const char* env_busy,
+                                         bool disabled, bool strict_exact,
+                                         uint32_t min_chunk = kMaxVerifyRows) noexcept {
+    if (strict_exact || disabled || chunk_rows <= min_chunk) return chunk_rows;
+    const uint32_t dflt = kMgR2DefaultBusyChunk < chunk_rows ? kMgR2DefaultBusyChunk : chunk_rows;
+    if (env_busy != nullptr && env_busy[0] != '\0') {
+        return mg_r2_parse_u32_clamped(env_busy, min_chunk, chunk_rows, dflt);
+    }
+    uint32_t target = kMgR2DefaultBusyChunk;
+    if (cfg_busy_chunk > 0u && cfg_busy_chunk < target) target = cfg_busy_chunk;
+    if (target < min_chunk) target = min_chunk;
+    if (target > chunk_rows) target = chunk_rows;
+    return target;
+}
+
+// Effective prefill chunk for one scheduler tick: uses busy_chunk only when !strict_exact AND decoding_count > 0.
+constexpr uint32_t mg_effective_prefill_chunk(uint32_t base_chunk, uint32_t busy_chunk, uint32_t decoding_count,
+                                              bool strict_exact, uint32_t min_chunk = kMaxVerifyRows) noexcept {
+    if (strict_exact || decoding_count == 0u || busy_chunk == 0u || busy_chunk >= base_chunk) return base_chunk;
+    if (busy_chunk < min_chunk) return min_chunk < base_chunk ? min_chunk : base_chunk;
+    return busy_chunk;
 }
 
 // ---- 3. lazily deferred drafter ingest --------------------------------------------------------------------------------
@@ -129,6 +204,22 @@ constexpr bool mg_morph_bypass(double morph_expected, uint32_t k, double neural_
     return (1.0 + morph_expected) * t_nn >= (1.0 + c.margin) * (1.0 + en) * t_morph;
 }
 
+// Round 2: MorphSpec stays INSIDE the BatchTree trunk verify pass (sharing base_ms / share with the other slots in
+// the batch while skipping DFlash-2 propose and deferring ingest). Compares in-batch tokens / ms against DFlash-2 at
+// `slot_budget` rows.
+constexpr bool mg_morph_bypass_in_batch(double morph_expected, uint32_t k, double neural_expected, uint32_t share,
+                                        uint32_t slot_budget, const MgMorphCost& c) noexcept {
+    if (k == 0u || slot_budget < 2u || !(morph_expected > 0.0)) return false;
+    const uint32_t k_clamped = k < slot_budget ? k : (slot_budget - 1u);
+    const double   em        = morph_expected < double(k_clamped) ? morph_expected : double(k_clamped);
+    const double   s         = share > 1u ? double(share) : 1.0;
+    const double   t_morph   = c.base_ms / s + c.row_ms * double(k_clamped + 1u);
+    const double   t_nn      = c.draft_ms + c.base_ms / s + c.row_ms * double(slot_budget);
+    if (!(t_morph > 0.0) || !(t_nn > 0.0)) return false;
+    const double en = neural_expected > 0.0 ? neural_expected : 0.0;
+    return (1.0 + em) * t_nn >= (1.0 + c.margin) * (1.0 + en) * t_morph;
+}
+
 // ---- 5. verify tree -> DraftTreeNode ----------------------------------------------------------------------------------
 // Row r of the tree pass is tree node r; armature numbers nodes without the anchor (node i == row i + 1, parent -1 == the
 // anchor). Returns the node count n_nodes - 1 (0 for an anchor-only or malformed tree).
@@ -140,6 +231,122 @@ inline uint32_t mg_morph_tree_nodes(const MgSpecTree& t, armature::cache::DraftT
         out[r - 1u].depth      = static_cast<uint32_t>(t.depth[r]);
     }
     return t.n_nodes - 1u;
+}
+
+// ---- 6. Round 2 multi-graft packing (armature::cache::MorphSpecDrafter::propose_multi_grafts -> flat32 comb) ----------
+struct MgMultiGraftPack {
+    uint32_t count                                         = 0;
+    uint32_t len[kMgMaxSuffixGrafts]                       = {};
+    int32_t  ids[kMgMaxSuffixGrafts][kMgTreeMaxDraft + 1u] = {};
+};
+
+// Converts up to kMgMaxSuffixGrafts (4) MorphGraft branches into validated, pairwise-disjoint (distinct first token)
+// comb graft branches of length [1, min(max_depth, 15)] with all token ids in [0, vocab). Drops any branch that is
+// completely covered by `guaranteed_spine` (which would add zero nodes to the tree).
+inline MgMultiGraftPack mg_pack_multi_grafts_from_raw(std::span<const armature::cache::MorphGraft> raw,
+                                                      uint32_t max_depth, uint32_t vocab,
+                                                      std::span<const int32_t> guaranteed_spine = {}) noexcept {
+    MgMultiGraftPack out{};
+    const uint32_t   dcap = std::min<uint32_t>(max_depth, kMgTreeMaxDraft);
+    if (dcap == 0u || vocab == 0u) return out;
+    for (const armature::cache::MorphGraft& g : raw) {
+        if (out.count >= kMgMaxSuffixGrafts) break;
+        const uint32_t lim = std::min<uint32_t>({g.length, dcap, armature::cache::MorphGraft::kMaxDepth});
+        uint32_t       len = 0u;
+        while (len < lim && g.tokens[len] >= 0 && static_cast<uint32_t>(g.tokens[len]) < vocab) ++len;
+        if (len == 0u) continue;
+        const int32_t first = g.tokens[0];
+        bool          dup   = false;
+        for (uint32_t i = 0u; i < out.count; ++i) {
+            if (out.ids[i][0] == first) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        if (len <= guaranteed_spine.size()) {
+            bool covered = true;
+            for (uint32_t j = 0u; j < len; ++j) {
+                if (g.tokens[j] != guaranteed_spine[j]) {
+                    covered = false;
+                    break;
+                }
+            }
+            if (covered) continue;
+        }
+        const uint32_t idx = out.count++;
+        out.len[idx]       = len;
+        for (uint32_t j = 0u; j < len; ++j) out.ids[idx][j] = g.tokens[j];
+    }
+    return out;
+}
+
+inline MgMultiGraftPack mg_propose_multi_grafts_pack(const armature::cache::MorphSpecDrafter& drafter,
+                                                     uint32_t max_depth, uint32_t vocab,
+                                                     std::span<const int32_t> guaranteed_spine = {}) {
+    const uint32_t dcap = std::min<uint32_t>(max_depth, kMgTreeMaxDraft);
+    if (dcap == 0u || vocab == 0u) return MgMultiGraftPack{};
+    armature::cache::MorphGraft raw[kMgMaxSuffixGrafts + 1u]{};
+    const uint32_t              n = drafter.propose_multi_grafts(raw, dcap);
+    return mg_pack_multi_grafts_from_raw(std::span<const armature::cache::MorphGraft>(raw, n), dcap, vocab,
+                                         guaranteed_spine);
+}
+
+// ---- 7. Round 2 BatchTree mixed MorphSpec + DFlash tap-compaction & batched ingest planner ----------------------------
+struct MgBatchIngestSlice {
+    uint32_t slot      = 0;
+    uint32_t batch_idx = 0;  // index into MgBatchTreeLayout::slices
+    uint32_t pos0      = 0;
+    uint32_t n         = 0;
+    uint32_t dst_row0  = 0;  // contiguous offset in sc.taps[0 .. total_rows)
+};
+
+struct MgBatchIngestPlan {
+    uint32_t           n_ingest    = 0;
+    uint32_t           total_rows  = 0;
+    MgBatchIngestSlice items[4]    = {};
+    uint32_t           n_defer     = 0;
+    uint32_t           defer_bi[4] = {};  // batch indices whose taps go to per-slot pending area (>= Rmax)
+    bool               valid       = false;
+};
+
+// Plans post-verify tap compaction across surviving BatchTree slots (mixed MorphSpec-deferred + DFlash-batched).
+// Enforces: no duplicate surviving slots, emitted[bi] <= row_strides[bi], dst_row0 <= row_offs[bi] (in-place ascending
+// copy never overwrites an unread row), and total_rows <= kMgTreeMaxNodes (64).
+inline MgBatchIngestPlan mg_plan_batch_ingest(const uint32_t* slots, const uint32_t* row_offs,
+                                              const uint32_t* row_strides, const uint32_t* pos0s,
+                                              const uint32_t* emitted, const bool* survived, const bool* defer_slot,
+                                              uint32_t n_slots) noexcept {
+    MgBatchIngestPlan p{};
+    if (n_slots == 0u || n_slots > 4u || slots == nullptr || row_offs == nullptr || row_strides == nullptr ||
+        pos0s == nullptr || emitted == nullptr || survived == nullptr || defer_slot == nullptr) {
+        return p;
+    }
+    uint32_t dst = 0u;
+    for (uint32_t bi = 0u; bi < n_slots; ++bi) {
+        if (!survived[bi] || emitted[bi] == 0u) continue;
+        if (emitted[bi] > row_strides[bi]) return MgBatchIngestPlan{};
+        for (uint32_t prev = 0u; prev < bi; ++prev) {
+            if (survived[prev] && emitted[prev] > 0u && slots[prev] == slots[bi]) return MgBatchIngestPlan{};
+        }
+        if (defer_slot[bi]) {
+            p.defer_bi[p.n_defer++] = bi;
+        } else {
+            if (dst > row_offs[bi]) return MgBatchIngestPlan{};
+            if (dst + emitted[bi] > kMgTreeMaxNodes) return MgBatchIngestPlan{};
+            MgBatchIngestSlice s{};
+            s.slot                = slots[bi];
+            s.batch_idx           = bi;
+            s.pos0                = pos0s[bi];
+            s.n                   = emitted[bi];
+            s.dst_row0            = dst;
+            p.items[p.n_ingest++] = s;
+            dst += emitted[bi];
+        }
+    }
+    p.total_rows = dst;
+    p.valid      = true;
+    return p;
 }
 
 } // namespace stator::muse_glimmer
