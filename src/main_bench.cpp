@@ -18,6 +18,8 @@
 #include "stator/model_registry.hpp"
 #include "stator/types.hpp"
 
+#include "server/cli_parse.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -31,11 +33,13 @@
 #include <future>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -152,26 +156,6 @@ SpecMode parse_spec_mode(const std::string& s) {
     throw std::invalid_argument("Unknown --spec: " + s);
 }
 
-std::vector<uint32_t> parse_u32_list(const std::string& csv) {
-    std::vector<uint32_t> out;
-    std::stringstream ss(csv);
-    std::string item;
-    while (std::getline(ss, item, ',')) {
-        if (!item.empty()) out.push_back(static_cast<uint32_t>(std::stoul(item)));
-    }
-    return out;
-}
-
-std::vector<int32_t> parse_i32_list(const std::string& csv) {
-    std::vector<int32_t> out;
-    std::stringstream ss(csv);
-    std::string item;
-    while (std::getline(ss, item, ',')) {
-        if (!item.empty()) out.push_back(static_cast<int32_t>(std::stol(item)));
-    }
-    return out;
-}
-
 bool read_bundle_header(const std::string& path, StatorHeader* hdr) {
     std::ifstream in(path, std::ios::binary);
     if (!in) return false;
@@ -225,9 +209,17 @@ std::vector<std::vector<int32_t>> read_golden_prompt_ids(const std::string& path
         const size_t comma = (br_open == std::string::npos) ? std::string::npos : hdr.find(',', br_open);
         const size_t br_close = (comma == std::string::npos) ? std::string::npos : hdr.find(']', comma);
         if (br_close == std::string::npos) throw std::runtime_error("Malformed data_offsets for " + key);
-        const uint64_t a = std::stoull(hdr.substr(br_open + 1, comma - br_open - 1));
-        const uint64_t b = std::stoull(hdr.substr(comma + 1, br_close - comma - 1));
-        if (b < a || (b - a) > (1ULL << 30)) throw std::runtime_error("Implausible tensor extent for " + key);
+        const std::string_view hv(hdr);
+        uint64_t               a = 0, b = 0;
+        if (!cli::parse_json_u64(hv.substr(br_open + 1, comma - br_open - 1), &a) ||
+            !cli::parse_json_u64(hv.substr(comma + 1, br_close - comma - 1), &b)) {
+            throw std::runtime_error("Malformed data_offsets for " + key);
+        }
+        // The upper bound on `b` keeps `base + a` representable as a (signed) stream offset.
+        if (b < a || (b - a) > (1ULL << 30) || (b - a) % sizeof(int32_t) != 0 ||
+            b > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) - base) {
+            throw std::runtime_error("Implausible tensor extent for " + key);
+        }
         std::vector<int32_t> ids(static_cast<size_t>((b - a) / sizeof(int32_t)));
         in.seekg(static_cast<std::streamoff>(base + a));
         in.read(reinterpret_cast<char*>(ids.data()), static_cast<std::streamsize>(ids.size() * sizeof(int32_t)));
@@ -260,10 +252,10 @@ struct BenchCli {
     float                 temperature = 0.0f;
     uint64_t              seed = 42;
     std::string           prompts_path;          // golden safetensors (ids_0..)
-    std::string           prompt_ids_csv;
+    std::vector<int32_t>  prompt_ids;            // --prompt-ids 1,2,3
     uint32_t              top_k = 20;
     std::string           json_out;
-    double                mem_gib = 1.0;         // microbench copy buffer
+    uint64_t              mem_bytes = kGiB;      // microbench copy buffer (--mem-gib)
     uint32_t              iters = 20;            // microbench timed iterations
     bool                  explicit_prefill_chunk = false;
     bool                  explicit_non_dflash_spec = false;
@@ -294,41 +286,39 @@ void print_usage() {
         << "  (--mode <name> is accepted instead of the positional subcommand)\n";
 }
 
-// Strict TCP port: 1..65535, decimal digits only.
-uint16_t parse_port_or_throw(const std::string& s, const char* flag) {
-    if (s.empty() || s.size() > 5 || s.find_first_not_of("0123456789") != std::string::npos) {
-        throw std::invalid_argument(std::string("Invalid ") + flag + " (must be 1..65535): " + s);
-    }
-    const unsigned long v = std::stoul(s);
-    if (v == 0 || v > 65535) throw std::invalid_argument(std::string("Invalid ") + flag + " (must be 1..65535): " + s);
-    return static_cast<uint16_t>(v);
+// Strict flag-value parsers (stator::cli): throw std::invalid_argument, which main() reports on stderr with exit code 2.
+[[noreturn]] void throw_bad_value(const char* flag, const char* expected, const std::string& v) {
+    throw std::invalid_argument(std::string("Invalid ") + flag + " (expected " + expected + "): '" + v + "'");
 }
 
-// `host`, `host:port`, `[v6]` or `[v6]:port` (a bare IPv6 address with several ':' is taken as a host only).
-void split_host_port_or_throw(const std::string& v, std::string* host, uint16_t* port, bool* has_port) {
-    const std::invalid_argument bad("Invalid --tp-master (expected host[:port]): " + v);
-    *has_port = false;
-    std::string h = v, p;
-    if (!v.empty() && v.front() == '[') {
-        const size_t close = v.find(']');
-        if (close == std::string::npos) throw bad;
-        h = v.substr(1, close - 1);
-        const std::string rest = v.substr(close + 1);
-        if (!rest.empty()) {
-            if (rest.front() != ':' || rest.size() == 1) throw bad;
-            p = rest.substr(1);
-        }
-    } else if (const size_t c = v.find(':'); c != std::string::npos && v.find(':', c + 1) == std::string::npos) {
-        h = v.substr(0, c);
-        p = v.substr(c + 1);
-        if (p.empty()) throw bad;
+uint32_t parse_u32_or_throw(const std::string& v, const char* flag,
+                            uint32_t max_value = std::numeric_limits<uint32_t>::max()) {
+    uint32_t out = 0;
+    if (!cli::parse_u32(v, &out) || out > max_value) {
+        throw_bad_value(flag, ("an integer in 0.." + std::to_string(max_value)).c_str(), v);
     }
-    if (h.empty()) throw bad;
-    if (!p.empty()) {
-        *port     = parse_port_or_throw(p, "--tp-master port");
-        *has_port = true;
+    return out;
+}
+
+// Comma-separated positive integers (a zero size or concurrency would silently benchmark nothing).
+std::vector<uint32_t> parse_positive_list_or_throw(const std::string& v, const char* flag) {
+    std::vector<uint32_t> out;
+    if (!cli::parse_u32_list(v, &out) || std::find(out.begin(), out.end(), 0u) != out.end()) {
+        throw_bad_value(flag, "comma-separated positive integers", v);
     }
-    *host = h;
+    return out;
+}
+
+uint64_t parse_gib_or_throw(const std::string& v, const char* flag) {
+    uint64_t bytes = 0;
+    if (!cli::parse_gib_f64_bytes(v, &bytes)) throw_bad_value(flag, "a finite, non-negative GiB value", v);
+    return bytes;
+}
+
+uint16_t parse_port_or_throw(const std::string& v, const char* flag) {
+    uint16_t port = 0;
+    if (!cli::parse_port(v, &port)) throw_bad_value(flag, "1..65535", v);
+    return port;
 }
 
 BenchCli parse_cli(int argc, char** argv) {
@@ -371,8 +361,9 @@ BenchCli parse_cli(int argc, char** argv) {
             c.engine_cfg.spec.mode = parse_spec_mode(sm);
             c.explicit_non_dflash_spec = (c.engine_cfg.spec.mode != SpecMode::DFlash);
         } else if (a == "--spec-k") {
+            // Same accepted range as stator-serve; values above the verify width clamp.
             c.engine_cfg.spec.max_draft_k =
-                std::min<uint32_t>(static_cast<uint32_t>(std::stoul(need(i, "--spec-k"))), kMaxTokensPerStep - 1u);
+                std::min<uint32_t>(parse_u32_or_throw(need(i, "--spec-k"), "--spec-k", 16u), kMaxTokensPerStep - 1u);
         } else if (a == "--dflash-model") {
             c.engine_cfg.spec.dflash_model_path = need(i, "--dflash-model");
             c.dflash_model_flag = true;
@@ -380,8 +371,9 @@ BenchCli parse_cli(int argc, char** argv) {
                 c.engine_cfg.spec.mode = SpecMode::DFlash;
             }
         } else if (a == "--dflash-k") {
-            const uint32_t dk = static_cast<uint32_t>(std::stoul(need(i, "--dflash-k")));
-            if (dk == 0u || dk > 16u) throw std::invalid_argument("Invalid --dflash-k (must be 1..16)");
+            const std::string v  = need(i, "--dflash-k");
+            uint32_t          dk = 0;
+            if (!cli::parse_u32(v, &dk) || dk == 0u || dk > 16u) throw_bad_value("--dflash-k", "1..16", v);
             c.dflash_k_raw = dk;
             c.engine_cfg.spec.max_draft_k = std::min<uint32_t>(dk, kMaxTokensPerStep - 1u);
         } else if (a == "--dflash-prec") {
@@ -397,24 +389,24 @@ BenchCli parse_cli(int argc, char** argv) {
         } else if (a == "--solospec-adapter") {
             c.engine_cfg.spec.solospec_adapter_path = need(i, "--solospec-adapter");
         } else if (a == "--solospec-block") {
-            c.engine_cfg.spec.solospec_block_size = static_cast<uint32_t>(std::stoul(need(i, "--solospec-block")));
+            c.engine_cfg.spec.solospec_block_size = parse_u32_or_throw(need(i, "--solospec-block"), "--solospec-block");
         } else if (a == "--solospec-tree") {
-            c.engine_cfg.spec.solospec_tree_nodes = static_cast<uint32_t>(std::stoul(need(i, "--solospec-tree")));
+            c.engine_cfg.spec.solospec_tree_nodes = parse_u32_or_throw(need(i, "--solospec-tree"), "--solospec-tree");
         } else if (a == "--solospec-carry-k") {
-            c.engine_cfg.spec.solospec_carry_top_k = static_cast<uint32_t>(std::stoul(need(i, "--solospec-carry-k")));
+            c.engine_cfg.spec.solospec_carry_top_k = parse_u32_or_throw(need(i, "--solospec-carry-k"), "--solospec-carry-k");
         } else if (a == "--solospec-draft-experts") {
-            c.engine_cfg.spec.solospec_draft_experts = static_cast<uint32_t>(std::stoul(need(i, "--solospec-draft-experts")));
+            c.engine_cfg.spec.solospec_draft_experts = parse_u32_or_throw(need(i, "--solospec-draft-experts"), "--solospec-draft-experts");
         } else if (a == "--prefill-chunk") {
-            c.engine_cfg.prefill_chunk = static_cast<uint32_t>(std::stoul(need(i, "--prefill-chunk")));
+            c.engine_cfg.prefill_chunk = parse_u32_or_throw(need(i, "--prefill-chunk"), "--prefill-chunk");
             c.explicit_prefill_chunk = true;
         } else if (a == "--busy-chunk") {
-            c.engine_cfg.busy_chunk = static_cast<uint32_t>(std::stoul(need(i, "--busy-chunk")));
+            c.engine_cfg.busy_chunk = parse_u32_or_throw(need(i, "--busy-chunk"), "--busy-chunk");
         } else if (a == "--max-model-len") {
-            c.engine_cfg.max_model_len = static_cast<uint32_t>(std::stoul(need(i, "--max-model-len")));
+            c.engine_cfg.max_model_len = parse_u32_or_throw(need(i, "--max-model-len"), "--max-model-len");
         } else if (a == "--max-num-seqs") {
-            c.engine_cfg.max_num_seqs = static_cast<uint32_t>(std::stoul(need(i, "--max-num-seqs")));
+            c.engine_cfg.max_num_seqs = parse_u32_or_throw(need(i, "--max-num-seqs"), "--max-num-seqs");
         } else if (a == "--kv-budget-gb") {
-            c.engine_cfg.kv_budget_bytes = static_cast<uint64_t>(std::stod(need(i, "--kv-budget-gb")) * double(kGiB));
+            c.engine_cfg.kv_budget_bytes = parse_gib_or_throw(need(i, "--kv-budget-gb"), "--kv-budget-gb");
         } else if (a == "--no-wire") {
             c.engine_cfg.wire_weights_on_start = false;
         } else if (a == "--prefault-unwired") {
@@ -438,7 +430,10 @@ BenchCli parse_cli(int argc, char** argv) {
         } else if (a == "--tp-master") {
             uint16_t p     = 0;
             bool     has_p = false;
-            split_host_port_or_throw(need(i, "--tp-master"), &c.engine_cfg.tp_master_addr, &p, &has_p);
+            const std::string v = need(i, "--tp-master");
+            if (!cli::split_host_port(v, &c.engine_cfg.tp_master_addr, &p, &has_p)) {
+                throw_bad_value("--tp-master", "host[:port] with port 1..65535", v);
+            }
             if (has_p) {
                 if (tp_port_set && p != c.engine_cfg.tp_master_port) {
                     throw std::invalid_argument("--tp-master port " + std::to_string(p) + " conflicts with --tp-port " +
@@ -464,30 +459,40 @@ BenchCli parse_cli(int argc, char** argv) {
         } else if (a == "--tp-loopback") {
             c.engine_cfg.tp_loopback = true;
         } else if (a == "--sizes") {
-            c.sizes = parse_u32_list(need(i, "--sizes"));
+            c.sizes = parse_positive_list_or_throw(need(i, "--sizes"), "--sizes");
         } else if (a == "--concurrency") {
-            c.concurrency = parse_u32_list(need(i, "--concurrency"));
-            if (c.concurrency.empty()) c.concurrency = {1};
+            c.concurrency = parse_positive_list_or_throw(need(i, "--concurrency"), "--concurrency");
         } else if (a == "--gen") {
-            c.gen_tokens = static_cast<uint32_t>(std::stoul(need(i, "--gen")));
+            c.gen_tokens = parse_u32_or_throw(need(i, "--gen"), "--gen");
         } else if (a == "--reps") {
-            c.reps = static_cast<uint32_t>(std::stoul(need(i, "--reps")));
+            c.reps = parse_u32_or_throw(need(i, "--reps"), "--reps");
         } else if (a == "--temp") {
-            c.temperature = std::stof(need(i, "--temp"));
+            const std::string v = need(i, "--temp");
+            if (!cli::parse_f32_finite(v, &c.temperature) || c.temperature < 0.0f) {
+                throw_bad_value("--temp", "a finite, non-negative number", v);
+            }
         } else if (a == "--seed") {
-            c.seed = std::stoull(need(i, "--seed"));
+            const std::string v = need(i, "--seed");
+            if (!cli::parse_u64(v, &c.seed)) throw_bad_value("--seed", "an unsigned 64-bit integer", v);
         } else if (a == "--prompts" || a == "--golden") {
             c.prompts_path = need(i, a.c_str());
         } else if (a == "--prompt-ids") {
-            c.prompt_ids_csv = need(i, "--prompt-ids");
+            const std::string v = need(i, "--prompt-ids");
+            if (!cli::parse_token_id_list(v, &c.prompt_ids)) {
+                throw_bad_value("--prompt-ids", "comma-separated token ids in 0..2147483647", v);
+            }
         } else if (a == "--top-k") {
-            c.top_k = static_cast<uint32_t>(std::stoul(need(i, "--top-k")));
+            c.top_k = parse_u32_or_throw(need(i, "--top-k"), "--top-k");
         } else if (a == "--out" || a == "--json-out") {
             c.json_out = need(i, a.c_str());
         } else if (a == "--mem-gib") {
-            c.mem_gib = std::stod(need(i, "--mem-gib"));
+            const std::string v = need(i, "--mem-gib");
+            c.mem_bytes = parse_gib_or_throw(v, "--mem-gib");
+            // run_microbench budgets 4 buffers of this size: keep that product representable.
+            if (c.mem_bytes > std::numeric_limits<uint64_t>::max() / 4) throw_bad_value("--mem-gib", "a smaller GiB value", v);
         } else if (a == "--iters") {
-            c.iters = std::max<uint32_t>(1, static_cast<uint32_t>(std::stoul(need(i, "--iters"))));
+            c.iters = std::max<uint32_t>(
+                1, parse_u32_or_throw(need(i, "--iters"), "--iters", uint32_t(std::numeric_limits<int>::max())));
         } else {
             throw std::invalid_argument("Unknown flag: " + a);
         }
@@ -749,7 +754,7 @@ int run_microbench(const BenchCli& cli) {
     };
 
     // ---- 1. D2D copy bandwidth: cudaMalloc vs cudaMallocManaged ----
-    const uint64_t copy_bytes = std::max<uint64_t>(1ULL << 20, static_cast<uint64_t>(cli.mem_gib * double(kGiB)));
+    const uint64_t copy_bytes = std::max<uint64_t>(1ULL << 20, cli.mem_bytes);
     {
         const Status budget = OomGuard::check_budget(copy_bytes * 4, OomGuard::recommended_os_reserve_bytes(), "microbench copy buffers");
         if (!budget.ok()) {
@@ -828,7 +833,9 @@ int run_microbench(const BenchCli& cli) {
                 const uint64_t d = (static_cast<uint64_t>(sz) + 15) & ~uint64_t{15};  // FP8 needs multiples of 16
                 const uint64_t ab_bytes = d * d * pr.elem;
                 const uint64_t c_bytes = d * d * 2;
-                if (!OomGuard::check_budget(2 * ab_bytes + c_bytes, OomGuard::recommended_os_reserve_bytes(), "microbench gemm").ok()) {
+                // Huge d wraps the 64-bit byte counts above and would slip past the guard; 2^24 is already >= 256 TiB.
+                if (d > (1ULL << 24) ||
+                    !OomGuard::check_budget(2 * ab_bytes + c_bytes, OomGuard::recommended_os_reserve_bytes(), "microbench gemm").ok()) {
                     emit(std::string("gemm_") + pr.name + "_TFLOPS n=" + std::to_string(d), 0.0, "TFLOPS", "skipped (OOM guard)");
                     continue;
                 }
@@ -1114,8 +1121,8 @@ int run_golden_dump(Engine& engine, const BenchCli& cli) {
     std::vector<std::vector<int32_t>> prompts;
     if (!cli.prompts_path.empty()) {
         prompts = read_golden_prompt_ids(cli.prompts_path);
-    } else if (!cli.prompt_ids_csv.empty()) {
-        prompts.push_back(parse_i32_list(cli.prompt_ids_csv));
+    } else if (!cli.prompt_ids.empty()) {
+        prompts.push_back(cli.prompt_ids);
     } else {
         std::cerr << "golden-dump needs --prompts <golden.safetensors> or --prompt-ids 1,2,3\n";
         return 2;
@@ -1216,8 +1223,12 @@ int main(int argc, char** argv) {
         if (cli.mode == "speed") {
             const std::vector<uint32_t> sz = cli.sizes.empty() ? std::vector<uint32_t>{128, 1024, 4096} : cli.sizes;
             const uint32_t max_sz = *std::max_element(sz.begin(), sz.end());
-            const uint32_t needed = ((max_sz + cli.gen_tokens + 255u) / 256u) * 256u + 256u;
-            cli.engine_cfg.max_model_len = std::max(cli.engine_cfg.max_model_len, needed);
+            const uint64_t needed = ((uint64_t{max_sz} + cli.gen_tokens + 255u) / 256u) * 256u + 256u;
+            if (needed > std::numeric_limits<uint32_t>::max()) {
+                std::cerr << "--sizes " << max_sz << " + --gen " << cli.gen_tokens << " exceeds the 32-bit context limit\n";
+                return 2;
+            }
+            cli.engine_cfg.max_model_len = std::max(cli.engine_cfg.max_model_len, static_cast<uint32_t>(needed));
             for (const uint32_t c : cli.concurrency) cli.engine_cfg.max_num_seqs = std::max(cli.engine_cfg.max_num_seqs, c);
         }
 
