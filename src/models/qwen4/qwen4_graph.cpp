@@ -5200,7 +5200,7 @@ struct Qwen4Engine::Impl {
         }
         df_last_accepted = accepted;
         a.m.spec_proposed += K_draft;
-        a.m.spec_accepted += accepted;
+        a.m.spec_accepted += acc_out;
         a.m.spec_steps += 1;
         return Status::Ok();
     }
