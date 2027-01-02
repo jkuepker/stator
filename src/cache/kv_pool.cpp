@@ -548,6 +548,8 @@ public:
         seq_to_slot_.erase(it);
     }
 
+    // OutOfMemory is retried once after flush_pending(): a writeback pins its page until the SSD write is recorded. The
+    // pending byte count is no substitute, it may reach 0 between the failed allocation and the check.
     Status ensure_capacity(SequenceKVState& slot, uint32_t target_len) override {
         if (target_len > cfg_.max_model_len) {
             return Status::Err(ErrorCode::ContextOverflow, "ensure_capacity: target_len exceeds max_model_len");
@@ -573,7 +575,7 @@ public:
                 if (!page_needs_cow_locked(pid)) continue;
                 int32_t cow_pid = -1;
                 Status st = alloc_physical_page_locked(&cow_pid);
-                if (!st.ok() && st.code == ErrorCode::OutOfMemory && ssd_.pending_write_bytes() > 0) {
+                if (!st.ok() && st.code == ErrorCode::OutOfMemory && ssd_.is_enabled()) {
                     lock.unlock();
                     ssd_.flush_pending();
                     lock.lock();
@@ -609,7 +611,7 @@ public:
         while (slot.full_page_ids.size() < needed_pages) {
             int32_t pid = -1;
             Status st = alloc_physical_page_locked(&pid);
-            if (!st.ok() && st.code == ErrorCode::OutOfMemory && ssd_.pending_write_bytes() > 0) {
+            if (!st.ok() && st.code == ErrorCode::OutOfMemory && ssd_.is_enabled()) {
                 lock.unlock();
                 ssd_.flush_pending();
                 lock.lock();
@@ -671,7 +673,7 @@ public:
                 } else {
                     int32_t new_pid = -1;
                     Status st = alloc_physical_page_locked(&new_pid);
-                    if (!st.ok() && st.code == ErrorCode::OutOfMemory && ssd_.pending_write_bytes() > 0) {
+                    if (!st.ok() && st.code == ErrorCode::OutOfMemory && ssd_.is_enabled()) {
                         lock.unlock();
                         ssd_.flush_pending();
                         lock.lock();
@@ -723,6 +725,12 @@ public:
                     abandon_cold();
                     return st;
                 }
+            }
+
+            // The scatter below writes recycled pages on the default stream; engine streams may still be using them.
+            if (Status st = quiesce_device(); !st.ok()) {
+                abandon_cold();
+                return st;
             }
 
             const auto t_batch0 = std::chrono::steady_clock::now();
@@ -1023,6 +1031,14 @@ public:
         return st;
     }
 
+    uint32_t obtainable_pages(uint32_t enough) const {
+        const uint32_t used = pages_used_.load(std::memory_order_relaxed);
+        const uint32_t free = total_pages_ > used ? total_pages_ - used : 0u;
+        if (free >= enough) return free;
+        const uint32_t referenced = page_stats().referenced_pages;
+        return total_pages_ > referenced ? total_pages_ - referenced : 0u;
+    }
+
     uint32_t pages_used() const noexcept override { return pages_used_.load(std::memory_order_relaxed); }
     uint32_t pages_total() const noexcept override { return total_pages_; }
     uint64_t ssd_hits_total() const noexcept override { return ssd_.hits_total(); }
@@ -1240,11 +1256,16 @@ private:
                 if (st.ok()) st = gather_physical_page_to_contiguous(pid, page_copy.ptr);
                 {
                     std::lock_guard<std::mutex> lock(mu_);
-                    radix_.release_page_ref(ph);
                     decrement_page_ref_locked(pid);
                 }
+                // The radix pin outlives the write: a RAM eviction in between would leave the node with neither a RAM nor
+                // an SSD copy, and the finished SSD page would be unreachable.
                 if (st.ok() && ssd_.write_global_page(ph, ptoks, dt, page_copy.ptr, pbytes).ok()) {
                     radix_.mark_page_on_ssd(ph);
+                }
+                {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    radix_.release_page_ref(ph);
                 }
                 // Released on success too, so a page evicted by the SSD quota can be persisted again.
                 ssd_.release_async_write_claim(ph);
@@ -1423,6 +1444,10 @@ void flush_kv_cache_async_writes(KVCacheManager& mgr) {
 }
 
 SsdStore& kv_cache_ssd_store(KVCacheManager& mgr) { return static_cast<KVCacheManagerImpl&>(mgr).ssd_store(); }
+
+uint32_t kv_pool_obtainable_pages(const KVCacheManager& mgr, uint32_t enough) {
+    return static_cast<const KVCacheManagerImpl&>(mgr).obtainable_pages(enough);
+}
 
 KVPoolPageStats kv_pool_page_stats(const KVCacheManager& mgr) {
     return static_cast<const KVCacheManagerImpl&>(mgr).page_stats();

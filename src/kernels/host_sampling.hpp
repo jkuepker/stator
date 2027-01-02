@@ -3,6 +3,7 @@
 // src/kernels/host_sampling.hpp — Family-agnostic host sampling & stop-rule helpers (pure C++20, header-only).
 //   1. filtered_probs: dense T > 0 target distribution with the filter semantics of `st_dispatch_sample_mode_b`
 //      (sampler_exact.cu): logit_bias -> top_k -> top_p (against the top-k mass, ties kept) -> min_p.
+//      greedy_argmax / sanitize_sampling_params: the T == 0 pick and the parameter ranges shared with that sampler.
 //   2. min_tokens / deliverable-token rules shared by the engines' emit() paths and their spec accounting.
 
 #include "armature/types.hpp"
@@ -16,31 +17,74 @@
 
 namespace stator::host_sampling {
 
-inline float sane_logit(float v) noexcept { return std::isnan(v) ? -std::numeric_limits<float>::infinity() : v; }
+// Temperatures below kMinTemperature (and NaN) decode greedily; larger ones are capped at kMaxTemperature so that
+// logits / T keeps FP32 resolution (same bounds in sampler_exact.cu).
+inline constexpr float kMinTemperature = 1e-5f;
+inline constexpr float kMaxTemperature = 1e6f;
+
+inline float sane_temperature(float t) noexcept {
+    return t >= kMinTemperature ? std::min(t, kMaxTemperature) : 0.0f;  // NaN compares false -> greedy
+}
+inline float sane_top_p(float p) noexcept { return std::isnan(p) ? 1.0f : std::clamp(p, 0.0f, 1.0f); }
+inline float sane_min_p(float p) noexcept { return std::isnan(p) ? 0.0f : std::clamp(p, 0.0f, 1.0f); }
+
+// Maps every request onto the ranges the GPU sampler accepts (top_p in (0, 1], min_p in [0, 1], top_k >= 0).
+// top_p <= 0 keeps exactly one candidate, which is top_k == 1.
+inline void sanitize_sampling_params(armature::SamplingParams* sp) noexcept {
+    sp->temperature = sane_temperature(sp->temperature);
+    sp->top_p       = sane_top_p(sp->top_p);
+    sp->min_p       = sane_min_p(sp->min_p);
+    sp->top_k       = std::max(sp->top_k, 0);
+    if (sp->top_p <= 0.0f) {
+        sp->top_p = 1.0f;
+        sp->top_k = 1;
+    }
+}
+
+// Strict total order of candidates: larger logit first, lowest id on ties, NaN after everything (also after -inf).
+inline bool better_logit(float va, uint32_t a, float vb, uint32_t b) noexcept {
+    const bool na = std::isnan(va), nb = std::isnan(vb);
+    if (na || nb) return na == nb ? a < b : nb;
+    return va > vb || (va == vb && a < b);
+}
+
+// Argmax under `better_logit`; an all-NaN row yields id 0.
+inline uint32_t greedy_argmax(const float* l, uint32_t V) noexcept {
+    uint32_t best = 0u;
+    for (uint32_t i = 1u; i < V; ++i) {
+        if (better_logit(l[i], i, l[best], best)) best = i;
+    }
+    return best;
+}
+
+// Copy of `logits[0, V)` with the in-range logit_bias entries added. -inf + inf becomes NaN, i.e. never a candidate.
+inline std::vector<float> biased_logits(const float* logits, uint32_t V, const armature::SamplingParams& sp) {
+    std::vector<float> l(logits, logits + V);
+    for (const auto& [id, bias] : sp.logit_bias) {
+        if (id >= 0 && static_cast<uint32_t>(id) < V) l[static_cast<size_t>(id)] += bias;
+    }
+    return l;
+}
 
 // Writes the filtered softmax of `logits[0, V)` into `out[0, V)`. NaN logits (and NaNs produced by a bias) have
-// probability 0. A row without any candidate above -inf degenerates to a point mass on the lowest-id maximum.
+// probability 0; +inf logits share the whole mass uniformly. A row without any candidate above -inf, and every row at
+// a greedy temperature, is a point mass on `greedy_argmax`.
 inline void filtered_probs(const float* logits, uint32_t V, const armature::SamplingParams& sp, float* out) {
     if (logits == nullptr || out == nullptr || V == 0u) return;
-    std::vector<float> l(logits, logits + V);
-    for (float& v : l) v = sane_logit(v);
-    for (const auto& [id, bias] : sp.logit_bias) {
-        if (id >= 0 && static_cast<uint32_t>(id) < V) {
-            float& v = l[static_cast<size_t>(id)];
-            v        = sane_logit(v + bias);
-        }
-    }
+    const std::vector<float> l     = biased_logits(logits, V, sp);
+    const float              temp  = sane_temperature(sp.temperature);
+    const float              top_p = sane_top_p(sp.top_p);
+    const float              min_p = sane_min_p(sp.min_p);
     std::fill(out, out + V, 0.0f);
 
-    // `l` holds no NaN from here on, so `better` is a strict weak ordering (NaN would be UB in the sorts).
-    const auto better = [&l](uint32_t a, uint32_t b) noexcept { return l[a] > l[b] || (l[a] == l[b] && a < b); };
+    const auto better = [&l](uint32_t a, uint32_t b) noexcept { return better_logit(l[a], a, l[b], b); };
     std::vector<uint32_t> order;
     order.reserve(V);
     for (uint32_t i = 0; i < V; ++i) {
-        if (l[i] > -std::numeric_limits<float>::infinity()) order.push_back(i);
+        if (l[i] > -std::numeric_limits<float>::infinity()) order.push_back(i);  // false for NaN
     }
-    if (order.empty()) {
-        out[0] = 1.0f;
+    if (order.empty() || temp <= 0.0f || top_p <= 0.0f) {
+        out[greedy_argmax(l.data(), V)] = 1.0f;
         return;
     }
     if (sp.top_k > 0 && static_cast<size_t>(sp.top_k) < order.size()) {
@@ -53,7 +97,7 @@ inline void filtered_probs(const float* logits, uint32_t V, const armature::Samp
 
     // Weights relative to the maximum: e[0] == 1 and e is non-increasing.
     const float         top   = l[order[0]];
-    const double        inv_t = 1.0 / std::max(1e-6, static_cast<double>(sp.temperature));
+    const double        inv_t = 1.0 / static_cast<double>(temp);
     std::vector<double> e(order.size());
     double              z1 = 0.0;
     for (size_t i = 0; i < order.size(); ++i) {
@@ -63,8 +107,8 @@ inline void filtered_probs(const float* logits, uint32_t V, const armature::Samp
     }
 
     size_t keep = order.size();
-    if (sp.top_p < 1.0f) {
-        const double target = static_cast<double>(sp.top_p) * z1;
+    if (top_p < 1.0f) {
+        const double target = static_cast<double>(top_p) * z1;
         double       cum    = 0.0;
         size_t       n      = 0;
         while (n < keep) {
@@ -74,8 +118,8 @@ inline void filtered_probs(const float* logits, uint32_t V, const armature::Samp
         while (n < keep && l[order[n]] == l[order[n - 1u]]) ++n;  // ties at the threshold stay, as on the GPU
         keep = n;
     }
-    if (sp.min_p > 0.0f) {
-        const double thr = std::min(static_cast<double>(sp.min_p), 1.0);
+    if (min_p > 0.0f) {
+        const double thr = static_cast<double>(min_p);
         size_t       n   = 1;  // e[0] == 1 >= thr
         while (n < keep && e[n] >= thr) ++n;
         keep = n;

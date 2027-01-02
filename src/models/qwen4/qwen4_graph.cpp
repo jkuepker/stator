@@ -26,6 +26,8 @@
 #include "kernels/qw4_solospec_kernels.hpp"
 #include "kernels/qwen4_kernels.hpp" // Bf16GemvArgs, HcReadArgs, MoeLayerArgs, ... + qw4_* dispatchers (kernels lane)
 
+#include "cache/cache_internal.hpp"
+#include "cache/kv_admission.hpp"
 #include "cache/kv_pool_views.hpp"
 #include "format/hash.hpp"
 #include "kernels/host_sampling.hpp"
@@ -4339,9 +4341,11 @@ struct Qwen4Engine::Impl {
         // 7. MTP <-> trunk sync: MTP valid through P_c + n_mtp - 1, the rest replays before the next MTP draft.
         (void)sl.sync.record_mtp_synced_step(P_c, n_mtp);
         for (uint32_t d = n_mtp; d <= m; ++d) (void)sl.sync.record_committed_token(P_c + d, path_tok[d]);
-        sl.drafter.append_tokens(emitted->data(), static_cast<uint32_t>(emitted->size()));
-        if (r1_morph_spec_on && sl.morph && !emitted->empty()) {
-            sl.morph->ingest_committed(*emitted);
+        const uint32_t n_out = delivered_tokens(a, emitted->data(), static_cast<uint32_t>(emitted->size()));
+        const uint32_t m_out = host_sampling::delivered_accepts(m, n_out);
+        sl.drafter.append_tokens(emitted->data(), n_out);
+        if (r1_morph_spec_on && sl.morph && n_out > 0u) {
+            sl.morph->ingest_committed(std::span<const int32_t>(emitted->data(), n_out));
         }
 
         // ---- controllers / metrics (depth controllers see the MTP chain's own acceptance) ---------------------------
@@ -4356,11 +4360,11 @@ struct Qwen4Engine::Impl {
         {
             std::lock_guard<std::mutex> lk(state_mu);
             metrics.spec_draft_tokens_total += proposed;
-            metrics.spec_accepted_total += m;
+            metrics.spec_accepted_total += m_out;
             metrics.spec_drafts_total += 1;
         }
         a.m.spec_proposed += proposed;
-        a.m.spec_accepted += m;
+        a.m.spec_accepted += m_out;
         a.m.spec_steps += 1;
         g_v23_tree_steps.fetch_add(1u, std::memory_order_relaxed);
         if (!on_chain) g_v23_tree_off_chain_wins.fetch_add(1u, std::memory_order_relaxed);
@@ -4615,19 +4619,21 @@ struct Qwen4Engine::Impl {
                     const uint64_t tap_bytes = uint64_t(n_commit) * dflash_num_taps * D * 2u;
                     Q4_TRY(dflash->ingest_rows(*stream, a.state_idx, sc.dflash_taps.view(0, tap_bytes), P_c, n_commit));
                 }
-                sl.drafter.append_tokens(emitted->data(), static_cast<uint32_t>(emitted->size()));
-                morph_observe_greedy(sl, dtok + 1, K_lu, mb, R_lu, accepted, emitted->data(),
-                                     static_cast<uint32_t>(emitted->size()), lu_from_morph);
+                const uint32_t n_out   = delivered_tokens(a, emitted->data(), n_commit);
+                const uint32_t acc_out = host_sampling::delivered_accepts(accepted, n_out);
+                sl.drafter.append_tokens(emitted->data(), n_out);
+                morph_observe_greedy(sl, dtok + 1, K_lu, mb, n_out < n_commit ? n_out : R_lu, acc_out, emitted->data(),
+                                     n_out, lu_from_morph);
                 sl.lu_active = (accepted >= 2u);
                 if (!sl.lu_active) sl.lu_cooldown = 3u;
                 {
                     std::lock_guard<std::mutex> lk(state_mu);
                     metrics.spec_draft_tokens_total += K_lu;
-                    metrics.spec_accepted_total += accepted;
+                    metrics.spec_accepted_total += acc_out;
                     metrics.spec_drafts_total += 1;
                 }
                 a.m.spec_proposed += K_lu;
-                a.m.spec_accepted += accepted;
+                a.m.spec_accepted += acc_out;
                 a.m.spec_steps += 1;
                 g_v22_prompt_lookup_steps.fetch_add(1u, std::memory_order_relaxed);
                 return Status::Ok();
@@ -4841,25 +4847,27 @@ struct Qwen4Engine::Impl {
             const uint64_t tap_bytes = uint64_t(n_commit) * dflash_num_taps * D * 2u;
             Q4_TRY(dflash->ingest_rows(*stream, a.state_idx, sc.dflash_taps.view(0, tap_bytes), P_c, n_commit));
         }
+        const uint32_t n_out   = delivered_tokens(a, emitted->data(), static_cast<uint32_t>(emitted->size()));
+        const uint32_t acc_out = host_sampling::delivered_accepts(accepted, n_out);
         if (has_sl) {
             SlotLookup& sl = slot_lookup[a.state_idx];
             if (sl.sync.can_use_mtp()) (void)sl.sync.record_mtp_synced_step(P_c, accepted + 1u);
-            sl.drafter.append_tokens(emitted->data(), static_cast<uint32_t>(emitted->size()));
+            sl.drafter.append_tokens(emitted->data(), n_out);
             if (greedy) {
-                morph_observe_greedy(sl, dtok + 1, K_verify, mb, R_verify, accepted, emitted->data(),
-                                     static_cast<uint32_t>(emitted->size()), /*from_morph=*/false);
-            } else if (r1_morph_spec_on && sl.morph && !emitted->empty()) {
-                sl.morph->ingest_committed(*emitted);
+                morph_observe_greedy(sl, dtok + 1, K_verify, mb, n_out <= accepted ? n_out : R_verify, acc_out,
+                                     emitted->data(), n_out, /*from_morph=*/false);
+            } else if (r1_morph_spec_on && sl.morph && n_out > 0u) {
+                sl.morph->ingest_committed(std::span<const int32_t>(emitted->data(), n_out));
             }
         }
         {
             std::lock_guard<std::mutex> lk(state_mu);
             metrics.spec_draft_tokens_total += K_draft;
-            metrics.spec_accepted_total += accepted;
+            metrics.spec_accepted_total += acc_out;
             metrics.spec_drafts_total += 1;
         }
         a.m.spec_proposed += K_draft;
-        a.m.spec_accepted += accepted;
+        a.m.spec_accepted += acc_out;
         a.m.spec_steps += 1;
         return Status::Ok();
     }
@@ -5156,8 +5164,10 @@ struct Qwen4Engine::Impl {
         }
         Q4_TRY(commit_verify(a.kv, a.st, R_verify, n_commit, P_c, dtok,
                              /*xprev_saved=*/!dual_drafter_on, /*skip_mtp_qsa_tail=*/true));
+        const uint32_t n_out   = delivered_tokens(a, emitted->data(), static_cast<uint32_t>(emitted->size()));
+        const uint32_t acc_out = host_sampling::delivered_accepts(accepted, n_out);
         if (dual_drafter_on && a.state_idx < slot_lookup.size()) {
-            slot_lookup[a.state_idx].drafter.append_tokens(emitted->data(), static_cast<uint32_t>(emitted->size()));
+            slot_lookup[a.state_idx].drafter.append_tokens(emitted->data(), n_out);
         }
         if (prof_marks) {
             df_prof.mark(*stream, Prof::kMCommit1);
@@ -5170,11 +5180,11 @@ struct Qwen4Engine::Impl {
         {
             std::lock_guard<std::mutex> lk(state_mu);
             metrics.spec_draft_tokens_total += K_draft;
-            metrics.spec_accepted_total += accepted;
+            metrics.spec_accepted_total += acc_out;
             metrics.spec_drafts_total += 1;
             if (from_suffix) {
                 metrics.suffix_draft_tokens_tot += K_draft;
-                metrics.suffix_accepted_tot += accepted;
+                metrics.suffix_accepted_tot += acc_out;
             }
         }
         // Spark adaptive k: only GPU-drafted outcomes describe the drafter (suffix hits are history copies). Rank 0
@@ -6253,17 +6263,8 @@ struct Qwen4Engine::Impl {
                 const float* row = lg + size_t(cur) * V;
                 int32_t      tok = 0;
                 if (sp.temperature <= 0.0f) {
-                    std::vector<float> tmp(row, row + V);
-                    for (const auto& [id, b] : sp.logit_bias) {
-                        if (id >= 0 && uint32_t(id) < V) tmp[size_t(id)] += b;
-                    }
-                    float best = -std::numeric_limits<float>::infinity();
-                    for (uint32_t i = 0; i < V; ++i) {
-                        if (tmp[i] > best) {
-                            best = tmp[i];
-                            tok  = static_cast<int32_t>(i);
-                        }
-                    }
+                    const std::vector<float> tmp = host_sampling::biased_logits(row, V, sp);
+                    tok = static_cast<int32_t>(host_sampling::greedy_argmax(tmp.data(), V));
                 } else {
                     filtered_probs(row, V, sp, host_q.data());
                     float          best = -std::numeric_limits<float>::infinity();
@@ -6486,14 +6487,16 @@ struct Qwen4Engine::Impl {
 
         // 6. Telemetry.
         const uint32_t proposed = R_t - 1u;
+        const uint32_t m_out    = host_sampling::delivered_accepts(
+            m, delivered_tokens(a, emitted->data(), static_cast<uint32_t>(emitted->size())));
         {
             std::lock_guard<std::mutex> lk(state_mu);
             metrics.spec_draft_tokens_total += proposed;
-            metrics.spec_accepted_total += m;
+            metrics.spec_accepted_total += m_out;
             metrics.spec_drafts_total += 1;
         }
         a.m.spec_proposed += proposed;
-        a.m.spec_accepted += m;
+        a.m.spec_accepted += m_out;
         a.m.spec_steps += 1;
         return Status::Ok();
     }
@@ -6519,6 +6522,17 @@ struct Qwen4Engine::Impl {
             if (tok == s) return true;
         }
         return false;
+    }
+
+    // Tokens of a verified block (not emitted yet) that emit() will deliver before the request finishes.
+    uint32_t delivered_tokens(const Active& a, const int32_t* toks, uint32_t n) const {
+        const SamplingParams& sp     = a.req.sampling;
+        const uint32_t        pos    = a.prompt_len + a.gen;
+        const uint32_t        ctx    = cfg.max_model_len > pos ? cfg.max_model_len - pos : 0u;
+        const uint32_t        budget = std::max(1u, std::min(remaining_tokens(a), ctx));
+        return host_sampling::deliverable_count(toks, n, a.gen, sp.min_tokens, budget, [&](int32_t t) {
+            return is_stop(t, sp, std::numeric_limits<uint32_t>::max());
+        });
     }
 
     void set_status(uint32_t idx, bool busy, uint32_t prompt, uint32_t cached, uint32_t decoded) {
@@ -6570,7 +6584,8 @@ struct Qwen4Engine::Impl {
         FinishReason fr = FinishReason::None;
         if (is_stop(tok, a.req.sampling, a.gen)) fr = FinishReason::Stop;
         else if (cancelled(a)) fr = FinishReason::Cancelled;
-        else if (a.gen >= a.req.sampling.max_tokens || a.kv->seq_len + 1u >= cfg.max_model_len) fr = FinishReason::Length;
+        // Counted from this token's own position: kv->seq_len already covers the whole block of a speculative step.
+        else if (a.gen >= a.req.sampling.max_tokens || a.prompt_len + a.gen >= cfg.max_model_len) fr = FinishReason::Length;
         if (fr != FinishReason::None) {
             finish(a, fr, {tok});
             return true;
@@ -6908,10 +6923,9 @@ struct Qwen4Engine::Impl {
             decode_one(*live[0]);
             return;
         }
-        const uint32_t B = static_cast<uint32_t>(live.size());
-        const uint16_t bucket = Qwen4BatchDecodeRunner::bucket_of(B);
         // TP = 2 with STATOR_NO_V23_TP2_GRAPHS: the batch runner always captures, so decode serially (eager steps).
-        if (bucket == 0u || !Qwen4BatchDecodeRunner::batch_decode_enabled() || (tp && !graphs_on())) {
+        if (Qwen4BatchDecodeRunner::bucket_of(static_cast<uint32_t>(live.size())) == 0u ||
+            !Qwen4BatchDecodeRunner::batch_decode_enabled() || (tp && !graphs_on())) {
             for (Active* ap : live) decode_one(*ap);
             return;
         }
@@ -6927,6 +6941,27 @@ struct Qwen4Engine::Impl {
                 return;
             }
         }
+        // Capacity is settled before anything is staged: a request that cannot get its page fails alone.
+        size_t n_live = 0u;
+        for (Active* ap : live) {
+            const uint32_t pos = ap->kv->seq_len;
+            Status         cs  = Status::Ok();
+            if (pos + 1u > cfg.max_model_len) {
+                cs = Status::Err(ErrorCode::ContextOverflow, "qwen4: context overflow in decode_batch");
+            } else {
+                cs = mgr->ensure_capacity(*ap->kv, std::min(pos + 1u + (mtp_on ? 1u : 0u), cfg.max_model_len));
+            }
+            if (cs.ok()) live[n_live++] = ap;
+            else finish(*ap, FinishReason::Error, {}, cs.message);
+        }
+        live.resize(n_live);
+        if (live.empty()) return;
+        if (live.size() == 1u) {
+            decode_one(*live[0]);
+            return;
+        }
+        const uint32_t B      = static_cast<uint32_t>(live.size());
+        const uint16_t bucket = Qwen4BatchDecodeRunner::bucket_of(B);
         for (Active* ap : live) {
             const Status fs = mtp_shadow_reserve(*ap); // uses the shared scratch: before any of this step's staging
             if (!fs.ok()) {
@@ -6937,22 +6972,11 @@ struct Qwen4Engine::Impl {
         auto* ids_host = static_cast<int32_t*>(sc.ids.host_ptr);
         for (uint32_t b = 0; b < B; ++b) {
             Active& a = *live[b];
-            const uint32_t pos_b = a.kv->seq_len;
-            if (pos_b + 1u > cfg.max_model_len) {
-                fail_all(Status::Err(ErrorCode::ContextOverflow, "qwen4: context overflow in decode_batch"));
-                return;
-            }
-            const uint32_t cap_rows = pos_b + 1u + (mtp_on ? 1u : 0u);
-            Status st = mgr->ensure_capacity(*a.kv, std::min(cap_rows, cfg.max_model_len));
-            if (!st.ok()) {
-                fail_all(st);
-                return;
-            }
             const int32_t tok_b = a.toks.back();
             ids_host[b] = tok_b;
             if (mc.ple.present) {
                 const auto t0 = Clock::now();
-                st = ple_gather_rows_cpu(
+                const Status st = ple_gather_rows_cpu(
                     w->ple, &tok_b, 1u, a.st->ple_ctx, mc.eos_id, ple_row_ids.data() + size_t(b) * kPleHeads,
                     static_cast<uint16_t*>(sc.ple_host[0].host_ptr) + size_t(b) * mc.ple.embed_dim);
                 ple_gather_ns.fetch_add(
@@ -7734,7 +7758,7 @@ struct Qwen4Engine::Impl {
             const uint32_t R_s      = lay.row_count[s];
             const uint32_t cap_rows = std::min(P_c + R_s + 1u, cfg.max_model_len);
             if (const Status es = mgr->ensure_capacity(*a.kv, cap_rows); !es.ok()) {
-                fail_all(es);
+                decode_batch(live); // nothing is staged yet; one-row steps need fewer pages and fail requests one by one
                 return;
             }
             if (used_morph[s] || lay.k_draft[s] == 0u) {
@@ -8150,8 +8174,11 @@ struct Qwen4Engine::Impl {
                 fail_all(cs);
                 return;
             }
-            sl.drafter.append_tokens(emitted_s[s], nc);
-            morph_observe_greedy(sl, dtok_s + 1, K_s, mb + off_s, R_s, accepted_s[s], emitted_s[s], nc, used_morph[s]);
+            const uint32_t n_out   = delivered_tokens(a, emitted_s[s], nc);
+            const uint32_t acc_out = host_sampling::delivered_accepts(accepted_s[s], n_out);
+            sl.drafter.append_tokens(emitted_s[s], n_out);
+            morph_observe_greedy(sl, dtok_s + 1, K_s, mb + off_s, n_out < nc ? n_out : R_s, acc_out, emitted_s[s], n_out,
+                                 used_morph[s]);
             if (K_s > 0u) {
                 if (!used_morph[s]) {
                     if (mtp_adapt_k3_v18_enabled()) a.k3.observe(accepted_s[s], K_s);
@@ -8164,11 +8191,11 @@ struct Qwen4Engine::Impl {
                 {
                     std::lock_guard<std::mutex> lk(state_mu);
                     metrics.spec_draft_tokens_total += K_s;
-                    metrics.spec_accepted_total += accepted_s[s];
+                    metrics.spec_accepted_total += acc_out;
                     metrics.spec_drafts_total += 1;
                 }
                 a.m.spec_proposed += K_s;
-                a.m.spec_accepted += accepted_s[s];
+                a.m.spec_accepted += acc_out;
                 a.m.spec_steps += 1;
             }
         }
@@ -8831,6 +8858,28 @@ struct Qwen4Engine::Impl {
         tp_ready.store(false, std::memory_order_release);
     }
 
+    // FIFO admission: the queue head waits while its prompt does not fit next to the running requests.
+    bool kv_headroom_for(const Pending& pd, const std::vector<Pending>& admit_now) const {
+        const uint32_t n_active = static_cast<uint32_t>(active.size() + admit_now.size());
+        if (n_active == 0u || mgr == nullptr) return true;
+        const bool no_pages = pd.req.sampling.max_tokens == 0u ||
+                              (pd.req.cancel_flag && pd.req.cancel_flag->load(std::memory_order_relaxed));
+        if (no_pages) return true; // admit_begin() finishes it without a slot
+        const uint32_t pt          = kv_pool_geometry(*mgr).page_tokens;
+        uint64_t       outstanding = 0u;
+        for (const Active& a : active) {
+            if (a.done) continue;
+            outstanding += cache::kv_outstanding_pages(a.prompt_len, a.kv != nullptr ? a.kv->full_page_ids.size() : 0u, pt);
+        }
+        for (const Pending& p : admit_now) {
+            outstanding += cache::kv_outstanding_pages(static_cast<uint32_t>(p.req.prompt_tokens.size()), 0u, pt);
+        }
+        const uint64_t need = cache::kv_admission_pages(static_cast<uint32_t>(pd.req.prompt_tokens.size()), n_active,
+                                                        outstanding, pt);
+        const uint32_t enough = static_cast<uint32_t>(std::min<uint64_t>(need, std::numeric_limits<uint32_t>::max()));
+        return cache::kv_admit(n_active, need, cache::kv_pool_obtainable_pages(*mgr, enough));
+    }
+
     void worker_loop() {
         for (;;) {
             std::vector<Pending> admit_now;
@@ -8846,7 +8895,8 @@ struct Qwen4Engine::Impl {
                 if (stop_req) break;
                 snap_done = false;
                 const size_t cap = std::min<size_t>(states.size(), kMaxDecodeBatch);
-                while (!idle && !pending.empty() && active.size() + admit_now.size() < cap) {
+                while (!idle && !pending.empty() && active.size() + admit_now.size() < cap &&
+                       kv_headroom_for(pending.front(), admit_now)) {
                     admit_now.push_back(std::move(pending.front()));
                     pending.pop_front();
                 }
@@ -9448,6 +9498,7 @@ Status Qwen4Engine::submit(GenerationRequest req, TokenCallback on_event) {
     for (int32_t t : req.prompt_tokens) {
         if (t < 0 || static_cast<uint32_t>(t) >= I.V) return Status::Err(ErrorCode::InvalidArgument, "qwen4: token id out of range");
     }
+    host_sampling::sanitize_sampling_params(&req.sampling);
     {
         std::lock_guard<std::mutex> lk(I.queue_mu);
         I.pending.push_back({std::move(req), std::move(on_event)});

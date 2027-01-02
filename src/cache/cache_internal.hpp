@@ -449,4 +449,8 @@ struct KVPoolPageStats {
 };
 KVPoolPageStats kv_pool_page_stats(const KVCacheManager& mgr);
 
+// Pages an allocation burst can get: free ones plus unreferenced prefix-cache pages (evictable). When at least `enough`
+// pages are free, that count is returned without scanning the pool.
+uint32_t kv_pool_obtainable_pages(const KVCacheManager& mgr, uint32_t enough);
+
 } // namespace stator::cache
