@@ -20,6 +20,7 @@
 #include "kernels/nc_wide_gdp.hpp"
 
 #include "format/hash.hpp"
+#include "kernels/host_sampling.hpp"
 #include "armature/morph_spec.hpp"
 #include "armature/recurrent_cache.hpp"
 #include "armature/spec_sampling.hpp"
@@ -351,8 +352,17 @@ struct TpSubmitWire {
     uint8_t  has_seed      = 0;
     uint8_t  ignore_eos    = 0;
     uint8_t  pad[2]        = {0, 0};
+    uint32_t min_tokens    = 0;
 };
 static_assert(std::is_trivially_copyable_v<TpSubmitWire>, "TpSubmitWire POD");
+
+// Cooperative cancellation between prefill chunks / serial decode steps. The TP leader (or TP=1) polls `flag`; the
+// verdict is broadcast, so both ranks leave at the same step boundary. `flag` is null on rank 1 and when the client gave
+// none, but both ranks always take part in the broadcast.
+struct NcCancelPoll {
+    const std::atomic<bool>* flag      = nullptr;
+    bool                     cancelled = false;
+};
 
 // Fixed-size descriptor blob for 1-sequence steps (prefill / decode / verify / MTP), uploaded via ONE async H2D.
 struct StepBlobLayout {
@@ -438,13 +448,32 @@ int32_t sample_host_row(const float* logits, uint32_t V, const SamplingParams& s
     return nc_sample_target(std::span<const float>(logits, V), sp, keyed, rng_state, pos, scratch);
 }
 
-bool is_stop_token(int32_t tok, const SamplingParams& sp) noexcept {
+// Stop-token membership alone (min_tokens not applied).
+bool is_stop_id(int32_t tok, const SamplingParams& sp) noexcept {
     if (sp.ignore_eos) return false;
     if (tok == kTokEos) return true;
     for (int32_t s : sp.stop_token_ids) {
         if (tok == s) return true;
     }
     return false;
+}
+
+// `gen_after` already counts `tok`.
+bool is_stop_token(int32_t tok, const SamplingParams& sp, uint32_t gen_after) noexcept {
+    return !host_sampling::min_tokens_blocks_stop(gen_after, sp.min_tokens) && is_stop_id(tok, sp);
+}
+
+// Matched drafts of the verified block `toks[0 .. matched]` that are delivered to the client (spec accounting only).
+uint32_t delivered_drafts(const int32_t* toks, uint32_t matched, uint32_t generated, uint32_t max_new,
+                          const SamplingParams& sp) {
+    const uint32_t budget = max_new > generated ? max_new - generated : 0u;
+    return host_sampling::delivered_accepts(
+        matched, host_sampling::deliverable_count(toks, matched + 1u, generated, sp.min_tokens, budget,
+                                                  [&](int32_t t) { return is_stop_id(t, sp); }));
+}
+
+bool cancel_requested(const GenerationRequest& req) noexcept {
+    return req.cancel_flag && req.cancel_flag->load(std::memory_order_relaxed);
 }
 
 } // namespace
@@ -2123,13 +2152,23 @@ struct NemoChonkEngine::Impl {
         return Status::Ok();
     }
 
+    // Lockstep cancellation point: rank 0 polls the client flag, every rank gets the same verdict.
+    Status poll_cancel(NcCancelPoll* cp) {
+        if (cp == nullptr || cp->cancelled) return Status::Ok();
+        uint32_t c = (cp->flag != nullptr && cp->flag->load(std::memory_order_relaxed)) ? 1u : 0u;
+        if (tp) NCE_TRY(comm->broadcast_bytes(&c, sizeof(c)));
+        cp->cancelled = c != 0u;
+        return Status::Ok();
+    }
+
     // Chunked trunk prefill of `slot` with `RecurrentPrefixCache` lookup/restore, `leading_system_tokens`
     // system-prompt pinning (`>= 1024` tokens), page-aligned snapshot capture (keeping `>= 1` tail token),
     // and intermediate MTP KV catch-up. Returns `first_tok` plus the final chunk's `(pos0, take)` so the caller
-    // can chain initial MTP drafts directly from the live `h_final_buf[0..take-1]`.
+    // can chain initial MTP drafts directly from the live `h_final_buf[0..take-1]`. `cancel` is polled before every
+    // chunk; once `cancel->cancelled` is set the slot is only partially prefilled and the caller must release it.
     Status prefill_trunk_slot(uint32_t slot, const int32_t* prompt_toks, uint32_t P, bool is_greedy, bool use_mtp,
                               const SamplingParams* sp, uint64_t* rng_state, int32_t* out_first_tok,
-                              uint32_t* out_last_pos0, uint32_t* out_last_take) {
+                              uint32_t* out_last_pos0, uint32_t* out_last_take, NcCancelPoll* cancel) {
         const uint32_t chunk = std::min<uint32_t>(cfg.prefill_chunk ? cfg.prefill_chunk : max_tokens, max_tokens);
         const uint32_t pt    = pool->config().page_tokens;
         const bool     mid_snap_ok = w10_chunk4k_on && prefix_cache_on && (pt > 0u) && (pool->snap_record(0u) >= 0);
@@ -2189,6 +2228,8 @@ struct NemoChonkEngine::Impl {
         uint32_t last_pos0 = 0;
         uint32_t last_take = P;
         while (pos < P) {
+            NCE_TRY(poll_cancel(cancel));
+            if (cancel != nullptr && cancel->cancelled) return Status::Ok();
             uint32_t take = std::min<uint32_t>(chunk, P - pos);
             if (prefix_cache_on && pt > 0u && !mid_snap_ok) {
                 if (sys_snap >= pt && pos < sys_snap && pos + take > sys_snap) {
@@ -2321,6 +2362,23 @@ struct NemoChonkEngine::Impl {
         return Status::Ok();
     }
 
+    // Terminal event of a cancelled request.
+    static void emit_cancelled(const TokenCallback& cb, RequestMetrics m, uint32_t P, uint32_t generated,
+                               Clock::time_point t_start, Clock::time_point t_first) {
+        if (!cb) return;
+        m.prompt_tokens     = P;
+        m.completion_tokens = generated;
+        if (generated > 0u) {
+            m.decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_first).count();
+        } else {
+            m.prompt_ms = std::chrono::duration<double, std::milli>(t_first - t_start).count();
+        }
+        TokenStreamEvent ev{};
+        ev.finish_reason = FinishReason::Cancelled;
+        ev.metrics       = m;
+        cb(ev);
+    }
+
     // Core synchronous execution of one request (called by worker on rank 0 and follower on rank 1).
     Status execute_request(const GenerationRequest& req, const TokenCallback& cb, uint64_t request_seed) {
         if (profile_on) reset_prof();
@@ -2370,8 +2428,13 @@ struct NemoChonkEngine::Impl {
         int32_t  first_tok       = 0;
         uint32_t last_pos0       = 0;
         uint32_t last_chunk_len  = P;
+        NcCancelPoll cancel{req.cancel_flag.get(), false};
         NCE_TRY(prefill_trunk_slot(slot, req.prompt_tokens.data(), P, is_greedy, use_mtp, &req.sampling, &rng_state,
-                                   &first_tok, &last_pos0, &last_chunk_len));
+                                   &first_tok, &last_pos0, &last_chunk_len, &cancel));
+        if (cancel.cancelled) {
+            emit_cancelled(cb, RequestMetrics{}, P, 0u, t_start, Clock::now());
+            return Status::Ok();
+        }
 
         const auto t_first = Clock::now();
         {
@@ -2391,7 +2454,7 @@ struct NemoChonkEngine::Impl {
             if (use_morph && (!tp || tp_leader())) all_tokens.push_back(tok);
             think_guard.observe(tok);
             rmet.reasoning_tokens = think_guard.reasoning;
-            const bool hit_stop = is_stop_token(tok, req.sampling);
+            const bool hit_stop = is_stop_token(tok, req.sampling, generated);
             const bool hit_len  = (!hit_stop && generated >= max_new);
             *stopped = hit_stop || hit_len;
             if (*stopped && (!tp || tp_leader())) morph_publish_completed(all_tokens);
@@ -2496,6 +2559,11 @@ struct NemoChonkEngine::Impl {
 
         // 2. Decode / speculative verify loop
         while (!stopped && cur_pos < cfg.max_model_len) {
+            NCE_TRY(poll_cancel(&cancel));
+            if (cancel.cancelled) {
+                emit_cancelled(cb, rmet, P, generated, t_start, t_first);
+                return Status::Ok();
+            }
             if (use_greedy_spec && !drafts.empty()) {
                 const uint32_t K = std::min<uint32_t>(static_cast<uint32_t>(drafts.size()),
                                                       std::min<uint32_t>(mtp_depth, cfg.max_model_len - cur_pos - 1u));
@@ -2529,7 +2597,8 @@ struct NemoChonkEngine::Impl {
                     {
                         std::lock_guard<std::mutex> lk(mu);
                         nc_record_spec_verify(&rmet, &spec_drafts_total_, &spec_proposed_total_, &spec_accepted_total_,
-                                              K, matched);
+                                              K, delivered_drafts(greedy_out.data(), matched, generated, max_new,
+                                                                  req.sampling));
                     }
 
                     std::vector<int32_t> emitted;
@@ -2623,7 +2692,8 @@ struct NemoChonkEngine::Impl {
                     {
                         std::lock_guard<std::mutex> lk(mu);
                         nc_record_spec_verify(&rmet, &spec_drafts_total_, &spec_proposed_total_, &spec_accepted_total_,
-                                              K, vw.matched);
+                                              K, delivered_drafts(vw.emitted, vw.matched, generated, max_new,
+                                                                  req.sampling));
                     }
 
                     uint32_t emitted_count = 0u;
@@ -3063,16 +3133,17 @@ struct NemoChonkEngine::Impl {
     Status cb_prefill_slot(uint32_t slot, const int32_t* prompt_toks, uint32_t P, uint32_t max_new, bool is_greedy,
                            bool use_mtp, const SamplingParams* sp, armature::cache::SampledWindow* sampled_win,
                            uint64_t* rng_state, int32_t* out_first_tok, std::vector<int32_t>* out_drafts,
-                           NcDraftLaw* out_law) {
+                           NcDraftLaw* out_law, NcCancelPoll* cancel) {
         int32_t  first_tok      = 0;
         uint32_t last_pos0      = 0;
         uint32_t last_chunk_len = P;
         NCE_TRY(prefill_trunk_slot(slot, prompt_toks, P, is_greedy, use_mtp, sp, rng_state, &first_tok, &last_pos0,
-                                   &last_chunk_len));
+                                   &last_chunk_len, cancel));
 
         if (out_first_tok) *out_first_tok = first_tok;
         if (out_drafts) out_drafts->clear();
         if (out_law) out_law->clear();
+        if (cancel != nullptr && cancel->cancelled) return Status::Ok();
 
         if (use_mtp && max_new > 1u) {
             std::vector<int32_t> mtp_toks(last_chunk_len);
@@ -3092,9 +3163,14 @@ struct NemoChonkEngine::Impl {
     // Continuous-batching primitive: ragged multi-sequence batched prefill across B >= 2 incoming slots.
     // Packs multiple incoming prompts into chunks of up to `prefill_chunk` tokens so MoE & dense weights are read
     // ONCE across the whole batch (eliminating serialized C=4 TTFT!). Identical on TP=2 rank 0 and rank 1.
+    // `cancel_flags` (rank 0; entries may be null) are polled before every chunk; a cancelled sequence that is still
+    // prefilling drops out of the remaining chunks on both ranks and is reported through bit i of `out_cancelled`.
     Status cb_prefill_batch(const uint32_t* slots, const int32_t* const* prompts, const uint32_t* lens, uint32_t B,
                             bool all_greedy, const SamplingParams* const* sps, uint64_t* rng_states,
-                            int32_t* out_first_toks) {
+                            int32_t* out_first_toks, const std::atomic<bool>* const* cancel_flags,
+                            uint64_t* out_cancelled) {
+        static_assert(kNcMaxBatchSeqs <= 64u, "cancel mask is 64-bit");
+        if (out_cancelled != nullptr) *out_cancelled = 0u;
         if (B == 0u) return Status::Ok();
         const uint32_t chunk = std::min<uint32_t>(cfg.prefill_chunk, max_tokens);
         std::vector<uint32_t> pos(B, 0u);
@@ -3140,6 +3216,25 @@ struct NemoChonkEngine::Impl {
             uint32_t fin_seq[kNcMaxBatchSeqs]{};
             uint32_t fin_row[kNcMaxBatchSeqs]{};
             uint32_t n_fin = 0u;
+
+            uint64_t cancel_mask = 0u;
+            bool     unfinished  = false;
+            for (uint32_t i = 0; i < B; ++i) {
+                if (pos[i] >= lens[i]) continue;
+                unfinished = true;
+                if (cancel_flags != nullptr && cancel_flags[i] != nullptr &&
+                    cancel_flags[i]->load(std::memory_order_relaxed)) {
+                    cancel_mask |= uint64_t{1} << i;
+                }
+            }
+            if (!unfinished) break;
+            if (tp) NCE_TRY(comm->broadcast_bytes(&cancel_mask, sizeof(cancel_mask)));
+            if (cancel_mask != 0u) {
+                for (uint32_t i = 0; i < B; ++i) {
+                    if ((cancel_mask >> i) & 1u) pos[i] = lens[i];
+                }
+                if (out_cancelled != nullptr) *out_cancelled |= cancel_mask;
+            }
 
             for (uint32_t i = 0; i < B && R < chunk; ++i) {
                 if (pos[i] >= lens[i]) continue;
@@ -3292,6 +3387,7 @@ struct NemoChonkEngine::Impl {
                     req.sampling.seed        = sw.seed;
                     req.sampling.has_seed    = sw.has_seed != 0u;
                     req.sampling.ignore_eos  = sw.ignore_eos != 0u;
+                    req.sampling.min_tokens  = sw.min_tokens;
                     size_t off = sizeof(sw);
                     req.prompt_tokens.resize(sw.n_prompt);
                     std::memcpy(req.prompt_tokens.data(), payload.data() + off, sw.n_prompt * 4u);
@@ -3322,8 +3418,10 @@ struct NemoChonkEngine::Impl {
                     }
                     if (st_f.ok()) st_f = pool->allocate_slot(aw.slot);
                     if (st_f.ok()) {
+                        NcCancelPoll cancel{};
                         st_f = cb_prefill_slot(aw.slot, ptoks, aw.n_prompt, aw.max_new, aw.is_greedy != 0u,
-                                               aw.use_mtp != 0u, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+                                               aw.use_mtp != 0u, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                               &cancel);
                     }
                     if (!st_f.ok()) {
                         std::fprintf(stderr, "[nemochonk rank %u] follower CbAdmit error: %s\n",
@@ -3365,7 +3463,8 @@ struct NemoChonkEngine::Impl {
                         st_f = pool->allocate_slot(slots[i]);
                     }
                     if (st_f.ok()) {
-                        st_f = cb_prefill_batch(slots, pptrs, lens, B, hdr.all_greedy != 0u, nullptr, nullptr, nullptr);
+                        st_f = cb_prefill_batch(slots, pptrs, lens, B, hdr.all_greedy != 0u, nullptr, nullptr, nullptr,
+                                                nullptr, nullptr);
                     }
                     if (!st_f.ok()) {
                         std::fprintf(stderr, "[nemochonk rank %u] follower CbAdmitBatch error: %s\n",
@@ -3532,7 +3631,7 @@ struct NemoChonkEngine::Impl {
                 if (morph_active_for_slot(s.slot)) s.all_tokens.push_back(tok);
                 s.think_guard.observe(tok);
                 s.rmet.reasoning_tokens = s.think_guard.reasoning;
-                const bool hit_stop = is_stop_token(tok, s.req.sampling);
+                const bool hit_stop = is_stop_token(tok, s.req.sampling, s.generated);
                 const bool hit_len  = (!hit_stop && s.generated >= s.max_new);
                 *stopped = hit_stop || hit_len;
                 {
@@ -3555,6 +3654,27 @@ struct NemoChonkEngine::Impl {
                 }
             };
 
+            // Step boundary: finish cancelled sequences and free their slots (CbRelease keeps rank 1 in lockstep).
+            auto sweep_cancelled = [&]() {
+                size_t w = 0;
+                for (size_t i = 0; i < active.size(); ++i) {
+                    ActiveSeq& s = active[i];
+                    if (cancel_requested(s.req)) {
+                        if (cb_mtp_defer.slot == s.slot) cb_mtp_defer.reset();
+                        release_slot(s.slot);
+                        {
+                            std::lock_guard<std::mutex> lk(mu);
+                            if (requests_running_ > 0u) --requests_running_;
+                        }
+                        emit_cancelled(s.cb, s.rmet, s.rmet.prompt_tokens, s.generated, s.t_first, s.t_first);
+                        continue;
+                    }
+                    if (w != i) active[w] = std::move(active[i]);
+                    ++w;
+                }
+                active.resize(w);
+            };
+
             while (true) {
                 std::vector<PendingReq> incoming;
                 {
@@ -3572,6 +3692,16 @@ struct NemoChonkEngine::Impl {
                 }
 
                 std::lock_guard<std::mutex> ex(exec_mu);
+
+                // 0. Requests cancelled while decoding or still queued leave before any GPU work.
+                sweep_cancelled();
+                std::erase_if(incoming, [&](PendingReq& item) {
+                    if (!cancel_requested(item.req)) return false;
+                    const auto now = Clock::now();
+                    emit_cancelled(item.cb, RequestMetrics{}, static_cast<uint32_t>(item.req.prompt_tokens.size()), 0u,
+                                   now, now);
+                    return true;
+                });
 
                 // 1. Admit newly queued requests (prefill immediately so they join the active batch)
                 if (!incoming.empty()) {
@@ -3644,6 +3774,8 @@ struct NemoChonkEngine::Impl {
                             const SamplingParams* b_sps[kNcMaxBatchSeqs]{};
                             uint64_t              b_rngs[kNcMaxBatchSeqs]{};
                             int32_t               b_first[kNcMaxBatchSeqs]{};
+                            const std::atomic<bool>* b_cancel[kNcMaxBatchSeqs]{};
+                            uint64_t              cancelled = 0u;
                             uint64_t              tot_toks = 0u;
                             for (uint32_t i = 0; i < B; ++i) {
                                 b_slots[i] = entries[i].slot;
@@ -3651,6 +3783,7 @@ struct NemoChonkEngine::Impl {
                                 b_ptrs[i]  = entries[i].item.req.prompt_tokens.data();
                                 b_sps[i]   = &entries[i].item.req.sampling;
                                 b_rngs[i]  = entries[i].rng_state;
+                                b_cancel[i] = entries[i].item.req.cancel_flag.get();
                                 all_g      = all_g && entries[i].is_greedy;
                                 tot_toks  += entries[i].P;
                             }
@@ -3680,7 +3813,8 @@ struct NemoChonkEngine::Impl {
                                 (void)comm->broadcast_bytes(payload.data(), payload.size());
                             }
                             const Status st_bp =
-                                cb_prefill_batch(b_slots, b_ptrs, b_lens, B, all_g, b_sps, b_rngs, b_first);
+                                cb_prefill_batch(b_slots, b_ptrs, b_lens, B, all_g, b_sps, b_rngs, b_first, b_cancel,
+                                                 &cancelled);
                             const auto t_first = Clock::now();
                             if (!st_bp.ok()) {
                                 for (uint32_t i = 0; i < B; ++i) {
@@ -3693,11 +3827,20 @@ struct NemoChonkEngine::Impl {
                                     }
                                 }
                             } else {
+                                for (uint32_t i = 0; i < B; ++i) {
+                                    if ((cancelled >> i) & 1u) tot_toks -= entries[i].P;
+                                }
                                 {
                                     std::lock_guard<std::mutex> lk(mu);
                                     prompt_tokens_total_ += tot_toks;
                                 }
                                 for (uint32_t i = 0; i < B; ++i) {
+                                    if ((cancelled >> i) & 1u) {
+                                        release_slot(entries[i].slot);
+                                        emit_cancelled(entries[i].item.cb, RequestMetrics{}, entries[i].P, 0u,
+                                                       entries[i].t_start, t_first);
+                                        continue;
+                                    }
                                     ActiveSeq seq{};
                                     seq.req                = std::move(entries[i].item.req);
                                     seq.cb                 = std::move(entries[i].item.cb);
@@ -3817,6 +3960,7 @@ struct NemoChonkEngine::Impl {
                         armature::cache::SampledWindow           sampled_win(make_nc_sampled_window_cfg(mtp_depth));
                         Status                                   st_pf               = Status::Ok();
                         bool                                     ingested_first_tok  = false;
+                        NcCancelPoll                             cancel{item.req.cancel_flag.get(), false};
 
                         if (!tp && admit_greedy_mtp && use_morph) {
                             cb_mtp_defer.reset();
@@ -3824,8 +3968,8 @@ struct NemoChonkEngine::Impl {
                             uint32_t last_chunk_len = P;
                             st_pf = prefill_trunk_slot(slot, item.req.prompt_tokens.data(), P, /*is_greedy=*/true,
                                                        /*use_mtp=*/true, &item.req.sampling, &rng_state, &first_tok,
-                                                       &last_pos0, &last_chunk_len);
-                            if (st_pf.ok()) {
+                                                       &last_pos0, &last_chunk_len, &cancel);
+                            if (st_pf.ok() && !cancel.cancelled) {
                                 morph_observe_and_ingest_one(slot, first_tok, /*is_greedy=*/true);
                                 ingested_first_tok = true;
                                 std::vector<int32_t> mtp_toks(last_chunk_len);
@@ -3857,7 +4001,7 @@ struct NemoChonkEngine::Impl {
                         } else {
                             st_pf = cb_prefill_slot(slot, item.req.prompt_tokens.data(), P, max_new, is_greedy,
                                                     admit_mtp, &item.req.sampling, &sampled_win, &rng_state,
-                                                    &first_tok, &drafts, &draft_law);
+                                                    &first_tok, &drafts, &draft_law, &cancel);
                         }
                         if (!st_pf.ok()) {
                             cb_mtp_defer.reset();
@@ -3872,6 +4016,12 @@ struct NemoChonkEngine::Impl {
                         }
 
                         const auto t_first = Clock::now();
+                        if (cancel.cancelled) {
+                            cb_mtp_defer.reset();
+                            release_slot(slot);
+                            emit_cancelled(item.cb, RequestMetrics{}, P, 0u, t_start, t_first);
+                            continue;
+                        }
                         {
                             std::lock_guard<std::mutex> lk(mu);
                             prompt_tokens_total_ += P;
@@ -3958,6 +4108,7 @@ struct NemoChonkEngine::Impl {
                     }
                 }
 
+                sweep_cancelled();  // a prefill above may have taken seconds
                 if (active.empty()) {
                     std::lock_guard<std::mutex> lk(mu);
                     requests_running_ = 0u;
@@ -4034,7 +4185,9 @@ struct NemoChonkEngine::Impl {
                         {
                             std::lock_guard<std::mutex> lk(mu);
                             nc_record_spec_verify(&s.rmet, &spec_drafts_total_, &spec_proposed_total_,
-                                                  &spec_accepted_total_, K, matched);
+                                                  &spec_accepted_total_, K,
+                                                  delivered_drafts(greedy_out.data(), matched, s.generated, s.max_new,
+                                                                   s.req.sampling));
                         }
                         bool     stopped       = false;
                         uint32_t emitted_count = 0u;
@@ -4197,7 +4350,9 @@ struct NemoChonkEngine::Impl {
                         {
                             std::lock_guard<std::mutex> lk(mu);
                             nc_record_spec_verify(&s.rmet, &spec_drafts_total_, &spec_proposed_total_,
-                                                  &spec_accepted_total_, K, matched);
+                                                  &spec_accepted_total_, K,
+                                                  delivered_drafts(vw.emitted, matched, s.generated, s.max_new,
+                                                                   s.req.sampling));
                         }
                     } else {
                         vw.matched = 0u;
@@ -4381,6 +4536,10 @@ struct NemoChonkEngine::Impl {
                         ev.error_message = vst.message;
                         item.cb(ev);
                     }
+                } else if (cancel_requested(item.req)) {
+                    const auto now = Clock::now();
+                    emit_cancelled(item.cb, RequestMetrics{}, static_cast<uint32_t>(item.req.prompt_tokens.size()), 0u,
+                                   now, now);
                 } else {
                 const uint64_t request_seed = armature::resolve_request_seed(item.req.sampling, item.req.request_id);
                 if (tp_leader()) {
@@ -4396,6 +4555,7 @@ struct NemoChonkEngine::Impl {
                     sw.seed        = request_seed;  // resolved once on rank 0
                     sw.has_seed    = item.req.sampling.has_seed ? 1u : 0u;
                     sw.ignore_eos  = item.req.sampling.ignore_eos ? 1u : 0u;
+                    sw.min_tokens  = item.req.sampling.min_tokens;
                     // pad[0] tells rank 1 the request is not device-greedy (logit_bias or think guard).
                     sw.pad[0] = (item.req.sampling.logit_bias.empty() && !think_guarded(item.req.sampling)) ? 0u : 1u;
                     std::vector<uint8_t> payload(sizeof(sw) + (sw.n_prompt + sw.n_stops) * 4u);
@@ -4859,6 +5019,9 @@ Status NemoChonkEngine::submit(GenerationRequest req, TokenCallback on_event) {
         return Status::Err(ErrorCode::BackendError, "nemochonk: engine not started");
     }
     if (I.tp_follower()) return Status::Err(ErrorCode::Unsupported, "nemochonk tp: submit runs on rank 0 only");
+    if (!req.json_schema.empty()) {
+        return Status::Err(ErrorCode::Unsupported, "nemochonk: response_format json_schema is not supported");
+    }
     NCE_TRY(nc_validate_prompt_tokens(req.prompt_tokens, I.mc.vocab_size, I.cfg.max_model_len,
                                       /*allow_exact_max=*/false, "nemochonk"));
     {

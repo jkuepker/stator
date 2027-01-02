@@ -28,6 +28,7 @@
 
 #include "cache/kv_pool_views.hpp"
 #include "format/hash.hpp"
+#include "kernels/host_sampling.hpp"
 
 #include "armature/morph_spec.hpp"
 
@@ -173,45 +174,9 @@ std::vector<LogprobEntry> logprob_row(const float* l, uint32_t V, uint32_t top_k
     return out;
 }
 
-// Sampling distribution after temperature / top-k / min-p / top-p (the same order the shared sampler applies), as F32.
-// Used only for the MTP draft distribution q of the T > 0 exact-rejection path (host-side, K rows per step).
-void filtered_probs(const float* l, uint32_t V, const SamplingParams& sp, float* out) {
-    std::vector<int32_t> order(V);
-    for (uint32_t i = 0; i < V; ++i) order[i] = static_cast<int32_t>(i);
-    uint32_t keep = V;
-    if (sp.top_k > 0) keep = std::min<uint32_t>(keep, static_cast<uint32_t>(sp.top_k));
-    auto better = [&](int32_t a, int32_t b) { return l[a] > l[b] || (l[a] == l[b] && a < b); };
-    std::partial_sort(order.begin(), order.begin() + keep, order.end(), better);
-    const double inv_t = 1.0 / std::max(1e-6, double(sp.temperature));
-    const double mx = double(l[order[0]]) * inv_t;
-    std::vector<double> pr(keep);
-    double sum = 0.0;
-    for (uint32_t i = 0; i < keep; ++i) {
-        pr[i] = std::exp(double(l[order[i]]) * inv_t - mx);
-        sum += pr[i];
-    }
-    if (sp.min_p > 0.0f) {
-        const double thr = double(sp.min_p) * (pr[0] / sum);
-        uint32_t k2 = 0;
-        while (k2 < keep && pr[k2] / sum >= thr) ++k2;
-        keep = std::max<uint32_t>(1u, k2);
-    }
-    if (sp.top_p < 1.0f) {
-        double tot = 0.0, cum = 0.0;
-        for (uint32_t i = 0; i < keep; ++i) tot += pr[i];
-        uint32_t k3 = 0;
-        while (k3 < keep) {
-            cum += pr[k3] / tot;
-            ++k3;
-            if (cum >= double(sp.top_p)) break;
-        }
-        keep = std::max<uint32_t>(1u, k3);
-    }
-    double tot = 0.0;
-    for (uint32_t i = 0; i < keep; ++i) tot += pr[i];
-    std::fill(out, out + V, 0.0f);
-    for (uint32_t i = 0; i < keep; ++i) out[order[i]] = static_cast<float>(pr[i] / tot);
-}
+// T > 0 distributions sampled on the host: the MTP draft distribution q and the SoloSpec verify target. Same filter
+// semantics as the GPU sampler (logit_bias -> top_k -> top_p -> min_p, NaN logits excluded).
+using host_sampling::filtered_probs;
 
 // Kernel dispatcher (kernels lane, verified against swarm-qw4-kernels `qwen4_kernels.hpp`): `Qwen4Kernels::<op>(CudaStream&, args)`.
 using Kern = Qwen4Kernels;
@@ -6548,7 +6513,7 @@ struct Qwen4Engine::Impl {
     bool cancelled(const Active& a) const noexcept { return tp ? a.tp_cancel : cancel_flag_set(a); }
 
     bool is_stop(int32_t tok, const SamplingParams& sp, uint32_t gen_after) const {
-        if (sp.ignore_eos || gen_after <= sp.min_tokens) return false;
+        if (sp.ignore_eos || host_sampling::min_tokens_blocks_stop(gen_after, sp.min_tokens)) return false;
         if (tok == mc.eos_id || (mc.im_end_id >= 0 && tok == mc.im_end_id)) return true;
         for (int32_t s : sp.stop_token_ids) {
             if (tok == s) return true;
@@ -6641,6 +6606,10 @@ struct Qwen4Engine::Impl {
         }
         if (a.req.cancel_flag && a.req.cancel_flag->load(std::memory_order_relaxed)) {
             finish(a, FinishReason::Cancelled, {});
+            return false;
+        }
+        if (a.req.sampling.max_tokens == 0u) {
+            finish(a, FinishReason::Length, {}); // nothing to generate: no slot, no prefill, no TP command
             return false;
         }
         a.seq_id = next_seq_id++;
@@ -9469,6 +9438,9 @@ Status Qwen4Engine::submit(GenerationRequest req, TokenCallback on_event) {
         return Status::Err(ErrorCode::InvalidArgument, "qwen4 tp: rank > 0 follows rank 0; submit requests to rank 0");
     }
     if (!I.running.load()) return Status::Err(ErrorCode::InvalidArgument, "qwen4: engine not started");
+    if (!req.json_schema.empty()) {
+        return Status::Err(ErrorCode::Unsupported, "qwen4: response_format json_schema is not supported");
+    }
     if (req.prompt_tokens.empty()) return Status::Err(ErrorCode::InvalidArgument, "qwen4: empty prompt");
     if (req.prompt_tokens.size() + 1u > I.cfg.max_model_len) {
         return Status::Err(ErrorCode::ContextOverflow, "qwen4: prompt exceeds max_model_len");

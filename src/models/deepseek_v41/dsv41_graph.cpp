@@ -36,6 +36,7 @@
 #include "kernels/dsv41_kernels.hpp"
 
 #include "format/hash.hpp"
+#include "kernels/host_sampling.hpp"
 
 #include "stator/collective.hpp"
 #include "stator/cuda_ctx.hpp"
@@ -1798,16 +1799,23 @@ struct DeepSeekV41Engine::Impl {
         return a.req.cancel_flag && a.req.cancel_flag->load(std::memory_order_relaxed);
     }
 
-    bool is_stop(const Active& a, int32_t tok) const {
-        const SamplingParams& sp = a.req.sampling;
-        if (a.gen < sp.min_tokens) return false;
+    // Stop-token membership alone (min_tokens not applied).
+    bool is_stop_id(const SamplingParams& sp, int32_t tok) const {
         if (!sp.ignore_eos && tok == mc.eos_token_id) return true;
         return std::find(sp.stop_token_ids.begin(), sp.stop_token_ids.end(), tok) != sp.stop_token_ids.end();
     }
 
-    uint32_t remaining(const Active& a) const {
+    // `a.gen` already counts `tok`.
+    bool is_stop(const Active& a, int32_t tok) const {
+        const SamplingParams& sp = a.req.sampling;
+        return !host_sampling::min_tokens_blocks_stop(a.gen, sp.min_tokens) && is_stop_id(sp, tok);
+    }
+
+    // `undelivered`: committed rows whose tokens were not emitted yet (the cursor runs ahead inside a verified block).
+    uint32_t remaining(const Active& a, uint32_t undelivered = 0u) const {
         const uint32_t by_tokens = a.req.sampling.max_tokens > a.gen ? a.req.sampling.max_tokens - a.gen : 0u;
-        const uint32_t seq = a.slot < slots.size() ? slots[a.slot]->cursor().seq_len : 0u;
+        const uint32_t cur_len = a.slot < slots.size() ? slots[a.slot]->cursor().seq_len : 0u;
+        const uint32_t seq = cur_len > undelivered ? cur_len - undelivered : 0u;
         const uint32_t by_ctx = cfg.max_model_len > seq + 1u ? cfg.max_model_len - seq - 1u : 0u;
         return std::min(by_tokens, by_ctx);
     }
@@ -1878,8 +1886,8 @@ struct DeepSeekV41Engine::Impl {
         }
     }
 
-    // Emit one token; true when the request finished.
-    bool emit(Active& a, int32_t tok) {
+    // Emit one token; true when the request finished. `undelivered`: later tokens of the same verified block.
+    bool emit(Active& a, int32_t tok, uint32_t undelivered = 0u) {
         a.toks.push_back(tok);
         a.comp.push_back(engram_on ? engram->compress(tok) : kEngramDead);
         a.gen += 1u;
@@ -1892,7 +1900,7 @@ struct DeepSeekV41Engine::Impl {
         FinishReason fr = FinishReason::None;
         if (is_stop(a, tok)) fr = FinishReason::Stop;
         else if (a.cancel_latched) fr = FinishReason::Cancelled;
-        else if (remaining(a) == 0u) fr = FinishReason::Length;
+        else if (remaining(a, undelivered) == 0u) fr = FinishReason::Length;
         if (fr != FinishReason::None) {
             finish(a, fr, {tok});
             return true;
@@ -1918,6 +1926,10 @@ struct DeepSeekV41Engine::Impl {
         if (a.prompt_len == 0u || a.prompt_len + 1u > cfg.max_model_len) {
             finish(a, FinishReason::Error, {}, a.prompt_len == 0u ? "deepseek_v41: empty prompt"
                                                                   : "deepseek_v41: prompt exceeds max_model_len");
+            return false;
+        }
+        if (a.req.sampling.max_tokens == 0u) {
+            finish(a, FinishReason::Length, {});  // nothing to generate: no slot, no prefill, no TP command
             return false;
         }
         uint32_t slot = 0;
@@ -2189,7 +2201,14 @@ struct DeepSeekV41Engine::Impl {
         Dsv41KvState* st = slots[a.slot].get();
         const uint32_t k = d.k;
         const uint32_t n_commit = n_emit;  // anchor + accepted drafts (rows whose inputs were correct)
-        const uint32_t accepted = k > 0u ? n_commit - 1u : 0u;
+        // Spec accounting counts only the accepted drafts emit() will deliver (a block may end early on a stop token or on
+        // the token budget). Evaluated before the commit below advances the cursor.
+        const SamplingParams& sp = a.req.sampling;
+        const uint32_t budget = a.cancel_latched ? 1u : remaining(a);
+        const uint32_t delivered =
+            host_sampling::deliverable_count(out, n_emit, a.gen, sp.min_tokens, budget,
+                                             [&](int32_t t) { return is_stop_id(sp, t); });
+        const uint32_t accepted = k > 0u ? host_sampling::delivered_accepts(n_commit - 1u, delivered) : 0u;
         int64_t committed_c[kMaxTokensPerStep] = {};
         for (uint32_t i = 0; i < n_commit; ++i) {
             committed_c[i] = engram_on ? engram->compress(d.rows_ids[i]) : kEngramDead;
@@ -2232,7 +2251,7 @@ struct DeepSeekV41Engine::Impl {
         // Emit anchor successors: the accepted drafts then the corrected / bonus token (the next anchor).
         for (uint32_t i = 0; i < n_emit; ++i) {
             if (a.done) break;
-            if (emit(a, out[i])) break;
+            if (emit(a, out[i], n_emit - 1u - i)) break;
         }
         return Status::Ok();
     }
@@ -3234,6 +3253,9 @@ Status DeepSeekV41Engine::submit(GenerationRequest req, TokenCallback on_event) 
         return Status::Err(ErrorCode::InvalidArgument, "deepseek_v41 tp: rank > 0 follows rank 0; submit to rank 0");
     }
     if (!I.running.load()) return Status::Err(ErrorCode::InvalidArgument, "deepseek_v41: engine not started");
+    if (!req.json_schema.empty()) {
+        return Status::Err(ErrorCode::Unsupported, "deepseek_v41: response_format json_schema is not supported");
+    }
     if (req.prompt_tokens.empty()) return Status::Err(ErrorCode::InvalidArgument, "deepseek_v41: empty prompt");
     if (req.prompt_tokens.size() + 1u > I.cfg.max_model_len) {
         return Status::Err(ErrorCode::ContextOverflow, "deepseek_v41: prompt exceeds max_model_len");

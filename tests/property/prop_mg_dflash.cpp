@@ -449,7 +449,7 @@ bool emit_rule(GenState& g, const ParityInput& in, int32_t tok) {
     const bool stop_tok = (!in.ignore_eos && (tok == int32_t(in.eos) || tok == int32_t(in.eot))) || tok == in.user_stop;
     const uint32_t by_tokens = in.max_tokens > g.gen ? in.max_tokens - g.gen : 0u;
     const uint32_t by_ctx    = in.max_model_len > g.seq + 1u ? in.max_model_len - g.seq - 1u : 0u;
-    if (g.gen >= in.min_tokens && stop_tok) {
+    if (g.gen > in.min_tokens && stop_tok) {
         g.fin = Fin::Stop;
         return true;
     }
