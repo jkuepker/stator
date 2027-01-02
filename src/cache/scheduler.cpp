@@ -39,6 +39,7 @@ armature::EngineConfig to_armature_config(const EngineConfig& c) {
     a.max_num_seqs          = c.max_num_seqs;
     a.prefill_chunk         = c.prefill_chunk;
     a.busy_chunk            = c.busy_chunk;
+    a.kv_page_tokens        = c.kv_page_tokens;
     a.enable_prefix_cache   = c.enable_prefix_cache;
     a.enable_ring_snapshots = c.enable_ring_snapshots;
     a.strict_rows_exact     = c.strict_rows_exact;
@@ -118,6 +119,11 @@ struct ContinuousBatchScheduler::Impl final : armature::cache::SchedulerKVBacken
 
     uint32_t pages_used() const noexcept override { return mgr.pages_used(); }
     uint32_t pages_total() const noexcept override { return mgr.pages_total(); }
+    uint32_t pages_free() const noexcept override {
+        const uint32_t total = mgr.pages_total();
+        const uint32_t used  = mgr.pages_used();
+        return total > used ? total - used : 0u;
+    }
     uint64_t ssd_hits_total() const noexcept override { return mgr.ssd_hits_total(); }
     uint64_t ssd_read_bytes_total() const noexcept override { return mgr.ssd_read_bytes_total(); }
     double   ssd_read_seconds_total() const noexcept override { return mgr.ssd_read_seconds_total(); }
