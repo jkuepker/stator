@@ -114,6 +114,7 @@ public:
     Status eval_prompt_logprobs(const std::vector<int32_t>& prompt_tokens, uint32_t top_k,
                                 PromptLogprobsResult* out) override;
     Status set_runtime_ab_flags(bool spec_enabled, bool head_screen_enabled, float cut_override) override;
+    armature::RuntimeAbFlags runtime_ab_flags() const override;
     PrometheusSnapshot      metrics_snapshot() const override;
     std::vector<SlotStatus> slots_status() const override;
     ServerInfo              server_info() const override;

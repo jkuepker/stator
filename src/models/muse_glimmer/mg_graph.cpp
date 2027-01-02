@@ -6171,6 +6171,17 @@ Status MuseGlimmerEngine::set_runtime_ab_flags(bool spec_enabled, bool, float) {
     return Status::Ok();
 }
 
+armature::RuntimeAbFlags MuseGlimmerEngine::runtime_ab_flags() const {
+    armature::RuntimeAbFlags f;
+    f.spec_enabled        = impl_->spec_rt.load(std::memory_order_relaxed);
+    f.head_screen_enabled = impl_->df != nullptr && impl_->df->head_screen_enabled();
+    return f;
+}
+
+armature::cache::MorphSessionCorpus* MuseGlimmerEngine::morph_corpus() noexcept {
+    return impl_ ? impl_->morph_corpus.get() : nullptr;
+}
+
 PrometheusSnapshot MuseGlimmerEngine::metrics_snapshot() const {
     const Impl& I = *impl_;
     PrometheusSnapshot s;

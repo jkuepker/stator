@@ -9537,6 +9537,18 @@ Status Qwen4Engine::set_runtime_ab_flags(bool spec_enabled, bool, float) {
     return Status::Ok();
 }
 
+armature::RuntimeAbFlags Qwen4Engine::runtime_ab_flags() const {
+    armature::RuntimeAbFlags f;
+    f.spec_enabled        = impl_->spec_rt.load(std::memory_order_relaxed);
+    f.head_screen_enabled = impl_->head_screen.valid() && Qwen4CudaGraphRunner::head_screen_enabled();
+    return f;
+}
+
+armature::cache::MorphSessionCorpus* Qwen4Engine::morph_corpus() noexcept {
+    // TP = 2: an HTTP ingest would reach rank 0's corpus only, so the ranks could draft differently.
+    return (impl_ && !impl_->tp) ? impl_->morph_corpus.get() : nullptr;
+}
+
 PrometheusSnapshot Qwen4Engine::metrics_snapshot() const {
     const Impl& I = *impl_;
     PrometheusSnapshot s;

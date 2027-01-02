@@ -11,6 +11,7 @@
 #include "armature/spec_sampling.hpp"
 #include "armature/tokenizer.hpp"
 #include "armature/types.hpp"
+#include "stator/types.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -211,6 +212,18 @@ inline std::vector<int32_t> nc_collect_stop_ids(const armature::SamplingParams* 
         }
     }
     return stops;
+}
+
+// Drafters a runtime A/B toggle may switch on: only the one the engine started with. MTP buffers and the MTP KV layer
+// exist only under `--spec mtp`, so any other mode must never turn MTP on.
+struct NcAbSpecFlags {
+    bool mtp    = false;
+    bool suffix = false;
+};
+
+constexpr NcAbSpecFlags nc_ab_spec_flags(bool spec_enabled, stator::SpecMode mode, bool has_mtp) noexcept {
+    return {spec_enabled && mode == stator::SpecMode::Mtp && has_mtp,
+            spec_enabled && mode == stator::SpecMode::SuffixOnly};
 }
 
 }  // namespace stator::nemochonk
