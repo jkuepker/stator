@@ -6,6 +6,7 @@
 //      capture & restore delegated to the family `RecurrentStateCodec` (opaque sectioned snapshots).
 
 #include "cache_internal.hpp"
+#include "kv_codec_helpers.hpp"
 #include "kv_pool_views.hpp"
 
 #include <algorithm>
@@ -48,16 +49,11 @@ namespace stator::cache {
 namespace quant {
 
 void wht128_inplace(float x[128]) noexcept {
-    for (size_t len = 1; len < 128; len <<= 1) {
-        for (size_t i = 0; i < 128; i += (len << 1)) {
-            for (size_t j = 0; j < len; ++j) {
-                const float u = x[i + j];
-                const float v = x[i + len + j];
-                x[i + j]       = u + v;
-                x[i + len + j] = u - v;
-            }
-        }
+    if (wht128_needs_fp64(x)) {
+        wht128_inplace_fp64(x);
+        return;
     }
+    wht128_butterfly(x);
     constexpr float kInvSqrt128 = 0.08838834764831845f; // 1.0f / sqrt(128.0f)
     for (size_t i = 0; i < 128; ++i) {
         x[i] *= kInvSqrt128;
@@ -176,18 +172,13 @@ void quantize_q8_blocks(const float* in, uint32_t num_elems, uint32_t block_size
     const uint32_t num_blocks = num_elems / block_size;
     for (uint32_t b = 0; b < num_blocks; ++b) {
         const float* blk = in + b * block_size;
-        float amax = 0.0f;
-        for (uint32_t i = 0; i < block_size; ++i) {
-            amax = std::max(amax, std::fabs(blk[i]));
-        }
-        const uint16_t s_fp16 = fp32_to_fp16(amax / 127.0f);
+        const uint16_t s_fp16 = fp32_to_fp16(kv_block_scale(kv_block_amax(blk, block_size), 127.0f));
         out_scales[b] = s_fp16;
         const float s_f32 = fp16_to_fp32(s_fp16);
         const float inv   = (s_f32 > 0.0f) ? (1.0f / s_f32) : 0.0f;
         int8_t* q_blk = out_codes + b * block_size;
         for (uint32_t i = 0; i < block_size; ++i) {
-            const float scaled = std::clamp(std::rint(blk[i] * inv), -127.0f, 127.0f);
-            q_blk[i] = static_cast<int8_t>(scaled);
+            q_blk[i] = static_cast<int8_t>(kv_block_code(blk[i], inv, -127.0f, 127.0f));
         }
     }
 }
@@ -210,18 +201,14 @@ void quantize_q4_b32(const float* in, uint32_t num_elems, uint8_t* out_packed, u
     const uint32_t num_blocks = num_elems / kBlock;
     for (uint32_t b = 0; b < num_blocks; ++b) {
         const float* blk = in + b * kBlock;
-        float amax = 0.0f;
-        for (uint32_t i = 0; i < kBlock; ++i) {
-            amax = std::max(amax, std::fabs(blk[i]));
-        }
-        const uint16_t s_fp16 = fp32_to_fp16(amax / 7.0f);
+        const uint16_t s_fp16 = fp32_to_fp16(kv_block_scale(kv_block_amax(blk, kBlock), 7.0f));
         out_scales[b] = s_fp16;
         const float s_f32 = fp16_to_fp32(s_fp16);
         const float inv   = (s_f32 > 0.0f) ? (1.0f / s_f32) : 0.0f;
         uint8_t* p_blk = out_packed + b * (kBlock / 2);
         for (uint32_t i = 0; i < kBlock; i += 2) {
-            const int q0 = static_cast<int>(std::clamp(std::rint(blk[i] * inv), -8.0f, 7.0f)) + 8;
-            const int q1 = static_cast<int>(std::clamp(std::rint(blk[i + 1] * inv), -8.0f, 7.0f)) + 8;
+            const int q0 = kv_block_code(blk[i], inv, -8.0f, 7.0f) + 8;
+            const int q1 = kv_block_code(blk[i + 1], inv, -8.0f, 7.0f) + 8;
             p_blk[i / 2] = static_cast<uint8_t>((q0 & 0xF) | ((q1 & 0xF) << 4));
         }
     }
@@ -567,16 +554,23 @@ public:
         }
         std::unique_lock<std::mutex> lock(mu_);
         const uint32_t needed_pages = (target_len + geom_.page_tokens - 1u) / geom_.page_tokens;
-        bool mutated = false;
+        bool mutated  = false;
+        bool quiesced = false;
+        // Every exit publishes the page ids changed so far: a failed growth must not leave the GPU page table pointing at
+        // pages this slot already gave up.
+        const auto finish = [&](Status st) {
+            if (mutated) sync_page_table_to_gpu_locked(slot);
+            return st;
+        };
 
-        // Copy-On-Write any shared tail page that will be written at or after slot.seq_len
+        // Copy-On-Write every page that will be written at or after slot.seq_len while another slot, an SSD writeback or
+        // the prefix cache still reads it.
         if (!slot.full_page_ids.empty()) {
+            SlotInternal*  s_int             = find_slot_locked(slot.seq_id);
             const uint32_t active_write_page = slot.seq_len / geom_.page_tokens;
             for (size_t idx = active_write_page; idx < slot.full_page_ids.size(); ++idx) {
                 int32_t pid = slot.full_page_ids[idx];
-                if (pid < 0 || static_cast<size_t>(pid) >= pages_.size() || pages_[pid].ref_count <= 1) {
-                    continue;
-                }
+                if (!page_needs_cow_locked(pid)) continue;
                 int32_t cow_pid = -1;
                 Status st = alloc_physical_page_locked(&cow_pid);
                 if (!st.ok() && st.code == ErrorCode::OutOfMemory && ssd_.pending_write_bytes() > 0) {
@@ -584,15 +578,29 @@ public:
                     ssd_.flush_pending();
                     lock.lock();
                     pid = slot.full_page_ids[idx];
-                    if (pid < 0 || static_cast<size_t>(pid) >= pages_.size() || pages_[pid].ref_count <= 1) {
-                        continue;
-                    }
+                    if (!page_needs_cow_locked(pid)) continue;
                     st = alloc_physical_page_locked(&cow_pid);
                 }
-                if (!st.ok()) return st;
+                if (!st.ok()) {
+                    if (st.code == ErrorCode::OutOfMemory && pages_[pid].ref_count == 1) {
+                        // Pool exhausted, but only the prefix cache shares this page: drop it from the cache and keep
+                        // writing in place instead of failing the request.
+                        detach_radix_page_locked(s_int, pid);
+                        continue;
+                    }
+                    return finish(std::move(st));
+                }
 
-                copy_physical_page_locked(pid, cow_pid);
-                decrement_page_ref_locked(pid);
+                if (!quiesced) {
+                    st       = quiesce_device();
+                    quiesced = st.ok();
+                }
+                if (st.ok()) st = copy_physical_page_locked(pid, cow_pid);
+                if (!st.ok()) {
+                    decrement_page_ref_locked(cow_pid);
+                    return finish(std::move(st));
+                }
+                release_slot_page_locked(s_int, pid);
                 slot.full_page_ids[idx] = cow_pid;
                 mutated = true;
             }
@@ -607,15 +615,11 @@ public:
                 lock.lock();
                 st = alloc_physical_page_locked(&pid);
             }
-            if (!st.ok()) return st;
+            if (!st.ok()) return finish(std::move(st));
             slot.full_page_ids.push_back(pid);
             mutated = true;
         }
-
-        if (mutated) {
-            sync_page_table_to_gpu_locked(slot);
-        }
-        return Status::Ok();
+        return finish(Status::Ok());
     }
 
     Status lookup_and_restore(SequenceKVState& slot,
@@ -692,6 +696,20 @@ public:
             if (s_int != nullptr) release_slot_pages_locked(*s_int);
             for (int32_t pid : restored_page_ids) decrement_page_ref_locked(pid);
             restored_page_ids.clear();
+            slot.seq_len      = 0;
+            slot.snapshot_len = 0;
+            *out_match = PrefixMatch{};
+        };
+        // Once `slot.full_page_ids` owns the restored pages, a failure must hand them (and their radix pins) back: callers
+        // treat the slot as empty and would otherwise resume on stale ids.
+        auto rollback_restored_slot = [&]() {
+            (void)stream.synchronize(); // the codec may have enqueued copies into these pages / out of the snapshot
+            std::lock_guard<std::mutex> lock(mu_);
+            SlotInternal* s_int = find_slot_locked(slot.seq_id);
+            if (s_int != nullptr) release_slot_pages_locked(*s_int);
+            slot.seq_len      = 0;
+            slot.snapshot_len = 0;
+            sync_page_table_to_gpu_locked(slot);
             *out_match = PrefixMatch{};
         };
 
@@ -725,7 +743,9 @@ public:
                     statuses[k] = st;
                     if (st.ok()) {
                         bytes_acc.fetch_add(b, std::memory_order_relaxed);
-                        scatter_contiguous_to_physical_page(stage_ptr, restored_page_ids[ssd_page_indices[k]]);
+                        // Synchronizes before returning: `stage_ptr` is reused by the next iteration.
+                        statuses[k] =
+                            scatter_contiguous_to_physical_page(stage_ptr, restored_page_ids[ssd_page_indices[k]]);
                     }
                 }
             };
@@ -804,11 +824,17 @@ public:
         slot.seq_len = r.effective_resume;
         // Allocate the (partial) resume page BEFORE the codec restores family partial-page rows into it.
         Status cap_st = ensure_capacity(slot, r.effective_resume);
-        if (!cap_st.ok()) return cap_st;
+        if (!cap_st.ok()) {
+            rollback_restored_slot();
+            return cap_st;
+        }
 
         if (snap_ptr != nullptr) {
             Status st = codec_->restore(slot, stream, *snap_ptr, r.effective_resume);
-            if (!st.ok()) return st;
+            if (!st.ok()) {
+                rollback_restored_slot();
+                return st;
+            }
             slot.snapshot_len            = snap_ptr->prompt_len;
             out_match->has_leaf_snapshot = true;
             out_match->snapshot_len      = snap_ptr->prompt_len;
@@ -902,7 +928,8 @@ public:
             }
 
             if (ssd_.is_enabled() && !high_concurrency_burst) {
-                write_pages_to_ssd_async(page_hashes, page_ids_snapshot, full_pages);
+                const Status ws = write_pages_to_ssd_async(stream, page_hashes, page_ids_snapshot, full_pages);
+                if (!ws.ok()) return ws;
             }
         }
 
@@ -915,9 +942,10 @@ public:
                 if (!ssd_.try_enqueue_async_write(snap_bytes, [this, snap, eh]() {
                         if (ssd_.write_leaf_tail(*snap).ok()) {
                             radix_.mark_leaf_on_ssd(eh);
-                        } else {
-                            ssd_.release_async_write_claim(eh);
                         }
+                        // Released on success too: a claim only covers the write in flight, and a leaf evicted by the
+                        // SSD quota must be persistable again.
+                        ssd_.release_async_write_claim(eh);
                     })) {
                     ssd_.release_async_write_claim(eh);
                 }
@@ -974,7 +1002,7 @@ public:
             while (slot.full_page_ids.size() > keep_pages) {
                 const int32_t pid = slot.full_page_ids.back();
                 slot.full_page_ids.pop_back();
-                decrement_page_ref_locked(pid);
+                release_slot_page_locked(s_int, pid);
             }
             sync_page_table_to_gpu_locked(slot);
         }
@@ -1107,6 +1135,41 @@ private:
         }
     }
 
+    // A page may be written in place only while exactly one slot holds it and the prefix cache does not serve it.
+    bool page_needs_cow_locked(int32_t pid) const noexcept {
+        if (pid < 0 || static_cast<size_t>(pid) >= pages_.size()) return false;
+        return pages_[pid].ref_count > 1 || pages_[pid].in_radix;
+    }
+
+    // Drop the one radix pin `s_int` holds on `hash` (no-op if it holds none).
+    void unpin_radix_hash_locked(SlotInternal* s_int, const Hash256& hash) noexcept {
+        if (s_int == nullptr) return;
+        auto& pins = s_int->pinned_page_hashes;
+        const auto it = std::find(pins.begin(), pins.end(), hash);
+        if (it == pins.end()) return;
+        *it = pins.back();
+        pins.pop_back();
+        radix_.release_page_ref(hash);
+    }
+
+    // Slot `s_int` stops using `pid`: its radix pin and its page reference go together, otherwise the radix node stays
+    // pinned (never evictable) until the whole slot is released.
+    void release_slot_page_locked(SlotInternal* s_int, int32_t pid) noexcept {
+        if (pid < 0 || static_cast<size_t>(pid) >= pages_.size()) return;
+        if (pages_[pid].in_radix) unpin_radix_hash_locked(s_int, pages_[pid].radix_hash);
+        decrement_page_ref_locked(pid);
+    }
+
+    // Take `pid` out of the prefix cache while its only holder `s_int` keeps the page as a private one.
+    void detach_radix_page_locked(SlotInternal* s_int, int32_t pid) noexcept {
+        PhysicalPage& pg = pages_[pid];
+        if (!pg.in_radix) return;
+        unpin_radix_hash_locked(s_int, pg.radix_hash);
+        radix_.mark_page_evicted_from_ram(pg.radix_hash);
+        radix_owner_.erase(pg.radix_hash);
+        pg.in_radix = false;
+    }
+
     void release_slot_pages_locked(SlotInternal& s) noexcept {
         for (const auto& h : s.pinned_page_hashes) {
             radix_.release_page_ref(h);
@@ -1127,9 +1190,13 @@ private:
         }
     }
 
-    void write_pages_to_ssd_async(const std::vector<Hash256>& page_hashes,
-                                  const std::vector<int32_t>& page_ids,
-                                  uint32_t full_pages) {
+    // The writer threads read the pages outside `stream`'s order, so its pending KV writes are waited for (once, and only
+    // if something is written) before the first job is queued.
+    Status write_pages_to_ssd_async(CudaStream& stream,
+                                    const std::vector<Hash256>& page_hashes,
+                                    const std::vector<int32_t>& page_ids,
+                                    uint32_t full_pages) {
+        bool stream_done = false;
         const uint32_t ptoks  = geom_.page_tokens;
         const KVDtype  dt     = geom_.kv_dtype;
         const uint64_t pbytes = geom_.page_bytes;
@@ -1140,6 +1207,17 @@ private:
                 continue;
             }
             if (!ssd_.try_claim_async_write(ph)) continue;
+            if (!stream_done) {
+                uint64_t ev = 0;
+                Status   st = stream.record_event(&ev);
+                if (st.ok()) st = stream.wait_event(ev);
+                if (!st.ok()) st = stream.synchronize();
+                if (!st.ok()) {
+                    ssd_.release_async_write_claim(ph);
+                    return st;
+                }
+                stream_done = true;
+            }
             const int32_t pid = page_ids[i];
             bool pinned = false;
             {
@@ -1158,20 +1236,18 @@ private:
             }
             const bool queued = ssd_.try_enqueue_async_write(pbytes, [this, ph, pid, ptoks, dt, pbytes]() {
                 AlignedBuffer page_copy;
-                const Status alloc_st = AlignedBuffer::allocate(pbytes, &page_copy);
-                if (alloc_st.ok()) {
-                    gather_physical_page_to_contiguous(pid, page_copy.ptr);
-                }
+                Status st = AlignedBuffer::allocate(pbytes, &page_copy);
+                if (st.ok()) st = gather_physical_page_to_contiguous(pid, page_copy.ptr);
                 {
                     std::lock_guard<std::mutex> lock(mu_);
                     radix_.release_page_ref(ph);
                     decrement_page_ref_locked(pid);
                 }
-                if (alloc_st.ok() && ssd_.write_global_page(ph, ptoks, dt, page_copy.ptr, pbytes).ok()) {
+                if (st.ok() && ssd_.write_global_page(ph, ptoks, dt, page_copy.ptr, pbytes).ok()) {
                     radix_.mark_page_on_ssd(ph);
-                } else {
-                    ssd_.release_async_write_claim(ph);
                 }
+                // Released on success too, so a page evicted by the SSD quota can be persisted again.
+                ssd_.release_async_write_claim(ph);
             });
             if (!queued) {
                 {
@@ -1182,18 +1258,52 @@ private:
                 ssd_.release_async_write_claim(ph);
             }
         }
+        return Status::Ok();
     }
 
+    bool slab_on_host() const noexcept { return full_pool_slab_.host_ptr != nullptr; }
+
+#if STATOR_HAS_CUDA
+    static Status cuda_status(cudaError_t e, const char* what) {
+        if (e == cudaSuccess) return Status::Ok();
+        return Status::Err(ErrorCode::BackendError, std::string("KV pool: ") + what + ": " + cudaGetErrorString(e));
+    }
+#endif
+
+    // The engines compute on `cudaStreamNonBlocking` streams, which the default-stream copies below are NOT ordered
+    // against. Wait for everything in flight before a COW reads the old page and the page table changes.
+    Status quiesce_device() const {
+#if STATOR_HAS_CUDA
+        const cudaError_t es = cudaSetDevice(device_.caps().device_id);
+        const cudaError_t e  = (es == cudaSuccess) ? cudaDeviceSynchronize() : es;
+        // A host-backed slab is also used without any GPU (tests), where there is nothing to wait for.
+        if (!slab_on_host()) return cuda_status(e, "cudaDeviceSynchronize");
+#endif
+        return Status::Ok();
+    }
+
+    // Complete the default-stream copies issued so far (H2D from pageable memory and D2D may return early).
+    Status finish_default_stream() const {
+#if STATOR_HAS_CUDA
+        if (!slab_on_host()) return cuda_status(cudaStreamSynchronize(nullptr), "cudaStreamSynchronize(default)");
+#endif
+        return Status::Ok();
+    }
+
+    static Status bad_page_copy() { return Status::Err(ErrorCode::InvalidArgument, "KV pool: invalid page copy"); }
+
     // Gather physical page `pid` (every layer, every plane) into the contiguous `.ips` payload `dst`.
-    void gather_physical_page_to_contiguous(int32_t pid, uint8_t* dst) const noexcept {
-        if (dst == nullptr || pid < 0) return;
-        const bool has_host = full_pool_slab_.host_ptr != nullptr;
-        if (!has_host && full_pool_slab_.dev_addr == 0) return;
+    Status gather_physical_page_to_contiguous(int32_t pid, uint8_t* dst) const {
+        if (dst == nullptr || pid < 0) return bad_page_copy();
+        const bool has_host = slab_on_host();
+        if (!has_host && full_pool_slab_.dev_addr == 0) return bad_page_copy();
         const uint8_t* base = has_host
                                   ? static_cast<const uint8_t*>(full_pool_slab_.host_ptr)
                                   : reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(full_pool_slab_.dev_addr));
 #if STATOR_HAS_CUDA
-        if (!has_host) (void)cudaSetDevice(device_.caps().device_id);
+        if (!has_host) {
+            if (Status st = cuda_status(cudaSetDevice(device_.caps().device_id), "cudaSetDevice"); !st.ok()) return st;
+        }
 #endif
         uint64_t dst_off = 0;
         for (uint32_t l = 0; l < layout_.num_layers; ++l) {
@@ -1205,24 +1315,28 @@ private:
                     std::memcpy(dst + dst_off, src_p, static_cast<size_t>(chunk));
                 } else {
 #if STATOR_HAS_CUDA
-                    (void)cudaMemcpy(dst + dst_off, src_p, static_cast<size_t>(chunk), cudaMemcpyDeviceToHost);
+                    const cudaError_t e = cudaMemcpy(dst + dst_off, src_p, static_cast<size_t>(chunk), cudaMemcpyDeviceToHost);
+                    if (e != cudaSuccess) return cuda_status(e, "cudaMemcpy(DeviceToHost)");
 #endif
                 }
                 dst_off += chunk;
             }
         }
+        return Status::Ok();
     }
 
     // Scatter a contiguous `.ips` payload `src` into physical page `pid` (every layer, every plane).
-    void scatter_contiguous_to_physical_page(const uint8_t* src, int32_t pid) noexcept {
-        if (src == nullptr || pid < 0) return;
-        const bool has_host = full_pool_slab_.host_ptr != nullptr;
-        if (!has_host && full_pool_slab_.dev_addr == 0) return;
+    Status scatter_contiguous_to_physical_page(const uint8_t* src, int32_t pid) {
+        if (src == nullptr || pid < 0) return bad_page_copy();
+        const bool has_host = slab_on_host();
+        if (!has_host && full_pool_slab_.dev_addr == 0) return bad_page_copy();
         uint8_t* base = has_host
                             ? static_cast<uint8_t*>(full_pool_slab_.host_ptr)
                             : reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(full_pool_slab_.dev_addr));
 #if STATOR_HAS_CUDA
-        if (!has_host) (void)cudaSetDevice(device_.caps().device_id);
+        if (!has_host) {
+            if (Status st = cuda_status(cudaSetDevice(device_.caps().device_id), "cudaSetDevice"); !st.ok()) return st;
+        }
 #endif
         uint64_t src_off = 0;
         for (uint32_t l = 0; l < layout_.num_layers; ++l) {
@@ -1234,24 +1348,31 @@ private:
                     std::memcpy(dst_p, src + src_off, static_cast<size_t>(chunk));
                 } else {
 #if STATOR_HAS_CUDA
-                    (void)cudaMemcpy(dst_p, src + src_off, static_cast<size_t>(chunk), cudaMemcpyHostToDevice);
+                    const cudaError_t e = cudaMemcpy(dst_p, src + src_off, static_cast<size_t>(chunk), cudaMemcpyHostToDevice);
+                    if (e != cudaSuccess) {
+                        (void)cudaStreamSynchronize(nullptr); // earlier chunks may still read `src`
+                        return cuda_status(e, "cudaMemcpy(HostToDevice)");
+                    }
 #endif
                 }
                 src_off += chunk;
             }
         }
+        return finish_default_stream();
     }
 
     // Copy physical page `src_pid` to `dst_pid` across every layer and plane (COW).
-    void copy_physical_page_locked(int32_t src_pid, int32_t dst_pid) noexcept {
-        if (src_pid == dst_pid || src_pid < 0 || dst_pid < 0) return;
-        const bool has_host = full_pool_slab_.host_ptr != nullptr;
-        if (!has_host && full_pool_slab_.dev_addr == 0) return;
+    Status copy_physical_page_locked(int32_t src_pid, int32_t dst_pid) {
+        if (src_pid == dst_pid || src_pid < 0 || dst_pid < 0) return bad_page_copy();
+        const bool has_host = slab_on_host();
+        if (!has_host && full_pool_slab_.dev_addr == 0) return bad_page_copy();
         uint8_t* base = has_host
                             ? static_cast<uint8_t*>(full_pool_slab_.host_ptr)
                             : reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(full_pool_slab_.dev_addr));
 #if STATOR_HAS_CUDA
-        if (!has_host) (void)cudaSetDevice(device_.caps().device_id);
+        if (!has_host) {
+            if (Status st = cuda_status(cudaSetDevice(device_.caps().device_id), "cudaSetDevice"); !st.ok()) return st;
+        }
 #endif
         for (uint32_t l = 0; l < layout_.num_layers; ++l) {
             for (uint32_t p = 0; p < kNumKVPlanes; ++p) {
@@ -1263,11 +1384,13 @@ private:
                     std::memcpy(dst_p, src_p, static_cast<size_t>(chunk));
                 } else {
 #if STATOR_HAS_CUDA
-                    (void)cudaMemcpy(dst_p, src_p, static_cast<size_t>(chunk), cudaMemcpyDeviceToDevice);
+                    const cudaError_t e = cudaMemcpy(dst_p, src_p, static_cast<size_t>(chunk), cudaMemcpyDeviceToDevice);
+                    if (e != cudaSuccess) return cuda_status(e, "cudaMemcpy(DeviceToDevice)");
 #endif
                 }
             }
         }
+        return finish_default_stream();
     }
 
     CudaDevice&          device_;
@@ -1298,6 +1421,8 @@ private:
 void flush_kv_cache_async_writes(KVCacheManager& mgr) {
     static_cast<KVCacheManagerImpl&>(mgr).ssd_store().flush_async_writes();
 }
+
+SsdStore& kv_cache_ssd_store(KVCacheManager& mgr) { return static_cast<KVCacheManagerImpl&>(mgr).ssd_store(); }
 
 KVPoolPageStats kv_pool_page_stats(const KVCacheManager& mgr) {
     return static_cast<const KVCacheManagerImpl&>(mgr).page_stats();

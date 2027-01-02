@@ -7,6 +7,7 @@
 //      stack/heap `bpe_encode_piece` == naive oracle invariants (Inkling2 & Qwen4 loaders)
 //   4. `WHT-128` orthogonality / self-inversion & `SuffixAutomaton` stop-truncation / history invariants
 //   8-12. Global KV page pool accounting under eviction churn and colliding / concurrent prefix inserts
+//   13-16. Published-page COW & pin release, restore rollback, SSD write-claim release, finite KV codec
 
 #include "cache/blake3.hpp"
 #include "cache/cache_internal.hpp"
@@ -26,6 +27,8 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -1236,6 +1239,229 @@ void prop_kv_pool_concurrent_prefill_evict() {
     std::printf("  -> PASS (3 threads x 40 prefills, %u transient OOMs)\n", ooms.load());
 }
 
+// ============================================================================
+// Properties 13-16: Round 1 adversarial findings on KVCacheManagerImpl
+// ============================================================================
+uint8_t* pool_k_page(const KVCacheManager& mgr, const SequenceKVState& slot, size_t idx, uint64_t* bytes) {
+    const FullLayerKVViews v = get_full_layer_kv_views(mgr, slot, 0);
+    *bytes = v.kv_cache_k.size / mgr.pages_total();
+    return static_cast<uint8_t*>(v.kv_cache_k.host_ptr) + static_cast<uint64_t>(slot.full_page_ids[idx]) * *bytes;
+}
+
+// Codec whose restore() fails on demand.
+class FailingRestoreCodec final : public RecurrentStateCodec {
+public:
+    bool        fail = false;
+    ModelFamily family() const noexcept override { return ModelFamily::Qwen4; }
+    uint16_t    layout_version() const noexcept override { return 1; }
+    uint32_t    resume_granularity() const noexcept override { return 1; }
+    uint32_t    max_resume_backoff() const noexcept override { return 0; }
+    uint32_t    min_pass_rows() const noexcept override { return 1; }
+    bool        is_snapshot_boundary(int32_t) const noexcept override { return false; }
+    uint64_t    snapshot_bytes(const SequenceKVState&, uint32_t) const noexcept override { return kSsdFileAlign; }
+    Status      capture(const SequenceKVState&, CudaStream&, uint32_t, RecurrentStateSnapshot* out) override {
+        SnapshotSectionDesc d{snapshot_tag('G', 'D', 'N', '0'), 0, 0, 256};
+        return layout_snapshot_sections(&d, 1, out);
+    }
+    Status restore(SequenceKVState&, CudaStream&, const RecurrentStateSnapshot&, uint32_t) override {
+        return fail ? Status::Err(ErrorCode::BackendError, "injected restore failure") : Status::Ok();
+    }
+};
+
+// A page served by the prefix cache is immutable even when one slot is its only holder; the page a slot moves away from
+// must become evictable again.
+void prop_kv_pool_in_radix_cow(PropRng& rng) {
+    std::printf("[PROP 13] published pages are copied on write; COW / truncate release their radix pin...\n");
+    PropCudaDevice dev;
+    PropCudaStream stream;
+    for (uint32_t trial = 0; trial < 64; ++trial) {
+        auto mgr = make_pool_mgr(dev, 8);
+        PROP_ASSERT(mgr != nullptr, "create mgr");
+        const uint32_t pages = rng.uniform_u32(1, 3);
+        const std::vector<int32_t> toks = pool_prompt(500u + trial, pages);
+        SequenceKVState* a = nullptr;
+        PROP_ASSERT(mgr->acquire_slot(1, &a).ok() && prefill_cold(*mgr, stream, *a, toks).ok(), "publish prefix");
+        uint64_t pb = 0;
+        for (uint32_t i = 0; i < pages; ++i) {
+            uint8_t* k = pool_k_page(*mgr, *a, i, &pb);
+            std::memset(k, static_cast<int>(0x10u + i), static_cast<size_t>(pb));
+        }
+        const std::vector<int32_t> canonical = a->full_page_ids;
+
+        // Rewind into a published page, then write past the cut.
+        const uint32_t cut = rng.uniform_u32(0, pages * kPoolPageTokens - 1u);
+        mgr->truncate(*a, cut);
+        PROP_ASSERT(mgr->ensure_capacity(*a, pages * kPoolPageTokens).ok(), "regrow after truncate");
+        const uint32_t first_w = cut / kPoolPageTokens;
+        for (uint32_t i = 0; i < pages; ++i) {
+            PROP_ASSERT((a->full_page_ids[i] == canonical[i]) == (i < first_w), "exactly the written pages are private");
+        }
+        const uint8_t* cow = pool_k_page(*mgr, *a, first_w, &pb);
+        if (cut % kPoolPageTokens != 0u) {
+            PROP_ASSERT(cow[0] == 0x10u + first_w && cow[pb - 1u] == 0x10u + first_w, "COW keeps the page contents");
+        }
+        for (uint32_t i = first_w; i < pages; ++i) {
+            std::memset(pool_k_page(*mgr, *a, i, &pb), 0xEE, static_cast<size_t>(pb));
+        }
+        const auto* table = static_cast<const int32_t*>(a->full_page_table_gpu.host_ptr);
+        PROP_ASSERT(std::equal(a->full_page_ids.begin(), a->full_page_ids.end(), table), "GPU page table follows COW");
+
+        SequenceKVState* b = nullptr;
+        PrefixMatch m{};
+        PROP_ASSERT(mgr->acquire_slot(2, &b).ok(), "acquire b");
+        PROP_ASSERT(mgr->lookup_and_restore(*b, stream, toks.data(), static_cast<uint32_t>(toks.size()), &m).ok() &&
+                        m.matched_tokens == pages * kPoolPageTokens, "prefix still cached");
+        for (uint32_t i = 0; i < pages; ++i) {
+            const uint8_t* k = pool_k_page(*mgr, *b, i, &pb);
+            PROP_ASSERT(k[0] == 0x10u + i && k[pb - 1u] == 0x10u + i, "cached prefix was not overwritten");
+        }
+        mgr->release_slot(2);
+
+        // Slot 1 still lives: every page it gave up must be evictable, so the rest of the pool is allocatable.
+        SequenceKVState* c = nullptr;
+        PROP_ASSERT(mgr->acquire_slot(3, &c).ok(), "acquire c");
+        const uint32_t held = static_cast<uint32_t>(a->full_page_ids.size());
+        PROP_ASSERT(mgr->ensure_capacity(*c, (mgr->pages_total() - held) * kPoolPageTokens).ok(), "no leaked radix pins");
+        PROP_ASSERT(pool_consistent(*mgr), "pool accounting");
+
+        mgr->truncate(*a, 0u);
+        mgr->release_slot(3);
+        mgr->release_slot(1);
+        PROP_ASSERT(pool_idle_consistent(*mgr), "idle pool accounting");
+    }
+
+    // Pool exhausted: a page shared with the cache only is taken private in place instead of failing the request.
+    auto mgr = make_pool_mgr(dev, 4);
+    PROP_ASSERT(mgr != nullptr, "create mgr");
+    SequenceKVState* a = nullptr;
+    const std::vector<int32_t> toks = pool_prompt(7, 3);  // 3 full pages + 1 token: the whole 4-page pool
+    PROP_ASSERT(mgr->acquire_slot(1, &a).ok() && prefill_cold(*mgr, stream, *a, toks).ok(), "fill the pool");
+    a->seq_len = 2u * kPoolPageTokens + 5u;  // rewind without returning any page
+    PROP_ASSERT(mgr->ensure_capacity(*a, static_cast<uint32_t>(toks.size())).ok(), "in-place detach under exhaustion");
+    PROP_ASSERT(kv_pool_page_stats(*mgr).radix_pages == 2u && pool_consistent(*mgr), "written page left the cache");
+    mgr->release_slot(1);
+    PROP_ASSERT(pool_idle_consistent(*mgr) && pool_fully_allocatable(*mgr), "idle after detach");
+    std::printf("  -> PASS (64 rewinds + exhausted pool)\n");
+}
+
+// lookup_and_restore failing after the pages were attached returns an EMPTY slot and leaks neither pages nor pins.
+void prop_kv_pool_restore_rollback(PropRng& rng) {
+    std::printf("[PROP 14] lookup_and_restore tail failures roll the slot back...\n");
+    PropCudaDevice dev;
+    PropCudaStream stream;
+    KVGeometrySpec gs{};
+    gs.num_full_layers = 1;
+    gs.num_kv_heads    = 1;
+    gs.head_dim        = 32;
+    KVPoolGeometry geom{};
+    PROP_ASSERT(KVPoolGeometry::compute(gs, KVDtype::BF16, kPoolPageTokens, &geom).ok(), "geom");
+    EngineConfig cfg{};
+    cfg.max_num_seqs          = 3;
+    cfg.max_model_len         = kPoolPageTokens * 8u;
+    cfg.kv_page_tokens        = kPoolPageTokens;
+    cfg.kv_budget_bytes       = geom.page_bytes * 8u;
+    cfg.kv_dtype              = KVDtype::BF16;
+    cfg.enable_prefix_cache   = true;
+    cfg.enable_ring_snapshots = true;
+    FailingRestoreCodec codec;
+    std::unique_ptr<KVCacheManager> mgr;
+    PROP_ASSERT(KVCacheManager::create(dev, cfg, geom, &codec, blake3_hash("prop-rollback", 13), &mgr).ok(), "create");
+
+    for (uint32_t round = 0; round < 64; ++round) {
+        std::vector<int32_t> toks = pool_prompt(900u + round, rng.uniform_u32(1, 3));
+        toks.resize(toks.size() + rng.uniform_u32(0, 20), 5);
+        SequenceKVState* s = nullptr;
+        PROP_ASSERT(mgr->acquire_slot(1, &s).ok() && prefill_cold(*mgr, stream, *s, toks).ok(), "seed prefix");
+        mgr->release_slot(1);
+        toks.push_back(6);
+        toks.push_back(7);
+
+        // (a) the codec rejects the snapshot.
+        PrefixMatch m{};
+        codec.fail = true;
+        PROP_ASSERT(mgr->acquire_slot(1, &s).ok(), "acquire");
+        Status st = mgr->lookup_and_restore(*s, stream, toks.data(), static_cast<uint32_t>(toks.size()), &m);
+        PROP_ASSERT(!st.ok() && st.code == ErrorCode::BackendError, "injected failure surfaces");
+        PROP_ASSERT(s->seq_len == 0u && s->snapshot_len == 0u && s->full_page_ids.empty() && m.matched_tokens == 0u,
+                    "slot is empty after a codec failure");
+        PROP_ASSERT(pool_idle_consistent(*mgr), "no page or pin survives the rollback");
+
+        // (b) the partial resume page cannot be allocated: slot 2 owns everything but the cached prefix pages.
+        codec.fail = false;
+        mgr->release_slot(1);
+        SequenceKVState* hog = nullptr;
+        PROP_ASSERT(mgr->acquire_slot(2, &hog).ok() && mgr->acquire_slot(1, &s).ok(), "acquire hog");
+        const uint32_t cached = kv_pool_page_stats(*mgr).radix_pages;
+        PROP_ASSERT(mgr->ensure_capacity(*hog, (mgr->pages_total() - cached) * kPoolPageTokens).ok(), "hog the pool");
+        st = mgr->lookup_and_restore(*s, stream, toks.data(), static_cast<uint32_t>(toks.size()), &m);
+        if (!st.ok()) {
+            PROP_ASSERT(st.code == ErrorCode::OutOfMemory, "only OOM is possible");
+            PROP_ASSERT(s->seq_len == 0u && s->full_page_ids.empty(), "slot is empty after OOM");
+        }
+        mgr->release_slot(2);
+        mgr->release_slot(1);
+        PROP_ASSERT(pool_idle_consistent(*mgr) && pool_fully_allocatable(*mgr), "pool intact");
+    }
+    std::printf("  -> PASS (64 rounds x {codec failure, OOM})\n");
+}
+
+// An SSD write claim covers one write in flight: after the file disappears (quota eviction) the page must be writable again.
+void prop_kv_pool_ssd_claim_released() {
+    std::printf("[PROP 15] async SSD write claims are released after a successful write...\n");
+    const std::string dir = "prop_kv_pool_claims";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    PropCudaDevice dev;
+    PropCudaStream stream;
+    {
+        auto mgr = make_pool_mgr(dev, 8, dir);
+        PROP_ASSERT(mgr != nullptr, "create mgr");
+        const std::vector<int32_t> toks = pool_prompt(77, 3);
+        SequenceKVState* s = nullptr;
+        PROP_ASSERT(mgr->acquire_slot(1, &s).ok() && prefill_cold(*mgr, stream, *s, toks).ok(), "persist prefix");
+        flush_kv_cache_async_writes(*mgr);
+        std::vector<Hash256> hashes;
+        RadixPrefixTree probe(blake3_hash("prop-kv-pool", 12), kPoolPageTokens, 0);
+        probe.insert_pages(toks.data(), 3u, nullptr, false, &hashes);
+        SsdStore& ssd = kv_cache_ssd_store(*mgr);
+        for (const Hash256& h : hashes) {
+            PROP_ASSERT(ssd.has_global_page(h), "page persisted");
+            PROP_ASSERT(ssd.try_claim_async_write(h), "claim is free again after the write");
+            ssd.release_async_write_claim(h);
+        }
+        mgr->release_slot(1);
+    }
+    std::filesystem::remove_all(dir, ec);
+    std::printf("  -> PASS\n");
+}
+
+// Every stored scale and every dequantized value stays finite for huge / non-finite inputs.
+void prop_kv_codec_finite(PropRng& rng) {
+    std::printf("[PROP 16] quantized KV codec never emits Inf / NaN...\n");
+    const KVDtype dts[] = {KVDtype::Q8_B32, KVDtype::WHT_KQ8B16_VQ8B32, KVDtype::WHT_KQ8B16_VQ4B32};
+    const float specials[] = {std::numeric_limits<float>::max(), -std::numeric_limits<float>::max(), 1e36f, -3e38f,
+                              std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(),
+                              std::numeric_limits<float>::quiet_NaN(), 65504.0f * 127.0f, 65520.0f * 7.0f, 0.0f};
+    for (uint32_t trial = 0; trial < 2000; ++trial) {
+        float x[128];
+        const float mag = std::pow(10.0f, rng.uniform_f32(-3.0f, 38.0f));
+        for (float& v : x) v = rng.uniform_f32(-1.0f, 1.0f) * mag;
+        const uint32_t n_sp = rng.uniform_u32(0, 8);
+        for (uint32_t i = 0; i < n_sp; ++i) x[rng.uniform_u32(0, 127)] = specials[rng.uniform_u32(0, 9)];
+        if (trial == 0) std::fill(std::begin(x), std::end(x), std::numeric_limits<float>::max());
+        for (KVDtype dt : dts) {
+            for (const bool is_key : {true, false}) {
+                std::vector<uint8_t> packed(static_cast<size_t>(quant::kv_row_packed_bytes(128, dt, is_key)));
+                float y[128];
+                quant::quantize_kv_row(x, 128, dt, is_key, packed.data());
+                quant::dequantize_kv_row(packed.data(), 128, dt, is_key, y);
+                for (float v : y) PROP_ASSERT(std::isfinite(v), "dequantized value is finite");
+            }
+        }
+    }
+    std::printf("  -> PASS (2000 rows x 3 dtypes x K/V)\n");
+}
+
 } // namespace
 
 int main() {
@@ -1256,6 +1482,10 @@ int main() {
     prop_kv_pool_randomized_churn(rng);
     prop_kv_pool_concurrent_ssd_restore();
     prop_kv_pool_concurrent_prefill_evict();
+    prop_kv_pool_in_radix_cow(rng);
+    prop_kv_pool_restore_rollback(rng);
+    prop_kv_pool_ssd_claim_released();
+    prop_kv_codec_finite(rng);
 
     if (g_failures == 0) {
         std::printf("=== ALL CACHE & TOKENIZER PROPERTY TESTS PASSED ===\n");

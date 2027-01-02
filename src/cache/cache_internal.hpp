@@ -432,6 +432,9 @@ private:
 // Flush any pending async background SSD writeback jobs queued by KVCacheManager.
 void flush_kv_cache_async_writes(KVCacheManager& mgr);
 
+// SSD tier of a manager (test introspection).
+SsdStore& kv_cache_ssd_store(KVCacheManager& mgr);
+
 // Page accounting snapshot for tests / diagnostics (O(total_pages), takes the pool lock).
 // Invariants: pages_used + free_pages == total_pages; live_pages == pages_used;
 // radix_pages == radix_tree_ram_pages. With no slot held and no SSD write pending: pages_used == radix_pages.

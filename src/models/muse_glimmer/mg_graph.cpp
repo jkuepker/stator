@@ -174,6 +174,7 @@
 #include "mg_weights.hpp"
 
 #include "format/hash.hpp"
+#include "kernels/host_sampling.hpp"
 #include "tokenizer/tokenizer_internal.hpp"
 
 #include "stator/collective.hpp"
@@ -2882,11 +2883,26 @@ struct MuseGlimmerEngine::Impl {
         return a.req.cancel_flag != nullptr && a.req.cancel_flag->load(std::memory_order_relaxed);
     }
 
-    bool is_stop(const Active& a, int32_t tok) const {
-        const SamplingParams& sp = a.req.sampling;
-        if (a.gen < sp.min_tokens) return false;
+    // Stop-token membership alone (min_tokens not applied).
+    bool is_stop_id(const SamplingParams& sp, int32_t tok) const {
         if (!sp.ignore_eos && mc.is_stop(tok)) return true;
         return std::find(sp.stop_token_ids.begin(), sp.stop_token_ids.end(), tok) != sp.stop_token_ids.end();
+    }
+
+    // `a.gen` already counts `tok`.
+    bool is_stop(const Active& a, int32_t tok) const {
+        const SamplingParams& sp = a.req.sampling;
+        return !host_sampling::min_tokens_blocks_stop(a.gen, sp.min_tokens) && is_stop_id(sp, tok);
+    }
+
+    // Accepted drafts of the verified block `toks[0 .. n_acc]` that emit() will deliver. Call before the block is emitted:
+    // the final event already carries the request's spec counters.
+    uint32_t delivered_drafts(const Active& a, const int32_t* toks, uint32_t n_acc) const {
+        const SamplingParams& sp     = a.req.sampling;
+        const uint32_t        budget = a.cancel_latched ? 1u : remaining(a);
+        return host_sampling::delivered_accepts(
+            n_acc, host_sampling::deliverable_count(toks, n_acc + 1u, a.gen, sp.min_tokens, budget,
+                                                    [&](int32_t t) { return is_stop_id(sp, t); }));
     }
 
     uint32_t remaining(const Active& a) const {
@@ -3044,6 +3060,8 @@ struct MuseGlimmerEngine::Impl {
             }
         }
         if (snap_stage.size >= total_bytes && snap_stage.host_ptr != nullptr) return true;
+        // A staging D2H of an earlier capture may still be in flight: never unpin / free its destination under the DMA.
+        if (stream != nullptr) (void)stream->synchronize();
         snap_stage = CudaBuffer{};
         try {
             Status ast = dev->alloc_pinned_mapped(total_bytes, &snap_stage);
@@ -3067,6 +3085,8 @@ struct MuseGlimmerEngine::Impl {
     // Async offload (default ON; rollback STATOR_NO_MG_ASYNC_SNAP=1): stages D2H directly into the reusable pinned
     // buffer on `*stream` (zero page faults, zero CPU sync before token 0), records `snap_ev`, and hands event wait
     // + BLAKE3 / RAM / SSD `prefix_cache.put()` to `snap_worker`.
+    // Once the first copy is enqueued, every exit that does not hand `snap_stage` to `snap_worker` must drain the stream:
+    // an idle worker means "`snap_stage` is free", so the next capture would overwrite (or free) it under the DMA.
     void capture_prefix_snapshot(const Active& a, uint32_t snap_len) {
         if (!mg_should_capture_prefix(prefix_cache_on, a.allow_prefix_cache, snap_len, a.cached_tokens,
                                       prefix_min_tokens)) {
@@ -3120,6 +3140,7 @@ struct MuseGlimmerEngine::Impl {
             }
         }
         if (!st.ok()) {
+            (void)stream->synchronize();
             snap_worker.note_error(st);
             return;
         }
@@ -3133,6 +3154,7 @@ struct MuseGlimmerEngine::Impl {
                 const cudaError_t er = cudaEventRecord(static_cast<cudaEvent_t>(snap_ev),
                                                        static_cast<cudaStream_t>(stream->raw_stream()));
                 if (er != cudaSuccess) {
+                    (void)stream->synchronize();
                     snap_worker.note_error(
                         Status::Err(ErrorCode::BackendError,
                                     std::string("muse_glimmer prefix snapshot: cudaEventRecord: ") +
@@ -3147,6 +3169,7 @@ struct MuseGlimmerEngine::Impl {
             try {
                 pfx_ids = std::make_shared<std::vector<int32_t>>(a.toks.begin(), a.toks.begin() + snap_len);
             } catch (const std::bad_alloc&) {
+                (void)stream->synchronize();
                 snap_worker.note_error(
                     Status::Err(ErrorCode::OutOfMemory, "muse_glimmer prefix snapshot: prefix copy bad_alloc"));
                 return;
@@ -3174,6 +3197,7 @@ struct MuseGlimmerEngine::Impl {
                 }
             });
             if (!queued) {
+                (void)stream->synchronize();
                 inflight_snap_ids.reset();
                 snap_worker.note_drop();
             }
@@ -4251,20 +4275,21 @@ struct MuseGlimmerEngine::Impl {
 
         // ---- emit with the --spec off per-token rules (stop-in-block / max_tokens / max_model_len) -----------------
         const uint32_t n_acc = ow.aux;
+        const uint32_t n_del = delivered_drafts(a, ow.ids, n_acc);
         {
             std::lock_guard<std::mutex> lk(state_mu);
             metrics.spec_drafts_total += 1u;
             metrics.spec_draft_tokens_total += k;
-            metrics.spec_accepted_total += n_acc;
+            metrics.spec_accepted_total += n_del;
             if (from_suffix) {
                 metrics.suffix_draft_tokens_tot += k;
-                metrics.suffix_accepted_tot += n_acc;
+                metrics.suffix_accepted_tot += n_del;
             }
         }
         a.m.spec_proposed += k;
-        a.m.spec_accepted += n_acc;
+        a.m.spec_accepted += n_del;
         a.m.spec_steps += 1u;
-        morph_outcome(a, from_suffix, k, n_acc);
+        morph_outcome(a, from_suffix, k, n_del);
         const uint32_t emitted = mg_df_detail::emit_block(ow.ids, n_acc, [&](int32_t t) {
             st.cursor.seq_len += 1u;  // == decode_step's advance-before-emit: remaining() sees the same length
             return emit(a, t);
@@ -5153,20 +5178,21 @@ struct MuseGlimmerEngine::Impl {
                 continue;
             }
             const uint32_t n_acc = ne - 1u;
+            const uint32_t n_del = delivered_drafts(a, accs[bi].out_ids, n_acc);
             morph_observe(a, &trees_ord[bi], nullptr, 0u, tgt_all + sl.row_off, &accs[bi], n_acc);
-            morph_outcome(a, /*from_morph=*/is_morph_ord[bi], k_ord[bi], n_acc);
+            morph_outcome(a, /*from_morph=*/is_morph_ord[bi], k_ord[bi], n_del);
             {
                 std::lock_guard<std::mutex> lk(state_mu);
                 metrics.spec_drafts_total += 1u;
                 metrics.spec_draft_tokens_total += k_ord[bi];
-                metrics.spec_accepted_total += n_acc;
+                metrics.spec_accepted_total += n_del;
                 if (is_morph_ord[bi]) {
                     metrics.suffix_draft_tokens_tot += k_ord[bi];
-                    metrics.suffix_accepted_tot += n_acc;
+                    metrics.suffix_accepted_tot += n_del;
                 }
             }
             a.m.spec_proposed += k_ord[bi];
-            a.m.spec_accepted += n_acc;
+            a.m.spec_accepted += n_del;
             a.m.spec_steps += 1u;
             emitted[bi] = mg_df_detail::emit_block(accs[bi].out_ids, n_acc, [&](int32_t t) {
                 st.cursor.seq_len += 1u;
@@ -5174,7 +5200,7 @@ struct MuseGlimmerEngine::Impl {
             });
             sum_emitted += emitted[bi];
             sum_drafts += k_ord[bi];
-            sum_acc += n_acc;
+            sum_acc += n_del;
             sum_nodes += trees_ord[bi].n_nodes;
             sum_k += trees_ord[bi].k;
             if (a.done) {
@@ -6092,6 +6118,9 @@ Status MuseGlimmerEngine::submit(GenerationRequest req, TokenCallback on_event) 
         return Status::Err(ErrorCode::InvalidArgument, "muse_glimmer tp: rank > 0 follows rank 0; submit to rank 0");
     }
     if (!I.running.load()) return Status::Err(ErrorCode::InvalidArgument, "muse_glimmer: engine not started");
+    if (!req.json_schema.empty()) {
+        return Status::Err(ErrorCode::Unsupported, "muse_glimmer: response_format json_schema is not supported");
+    }
     if (req.prompt_tokens.empty()) return Status::Err(ErrorCode::InvalidArgument, "muse_glimmer: empty prompt");
     if (req.prompt_tokens.size() + 1u > I.cfg.max_model_len) {
         return Status::Err(ErrorCode::ContextOverflow, "muse_glimmer: prompt exceeds max_model_len");
