@@ -5080,19 +5080,25 @@ Status NemoChonkEngine::eval_prompt_logprobs(const std::vector<int32_t>& prompt_
 Status NemoChonkEngine::set_runtime_ab_flags(bool spec_enabled, bool, float) {
     Impl& I = *impl_;
     std::lock_guard<std::mutex> ex(I.exec_mu);
-    bool new_mtp    = false;
-    bool new_suffix = false;
-    if (I.cfg.spec.mode == SpecMode::SuffixOnly) {
-        new_suffix = spec_enabled;
-    } else {
-        new_mtp = spec_enabled && I.w->has_mtp();
-    }
+    const auto [new_mtp, new_suffix] = nc_ab_spec_flags(spec_enabled, I.cfg.spec.mode, I.w->has_mtp());
     I.mtp_on.store(new_mtp, std::memory_order_release);
     I.suffix_only_on.store(new_suffix, std::memory_order_release);
     if (I.tp_leader()) {
         NCE_TRY(I.tp_send(TpCmdKind::SetAbFlags, nullptr, 0u, (new_mtp || new_suffix) ? 1u : 0u));
     }
     return Status::Ok();
+}
+
+armature::RuntimeAbFlags NemoChonkEngine::runtime_ab_flags() const {
+    armature::RuntimeAbFlags f;
+    f.spec_enabled = impl_->mtp_on.load(std::memory_order_acquire) ||
+                     impl_->suffix_only_on.load(std::memory_order_acquire);
+    f.head_screen_enabled = impl_->mtp_head_screen_on;
+    return f;
+}
+
+armature::cache::MorphSessionCorpus* NemoChonkEngine::morph_corpus() noexcept {
+    return impl_ ? impl_->morph_corpus.get() : nullptr;
 }
 
 PrometheusSnapshot NemoChonkEngine::metrics_snapshot() const {

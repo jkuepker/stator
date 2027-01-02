@@ -3308,6 +3308,14 @@ Status DeepSeekV41Engine::set_runtime_ab_flags(bool spec_enabled, bool, float cu
     return Status::Ok();
 }
 
+armature::RuntimeAbFlags DeepSeekV41Engine::runtime_ab_flags() const {
+    armature::RuntimeAbFlags f;
+    f.spec_enabled        = impl_->spec_rt.load(std::memory_order_relaxed);
+    f.head_screen_enabled = false;  // this family has no head screen
+    f.cut_override        = impl_->cut_override.load(std::memory_order_relaxed);
+    return f;
+}
+
 PrometheusSnapshot DeepSeekV41Engine::metrics_snapshot() const {
     const Impl& I = *impl_;
     PrometheusSnapshot s;

@@ -67,6 +67,7 @@ struct ServerInfo {
     uint32_t    tp_size        = 1;
     bool        ssd_cache_on   = false;
     bool        cuda_graphs_on = true;
+    std::string auto_tune_json;  // raw JSON object for `/server_info` "auto_tune"; empty = omitted
 };
 
 struct AdaptiveSpecState {
@@ -104,6 +105,17 @@ public:
     virtual PrometheusSnapshot      metrics_snapshot() const = 0;
     virtual std::vector<SlotStatus> slots_status() const = 0;
     virtual ServerInfo              server_info() const = 0;
+
+    // Current values of the knobs `set_runtime_ab_flags` takes, so that an A/B check can restore them.
+    virtual armature::RuntimeAbFlags runtime_ab_flags() const {
+        armature::RuntimeAbFlags f;
+        f.spec_enabled = metrics_snapshot().spec_enabled;
+        return f;
+    }
+
+    // Optional engine-owned stores behind `/v1/corpus/*` and `/v1/cache/*`; nullptr = none.
+    virtual armature::cache::MorphSessionCorpus*  morph_corpus() noexcept { return nullptr; }
+    virtual armature::cache::CacheHandleRegistry* cache_handles() noexcept { return nullptr; }
 };
 
 } // namespace stator

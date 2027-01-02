@@ -113,7 +113,7 @@ stator_add_module(stator_models src/models
 
 # Server delegates HTTP/SSE/OpenAI/Prometheus to `armature::server` via thin bridge.
 stator_add_module(stator_server src/server
-    DEPS stator_tokenizer armature::server stator::LLHTTP stator::FMT stator::SIMDJSON)
+    DEPS stator_tokenizer armature::server armature::cache stator::LLHTTP stator::FMT stator::SIMDJSON)
 
 # -----------------------------------------------------------------------------
 # Executables

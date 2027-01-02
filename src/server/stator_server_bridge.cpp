@@ -2,6 +2,9 @@
 
 #include "server_internal.hpp"
 
+#include "armature/cache_handles.hpp"
+
+#include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <string_view>
@@ -51,7 +54,13 @@ armature::PrometheusSnapshot to_armature_metrics(const PrometheusSnapshot& s) {
 class StatorEngineAdapter final : public armature::Engine {
 public:
     StatorEngineAdapter(stator::Engine& eng, ServerLaunchMeta meta)
-        : eng_(eng), meta_(std::move(meta)) {}
+        : eng_(eng), meta_(std::move(meta)) {
+        if (meta_.ssd_cache_dir.empty()) return;
+        // On FormatError the registry is open and empty; on other errors it stays memory-only.
+        if (const Status st = server_cache_handles_.open(meta_.ssd_cache_dir); !st.ok()) {
+            std::fprintf(stderr, "stator: warning: cache handles: %s\n", st.message.c_str());
+        }
+    }
 
     std::string family() const override { return family_to_string(eng_.family()); }
     Status      start() override { return eng_.start(); }
@@ -72,6 +81,15 @@ public:
                                 bool head_screen_enabled,
                                 float cut_override) override {
         return eng_.set_runtime_ab_flags(spec_enabled, head_screen_enabled, cut_override);
+    }
+
+    armature::RuntimeAbFlags runtime_ab_flags() const override { return eng_.runtime_ab_flags(); }
+
+    armature::cache::MorphSessionCorpus* morph_corpus() noexcept override { return eng_.morph_corpus(); }
+
+    armature::cache::CacheHandleRegistry* cache_handles() noexcept override {
+        armature::cache::CacheHandleRegistry* own = eng_.cache_handles();
+        return own ? own : &server_cache_handles_;
     }
 
     armature::PrometheusSnapshot metrics_snapshot() const override {
@@ -148,6 +166,7 @@ public:
         out.dp_size               = 1;
         out.ep_size               = 1;
         out.ssd_cache_on          = src.ssd_cache_on;
+        out.auto_tune_json        = src.auto_tune_json;
 
         // Stator-specific fields emitted verbatim on `/server_info`.
         if (!dflash_dir.empty()) {
@@ -165,6 +184,7 @@ public:
 private:
     stator::Engine&  eng_;
     ServerLaunchMeta meta_;
+    armature::cache::CacheHandleRegistry server_cache_handles_;  // used when the engine has none
 };
 
 armature::ServerLaunchMeta to_armature_meta(const ServerLaunchMeta& m) {
