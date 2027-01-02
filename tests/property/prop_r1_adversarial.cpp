@@ -66,23 +66,26 @@ SampInput gen_samp(prop::Rng& r) {
     return in;
 }
 
-// O(V^2) oracle: ranks by counting, no sorting.
+// O(V^2) oracle: ranks by counting, no sorting. Rows without a candidate above -inf put all mass on the lowest non-NaN id.
 std::vector<double> oracle_probs(const SampInput& in) {
     const size_t       V = in.logits.size();
     std::vector<float> l = in.logits;
-    for (float& v : l) {
-        if (std::isnan(v)) v = -kInf;
-    }
     for (const auto& [id, b] : in.sp.logit_bias) {
-        if (id < 0 || static_cast<size_t>(id) >= V) continue;
-        float& v = l[static_cast<size_t>(id)];
-        v += b;
+        if (id >= 0 && static_cast<size_t>(id) < V) l[static_cast<size_t>(id)] += b;
+    }
+    size_t lowest_real = 0;
+    while (lowest_real < V && std::isnan(l[lowest_real])) ++lowest_real;
+    for (float& v : l) {
         if (std::isnan(v)) v = -kInf;
     }
     std::vector<double> p(V, 0.0);
     const float         mx = *std::max_element(l.begin(), l.end());
     if (mx == -kInf) {
-        p[0] = 1.0;
+        p[lowest_real < V ? lowest_real : 0] = 1.0;
+        return p;
+    }
+    if (in.sp.top_p <= 0.0f) {  // exactly one candidate survives, also among ties
+        p[static_cast<size_t>(std::find(l.begin(), l.end(), mx) - l.begin())] = 1.0;
         return p;
     }
     std::vector<char>   alive(V, 0);

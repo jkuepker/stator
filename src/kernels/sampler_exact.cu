@@ -67,6 +67,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -81,6 +82,9 @@ inline constexpr uint32_t kStTagAccept  = 0x41434350u; // 'ACCP'
 inline constexpr uint32_t kStTagResid   = 0x52455344u; // 'RESD'
 inline constexpr uint32_t kStTagBonus   = 0x424F4E53u; // 'BONS'
 inline constexpr uint32_t kStFlagReady  = 0x2u;
+// Below kStMinTemperature decoding is greedy; above kStMaxTemperature z = logit / T loses its FP32 resolution.
+inline constexpr float    kStMinTemperature = 1e-5f;
+inline constexpr float    kStMaxTemperature = 1e6f;
 
 // Kernel argument block (raw pointers; passed by value).
 struct StSamplerArgs {
@@ -595,7 +599,7 @@ __global__ void st_sample_mode_b(StSamplerArgs a) {
     const uint32_t lane   = tid & 31u;
     const uint32_t warp   = tid >> 5;
     const uint32_t rows   = a.rows;
-    const bool     greedy = !(a.temperature > 0.0f);
+    const bool     greedy = !(a.temperature >= kStMinTemperature);
     const uint2    key    = make_uint2(a.seed_lo, a.seed_hi);
 
     if (tid + 1u < rows) {
@@ -677,7 +681,7 @@ StSamplerArgs st_make_args(const SamplerDispatchParams& p) {
     a.rows         = p.rows;
     a.vocab_real   = p.vocab_real;
     a.vocab_stride = p.vocab_stride;
-    a.temperature  = p.temperature;
+    a.temperature  = (p.temperature >= kStMinTemperature) ? std::min(p.temperature, kStMaxTemperature) : 0.0f;
     a.top_p        = p.top_p;
     a.top_k        = p.top_k;
     a.min_p        = p.min_p;

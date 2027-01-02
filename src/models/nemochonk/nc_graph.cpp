@@ -10,6 +10,7 @@
 #include "nc_policy.hpp"
 #include "nc_sampled_verify.hpp"
 #include "nc_state.hpp"
+#include "nc_tp_wire.hpp"
 #include "nc_weights.hpp"
 
 #include "kernels/nc_dsa_gdp_prefill.hpp"
@@ -120,8 +121,6 @@ armature::cache::SampledWindowConfig make_nc_sampled_window_cfg(uint32_t mtp_dep
 
 inline constexpr uint32_t kNcMtpDeferSoftCap = 64u;
 inline constexpr uint32_t kNcMtpDeferBufRows = kNcMtpDeferSoftCap + kNcMtpMaxDepth + 1u;  // 68 rows
-inline constexpr uint32_t kCbMtpDeferBit     = 0x80000000u;
-inline constexpr uint32_t kCbMtpCatchupBit   = 0x40000000u;
 
 std::unique_ptr<armature::SuffixAutomaton> make_nc_mtp_bypass_drafter(bool token_recycler, uint32_t mtp_depth,
                                                                       const SamplingParams* sp = nullptr) {
@@ -257,105 +256,6 @@ struct NcFp8ActCache {
     }
 };
 
-constexpr uint32_t kTpMagic = 0x4E435450u;  // "NCTP"
-
-enum class TpCmdKind : uint32_t {
-    Stop               = 0,
-    Submit             = 1,
-    Logprobs           = 2,
-    DebugGen           = 3,
-    SetAbFlags         = 4,
-    CbAdmit            = 5,
-    CbSingleMtp        = 6,
-    CbBatchDecode      = 7,
-    CbRelease          = 8,
-    CbAdmitBatch       = 9,
-    CbSingleSampledMtp = 10,
-};
-
-struct TpSampledVerifyWire {
-    uint32_t matched    = 0;
-    uint32_t next_k     = 0;
-    int32_t  emitted[4] = {0, 0, 0, 0};
-};
-static_assert(std::is_trivially_copyable_v<TpSampledVerifyWire>, "TpSampledVerifyWire POD");
-
-struct TpMorphDraftWire {
-    uint32_t count     = 0;
-    int32_t  drafts[4] = {0, 0, 0, 0};
-};
-static_assert(std::is_trivially_copyable_v<TpMorphDraftWire>, "TpMorphDraftWire POD");
-
-struct TpCbAdmitWire {
-    uint32_t slot      = 0;
-    uint32_t n_prompt  = 0;
-    uint32_t max_new   = 0;
-    uint8_t  is_greedy = 0;
-    uint8_t  use_mtp   = 0;
-    uint8_t  pad[2]    = {0, 0};
-};
-static_assert(std::is_trivially_copyable_v<TpCbAdmitWire>, "TpCbAdmitWire POD");
-
-struct TpCbAdmitBatchItemWire {
-    uint32_t slot     = 0;
-    uint32_t n_prompt = 0;
-};
-static_assert(std::is_trivially_copyable_v<TpCbAdmitBatchItemWire>, "TpCbAdmitBatchItemWire POD");
-
-struct TpCbAdmitBatchHeaderWire {
-    uint32_t count      = 0;
-    uint32_t all_greedy = 0;
-};
-static_assert(std::is_trivially_copyable_v<TpCbAdmitBatchHeaderWire>, "TpCbAdmitBatchHeaderWire POD");
-
-struct TpCbSingleMtpWire {
-    uint32_t slot           = 0;
-    uint32_t cur_pos        = 0;
-    int32_t  cur_tok        = 0;
-    uint32_t k_draft        = 0;
-    uint32_t next_k_want    = 0;
-    uint32_t max_new_rem    = 0;
-    int32_t  drafts[4]      = {0, 0, 0, 0};
-};
-static_assert(std::is_trivially_copyable_v<TpCbSingleMtpWire>, "TpCbSingleMtpWire POD");
-
-struct TpCbBatchDecodeWire {
-    uint32_t batch      = 0;
-    uint32_t all_greedy = 0;
-    uint32_t slots[kNcMaxBatchSeqs]{};
-    uint32_t pos[kNcMaxBatchSeqs]{};
-    int32_t  toks[kNcMaxBatchSeqs]{};
-};
-static_assert(std::is_trivially_copyable_v<TpCbBatchDecodeWire>, "TpCbBatchDecodeWire POD");
-
-struct TpHeader {
-    uint32_t magic       = kTpMagic;
-    uint32_t kind        = 0;
-    uint32_t payload_len = 0;
-    uint32_t aux0        = 0;
-    uint32_t aux1        = 0;
-    uint32_t aux2        = 0;
-};
-static_assert(std::is_trivially_copyable_v<TpHeader>, "TpHeader POD");
-
-struct TpSubmitWire {
-    uint64_t request_id    = 0;
-    uint32_t n_prompt      = 0;
-    uint32_t n_stops       = 0;
-    uint32_t n_bias        = 0;
-    uint32_t max_tokens    = 0;
-    float    temperature   = 0.0f;
-    float    top_p         = 1.0f;
-    int32_t  top_k         = 0;
-    float    min_p         = 0.0f;
-    uint64_t seed          = 0;
-    uint8_t  has_seed      = 0;
-    uint8_t  ignore_eos    = 0;
-    uint8_t  pad[2]        = {0, 0};
-    uint32_t min_tokens    = 0;
-};
-static_assert(std::is_trivially_copyable_v<TpSubmitWire>, "TpSubmitWire POD");
-
 // Cooperative cancellation between prefill chunks / serial decode steps. The TP leader (or TP=1) polls `flag`; the
 // verdict is broadcast, so both ranks leave at the same step boundary. `flag` is null on rank 1 and when the client gave
 // none, but both ranks always take part in the broadcast.
@@ -421,26 +321,10 @@ uint32_t stride_bucket(uint32_t max_ctx, uint32_t max_stride, uint16_t* out_buck
 int32_t sample_host_row(const float* logits, uint32_t V, const SamplingParams& sp, bool keyed, uint64_t* rng_state,
                         uint64_t pos, NcDistScratch& scratch) {
     // Greedy (temperature <= 0): exact FP32 argmax (lowest id on ties), honoring optional logit_bias.
-    if (sp.temperature <= 0.0f) {
-        std::vector<float> buf;
-        const float*       src = logits;
-        if (!sp.logit_bias.empty()) {
-            buf.assign(logits, logits + V);
-            for (const auto& [tid, bias] : sp.logit_bias) {
-                if (tid >= 0 && static_cast<uint32_t>(tid) < V) buf[static_cast<size_t>(tid)] += bias;
-            }
-            src = buf.data();
-        }
-        int32_t best_id = 0;
-        float   best_v  = -std::numeric_limits<float>::infinity();
-        for (uint32_t i = 0; i < V; ++i) {
-            const float v = std::isnan(src[i]) ? -std::numeric_limits<float>::infinity() : src[i];
-            if (v > best_v) {
-                best_v  = v;
-                best_id = static_cast<int32_t>(i);
-            }
-        }
-        return best_id;
+    if (!(sp.temperature > 0.0f)) {
+        if (sp.logit_bias.empty()) return static_cast<int32_t>(host_sampling::greedy_argmax(logits, V));
+        const std::vector<float> buf = host_sampling::biased_logits(logits, V, sp);
+        return static_cast<int32_t>(host_sampling::greedy_argmax(buf.data(), V));
     }
 
     // T > 0: armature's canonical target distribution, so single-token decode and speculative verification share
@@ -769,7 +653,7 @@ struct NemoChonkEngine::Impl {
         if (tp_leader()) {
             mw.count = morph_propose(slot, mw.drafts, k_cap);
         }
-        NCE_TRY(comm->broadcast_bytes(&mw, sizeof(mw)));
+        NCE_TRY(tp_bcast(&mw, sizeof(mw)));
         const uint32_t cap = std::min<uint32_t>(k_cap, kNcMtpMaxDepth);
         const uint32_t n   = (mw.count >= 2u && mw.count <= cap) ? mw.count : 0u;
         for (uint32_t i = 0u; i < n; ++i) out_buf[i] = mw.drafts[i];
@@ -795,6 +679,33 @@ struct NemoChonkEngine::Impl {
     std::atomic<bool>       stop_flag{false};
     std::thread             worker;
     std::mutex              exec_mu;
+    bool                    worker_done = false;  // mu: the worker drained the queue and accepts nothing more
+
+    // TP control link. `tp_dead`: a broadcast failed or the ranks diverged (permanent). `tp_stopped`: orderly Stop.
+    static constexpr auto        kTpHeartbeat = std::chrono::milliseconds(500);
+    static constexpr const char* kTpDeadMsg   = "nemochonk tp: control link to the peer rank is down";
+    std::atomic<bool>            tp_dead{false};
+    std::atomic<bool>            tp_stopped{false};
+
+    // Every control broadcast goes through here: after the first failure the link is never used again.
+    Status tp_bcast(void* buf, size_t bytes) {
+        if (tp_dead.load(std::memory_order_acquire) || tp_stopped.load(std::memory_order_acquire)) {
+            return Status::Err(ErrorCode::BackendError, kTpDeadMsg);
+        }
+        Status st = comm->broadcast_bytes(buf, bytes);
+        if (!st.ok()) tp_dead.store(true, std::memory_order_release);
+        return st;
+    }
+
+    // Rank 0: one command (caller holds exec_mu).
+    Status tp_send(TpCmdKind kind, void* payload = nullptr, size_t bytes = 0u, uint32_t aux0 = 0u) {
+        TpHeader h{};
+        h.kind        = static_cast<uint32_t>(kind);
+        h.payload_len = static_cast<uint32_t>(bytes);
+        h.aux0        = aux0;
+        NCE_TRY(tp_bcast(&h, sizeof(h)));
+        return bytes > 0u ? tp_bcast(payload, bytes) : Status::Ok();
+    }
 
     // Metrics
     uint64_t requests_running_          = 0;
@@ -2126,7 +2037,7 @@ struct NemoChonkEngine::Impl {
                                                     uint64_t(last_pos) + d + 2u, dist_scratch, *out_law);
                 }
             }
-            if (tp) NCE_TRY(comm->broadcast_bytes(step_wire, sizeof(step_wire)));
+            if (tp) NCE_TRY(tp_bcast(step_wire, sizeof(step_wire)));
             if (step_wire[0] == 0) break;
 
             if (out_drafts) out_drafts->push_back(step_wire[1]);
@@ -2155,8 +2066,10 @@ struct NemoChonkEngine::Impl {
     // Lockstep cancellation point: rank 0 polls the client flag, every rank gets the same verdict.
     Status poll_cancel(NcCancelPoll* cp) {
         if (cp == nullptr || cp->cancelled) return Status::Ok();
-        uint32_t c = (cp->flag != nullptr && cp->flag->load(std::memory_order_relaxed)) ? 1u : 0u;
-        if (tp) NCE_TRY(comm->broadcast_bytes(&c, sizeof(c)));
+        // stop() cancels like a client does; on rank 1 the broadcast overwrites `c`.
+        uint32_t c = (stop_flag.load(std::memory_order_relaxed) ||
+                      (cp->flag != nullptr && cp->flag->load(std::memory_order_relaxed))) ? 1u : 0u;
+        if (tp) NCE_TRY(tp_bcast(&c, sizeof(c)));
         cp->cancelled = c != 0u;
         return Status::Ok();
     }
@@ -2294,7 +2207,7 @@ struct NemoChonkEngine::Impl {
                         first_tok = sample_host_row(full_logits.data(), mc.vocab_size, *sp, gumbel_keyed_on, rng_state,
                                                     P, dist_scratch);
                     }
-                    if (tp) NCE_TRY(comm->broadcast_bytes(&first_tok, sizeof(first_tok)));
+                    if (tp) NCE_TRY(tp_bcast(&first_tok, sizeof(first_tok)));
                 }
             }
 
@@ -2363,6 +2276,14 @@ struct NemoChonkEngine::Impl {
     }
 
     // Terminal event of a cancelled request.
+    static void emit_error(const TokenCallback& cb, const std::string& msg) {
+        if (!cb) return;
+        TokenStreamEvent ev{};
+        ev.finish_reason = FinishReason::Error;
+        ev.error_message = msg;
+        cb(ev);
+    }
+
     static void emit_cancelled(const TokenCallback& cb, RequestMetrics m, uint32_t P, uint32_t generated,
                                Clock::time_point t_start, Clock::time_point t_first) {
         if (!cb) return;
@@ -2412,7 +2333,9 @@ struct NemoChonkEngine::Impl {
                                          !think_guarded(req.sampling);
         const bool     use_greedy_spec = (mtp_on || suffix_only_on) && is_greedy && (mtp_depth > 0u);
         const bool     use_greedy_mtp  = mtp_on && is_greedy && (mtp_depth > 0u);
-        const bool     use_sampled_mtp = mtp_on && !is_greedy && sampled_mtp_on && (mtp_depth > 0u);
+        // T == 0 with a logit_bias or think guard is a host argmax, not a sampling law: it decodes row by row.
+        const bool     use_sampled_mtp = mtp_on && !is_greedy && (req.sampling.temperature > 0.0f) && sampled_mtp_on &&
+                                         (mtp_depth > 0u);
         const bool     use_mtp         = use_greedy_mtp || use_sampled_mtp;
         const bool     use_morph       = morph_active_for_slot(slot);
         uint64_t       rng_state = request_seed;
@@ -2664,12 +2587,13 @@ struct NemoChonkEngine::Impl {
                     vtoks[0] = cur_tok;
                     for (uint32_t j = 0; j < K; ++j) vtoks[1u + j] = drafts[j];
                     const uint32_t R = 1u + K;
-                    NCE_TRY(execute_trunk_step(slot, cur_pos, vtoks, R, /*verify=*/true, /*all_logits=*/true,
-                                               /*greedy_only=*/false, /*force_exact=*/true, nullptr));
-                    NCE_TRY(gather_logits_host(R, (!tp || tp_leader()) ? &full_logits : nullptr));
+                    Status st_v = execute_trunk_step(slot, cur_pos, vtoks, R, /*verify=*/true, /*all_logits=*/true,
+                                                     /*greedy_only=*/false, /*force_exact=*/true, nullptr);
+                    if (st_v.ok()) st_v = gather_logits_host(R, (!tp || tp_leader()) ? &full_logits : nullptr);
 
                     TpSampledVerifyWire vw{};
-                    if (!tp || tp_leader()) {
+                    vw.matched = kTpStepFailed;
+                    if (st_v.ok() && (!tp || tp_leader())) {
                         const bool   zero_top_p = sampled_win.config().zero_top_p_keeps_one;
                         uint32_t     matched    = 0;
                         NcThinkGuard row_guard  = think_guard;
@@ -2685,7 +2609,11 @@ struct NemoChonkEngine::Impl {
                             [&](int32_t tok) { row_guard.observe(tok); });
                         vw.matched = matched;
                     }
-                    if (tp) NCE_TRY(comm->broadcast_bytes(&vw, sizeof(vw)));
+                    if (tp) NCE_TRY(tp_bcast(&vw, sizeof(vw)));  // also after a failed step: the peer waits for it
+                    NCE_TRY(st_v);
+                    if (vw.matched > K) {
+                        return Status::Err(ErrorCode::BackendError, "nemochonk tp: rank 0 failed the verify step");
+                    }
 
                     const uint32_t accepted_rows = 1u + vw.matched;
                     pool->accept_spec(slot, cur_pos + accepted_rows, accepted_rows);
@@ -2724,22 +2652,27 @@ struct NemoChonkEngine::Impl {
 
             // Plain 1-token decode (also handles SampledWindow 0-draft rounds & SuffixOnly non-matching steps)
             const auto t_dec0 = Clock::now();
-            NCE_TRY(execute_trunk_step(slot, cur_pos, &cur_tok, 1u, /*verify=*/false, /*all_logits=*/false,
-                                       /*greedy_only=*/is_greedy, /*force_exact=*/true,
-                                       is_greedy ? &greedy_out : nullptr));
-            pool->commit_tokens(slot, cur_pos + 1u);
+            Status st_d = execute_trunk_step(slot, cur_pos, &cur_tok, 1u, /*verify=*/false, /*all_logits=*/false,
+                                             /*greedy_only=*/is_greedy, /*force_exact=*/true,
+                                             is_greedy ? &greedy_out : nullptr);
+            if (st_d.ok()) pool->commit_tokens(slot, cur_pos + 1u);
 
-            int32_t next_tok = 0;
+            int32_t next_tok = kTpTokenFailed;
             if (is_greedy) {
+                NCE_TRY(st_d);
                 next_tok = greedy_out[0];
             } else {
-                NCE_TRY(gather_logits_host(1u, &full_logits));
-                if (!tp || tp_leader()) {
+                if (st_d.ok()) st_d = gather_logits_host(1u, &full_logits);
+                if (st_d.ok() && (!tp || tp_leader())) {
                     think_guard.apply(full_logits);
                     next_tok = sample_host_row(full_logits.data(), mc.vocab_size, req.sampling, gumbel_keyed_on,
                                                &rng_state, uint64_t(cur_pos) + 1u, dist_scratch);
                 }
-                if (tp) NCE_TRY(comm->broadcast_bytes(&next_tok, sizeof(next_tok)));
+                if (tp) NCE_TRY(tp_bcast(&next_tok, sizeof(next_tok)));  // also after a failed step
+                NCE_TRY(st_d);
+                if (next_tok < 0) {
+                    return Status::Err(ErrorCode::BackendError, "nemochonk tp: rank 0 failed the decode step");
+                }
             }
             if (use_sampled_mtp) {
                 const double dec_ms =
@@ -2932,7 +2865,7 @@ struct NemoChonkEngine::Impl {
                         first_tok = sample_host_row(lrow, V, g, /*keyed=*/false, &dummy_rng, 0u, dist_scratch);  // T = 0
                     }
                 }
-                if (last && tp) NCE_TRY(comm->broadcast_bytes(&first_tok, sizeof(first_tok)));
+                if (last && tp) NCE_TRY(tp_bcast(&first_tok, sizeof(first_tok)));
             } else if (last) {
                 first_tok = greedy_out[0];
             }
@@ -3222,13 +3155,14 @@ struct NemoChonkEngine::Impl {
             for (uint32_t i = 0; i < B; ++i) {
                 if (pos[i] >= lens[i]) continue;
                 unfinished = true;
-                if (cancel_flags != nullptr && cancel_flags[i] != nullptr &&
-                    cancel_flags[i]->load(std::memory_order_relaxed)) {
+                if (stop_flag.load(std::memory_order_relaxed) ||
+                    (cancel_flags != nullptr && cancel_flags[i] != nullptr &&
+                     cancel_flags[i]->load(std::memory_order_relaxed))) {
                     cancel_mask |= uint64_t{1} << i;
                 }
             }
             if (!unfinished) break;
-            if (tp) NCE_TRY(comm->broadcast_bytes(&cancel_mask, sizeof(cancel_mask)));
+            if (tp) NCE_TRY(tp_bcast(&cancel_mask, sizeof(cancel_mask)));
             if (cancel_mask != 0u) {
                 for (uint32_t i = 0; i < B; ++i) {
                     if ((cancel_mask >> i) & 1u) pos[i] = lens[i];
@@ -3334,7 +3268,7 @@ struct NemoChonkEngine::Impl {
                                                           lens[i], dist_scratch);
                         }
                     }
-                    if (tp) NCE_TRY(comm->broadcast_bytes(toks_fin.data(), uint64_t(n_fin) * 4u));
+                    if (tp) NCE_TRY(tp_bcast(toks_fin.data(), uint64_t(n_fin) * 4u));
                     if (out_first_toks != nullptr) {
                         for (uint32_t r = 0; r < n_fin; ++r) out_first_toks[fin_seq[r]] = toks_fin[r];
                     }
@@ -3360,225 +3294,301 @@ struct NemoChonkEngine::Impl {
         return Status::Ok();
     }
 
+    // Runs one rank 0 command on rank 1. An error return is fatal for the TP group: the command was malformed, or this rank
+    // can no longer mirror rank 0. Failures that hit both ranks alike are logged; the slots involved stay in `failed` until
+    // rank 0 releases them, and any other command that touches them proves that only this rank failed.
+    Status tp_execute(const TpHeader& h, std::span<const uint8_t> payload, const TpLimits& lim, MtpDeferState* defer,
+                      std::vector<uint8_t>* failed) {
+        const auto bad = [](const char* what) {
+            return Status::Err(ErrorCode::FormatError, std::string("nemochonk tp: malformed ") + what + " command");
+        };
+        const auto step_failed = [&](const char* what, const Status& st, std::span<const uint32_t> slots) {
+            std::fprintf(stderr, "[nemochonk rank %u] follower %s error: %s\n", tp_rank, what, st.message.c_str());
+            std::fflush(stderr);
+            for (uint32_t sl : slots) (*failed)[sl] = 1u;
+        };
+        const auto diverged = [&](std::span<const uint32_t> slots) {
+            return std::any_of(slots.begin(), slots.end(), [&](uint32_t sl) { return (*failed)[sl] != 0u; });
+        };
+        const auto desync = [](const char* what, const Status& own) {
+            return Status::Err(ErrorCode::BackendError, std::string("nemochonk tp: only rank 1 failed ") + what +
+                                                            (own.ok() ? std::string() : ": " + own.message));
+        };
+
+        switch (static_cast<TpCmdKind>(h.kind)) {
+        case TpCmdKind::Stop:
+        case TpCmdKind::Noop: return Status::Ok();
+        case TpCmdKind::Submit: {
+            TpSubmit sub;
+            if (!tp_parse_submit(payload, lim, &sub)) return bad("Submit");
+            GenerationRequest req{};
+            req.request_id              = sub.w.request_id;
+            req.prompt_tokens           = std::move(sub.prompt);
+            req.sampling.max_tokens     = sub.w.max_tokens;
+            req.sampling.temperature    = sub.w.temperature;
+            req.sampling.top_p          = sub.w.top_p;
+            req.sampling.top_k          = sub.w.top_k;
+            req.sampling.min_p          = sub.w.min_p;
+            req.sampling.seed           = sub.w.seed;
+            req.sampling.has_seed       = sub.w.has_seed != 0u;
+            req.sampling.ignore_eos     = sub.w.ignore_eos != 0u;
+            req.sampling.min_tokens     = sub.w.min_tokens;
+            req.sampling.stop_token_ids = std::move(sub.stops);
+            req.sampling.logit_bias     = std::move(sub.bias);
+            // A think-guarded request has no bias of its own but is not device-greedy either.
+            if (sub.w.pad[0] != 0u && req.sampling.logit_bias.empty()) req.sampling.logit_bias.emplace_back(-1, 0.0f);
+            const Status st = execute_request(req, nullptr, sub.w.seed);
+            if (!st.ok()) step_failed("execute_request", st, {});
+            return Status::Ok();
+        }
+        case TpCmdKind::CbAdmit: {
+            defer->reset();
+            TpCbAdmitWire        aw{};
+            std::vector<int32_t> prompt;
+            if (!tp_parse_admit(payload, lim, &aw, &prompt)) return bad("CbAdmit");
+            const std::span<const uint32_t> sl(&aw.slot, 1u);
+            if (diverged(sl)) return desync("CbAdmit", Status::Ok());
+            Status st = nc_validate_prompt_tokens(prompt, mc.vocab_size, cfg.max_model_len, /*allow_exact_max=*/false,
+                                                  "nemochonk tp");
+            if (!st.ok()) return st;  // rank 0 validated the same tokens
+            st = pool->allocate_slot(aw.slot);
+            if (st.ok()) {
+                NcCancelPoll cancel{};
+                st = cb_prefill_slot(aw.slot, prompt.data(), aw.n_prompt, aw.max_new, aw.is_greedy != 0u,
+                                     aw.use_mtp != 0u, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &cancel);
+            }
+            if (!st.ok()) step_failed("CbAdmit", st, sl);
+            return Status::Ok();
+        }
+        case TpCmdKind::CbAdmitBatch: {
+            defer->reset();
+            TpBatchAdmit ba;
+            if (!tp_parse_admit_batch(payload, lim, &ba)) return bad("CbAdmitBatch");
+            if (diverged(ba.slots)) return desync("CbAdmitBatch", Status::Ok());
+            const uint32_t B = ba.hdr.count;
+            uint32_t       lens[kNcMaxBatchSeqs]{};
+            const int32_t* pptrs[kNcMaxBatchSeqs]{};
+            for (uint32_t i = 0; i < B; ++i) {
+                lens[i]  = static_cast<uint32_t>(ba.prompts[i].size());
+                pptrs[i] = ba.prompts[i].data();
+                NCE_TRY(nc_validate_prompt_tokens(ba.prompts[i], mc.vocab_size, cfg.max_model_len,
+                                                  /*allow_exact_max=*/false, "nemochonk tp"));
+            }
+            Status st = Status::Ok();
+            for (uint32_t i = 0; i < B && st.ok(); ++i) st = pool->allocate_slot(ba.slots[i]);
+            if (st.ok()) {
+                st = cb_prefill_batch(ba.slots.data(), pptrs, lens, B, ba.hdr.all_greedy != 0u, nullptr, nullptr,
+                                      nullptr, nullptr, nullptr);
+            }
+            if (!st.ok()) step_failed("CbAdmitBatch", st, ba.slots);
+            return Status::Ok();
+        }
+        case TpCmdKind::CbSingleMtp: {
+            TpCbSingleMtpWire mw{};
+            std::memcpy(&mw, payload.data(), sizeof(mw));
+            if (!tp_single_mtp_ok(mw, lim)) return bad("CbSingleMtp");
+            const std::span<const uint32_t> sl(&mw.slot, 1u);
+            if (diverged(sl)) return desync("CbSingleMtp", Status::Ok());
+            int32_t vtoks[1 + kNcMtpMaxDepth];
+            vtoks[0] = mw.cur_tok;
+            for (uint32_t j = 0; j < mw.k_draft; ++j) vtoks[1u + j] = mw.drafts[j];
+            std::vector<int32_t> greedy_out;
+            Status               st = execute_trunk_step(mw.slot, mw.cur_pos, vtoks, 1u + mw.k_draft, /*verify=*/true,
+                                                         /*all_logits=*/true, /*greedy_only=*/true, /*force_exact=*/true,
+                                                         &greedy_out);
+            uint32_t nk_wire = 0u;
+            NCE_TRY(tp_bcast(&nk_wire, sizeof(nk_wire)));  // rank 0 always answers, also after a failed step
+            if (nk_wire == kTpStepFailed) {
+                step_failed("CbSingleMtp", st.ok() ? Status::Err(ErrorCode::BackendError, "rank 0 failed the step") : st,
+                            sl);
+                return Status::Ok();
+            }
+            if (!st.ok()) return desync("CbSingleMtp", st);
+            if (!tp_next_k_ok(nk_wire)) return bad("CbSingleMtp next-k");
+            uint32_t matched = 0;
+            while (matched < mw.k_draft && greedy_out[matched] == mw.drafts[matched]) ++matched;
+            const uint32_t accepted_rows = 1u + matched;
+            pool->accept_spec(mw.slot, mw.cur_pos + accepted_rows, accepted_rows);
+            if (nk_wire == 0u) {
+                defer->reset();
+                return Status::Ok();
+            }
+            const bool     flush  = nk_wire != kCbMtpDeferBit;
+            const uint32_t next_k = nk_wire <= kNcMtpMaxDepth ? nk_wire : 0u;
+            st = stage_or_flush_mtp_defer(defer, mw.slot, mw.cur_pos, greedy_out.data(), accepted_rows, flush, next_k,
+                                          nullptr);
+            if (!st.ok()) step_failed("CbSingleMtp draft", st, sl);
+            return Status::Ok();
+        }
+        case TpCmdKind::CbSingleSampledMtp: {
+            TpCbSingleMtpWire mw{};
+            std::memcpy(&mw, payload.data(), sizeof(mw));
+            if (!tp_single_mtp_ok(mw, lim)) return bad("CbSingleSampledMtp");
+            const std::span<const uint32_t> sl(&mw.slot, 1u);
+            if (diverged(sl)) return desync("CbSingleSampledMtp", Status::Ok());
+            int32_t vtoks[1 + kNcMtpMaxDepth];
+            vtoks[0] = mw.cur_tok;
+            for (uint32_t j = 0; j < mw.k_draft; ++j) vtoks[1u + j] = mw.drafts[j];
+            const bool     is_verify = (mw.k_draft > 0u);
+            const uint32_t nrows     = 1u + mw.k_draft;
+            Status         st        = execute_trunk_step(mw.slot, mw.cur_pos, vtoks, nrows, /*verify=*/is_verify,
+                                                          /*all_logits=*/is_verify, /*greedy_only=*/false,
+                                                          /*force_exact=*/true, nullptr);
+            if (st.ok()) st = gather_logits_host(nrows, nullptr);
+            TpSampledVerifyWire vw{};
+            NCE_TRY(tp_bcast(&vw, sizeof(vw)));  // rank 0 always answers, also after a failed step
+            if (vw.matched == kTpStepFailed) {
+                step_failed("CbSingleSampledMtp",
+                            st.ok() ? Status::Err(ErrorCode::BackendError, "rank 0 failed the step") : st, sl);
+                return Status::Ok();
+            }
+            if (!st.ok()) return desync("CbSingleSampledMtp", st);
+            if (!tp_sampled_verify_ok(vw, mw.k_draft, lim)) return bad("CbSingleSampledMtp verdict");
+            const uint32_t accepted_rows = 1u + vw.matched;
+            pool->accept_spec(mw.slot, mw.cur_pos + accepted_rows, accepted_rows);
+            if (vw.next_k > 0u) {
+                st = run_mtp_sampled_step(mw.slot, mw.cur_pos, vw.emitted, accepted_rows, vw.next_k, nullptr, nullptr,
+                                          nullptr, nullptr, nullptr);
+                if (!st.ok()) step_failed("CbSingleSampledMtp draft", st, sl);
+            }
+            return Status::Ok();
+        }
+        case TpCmdKind::CbBatchDecode: {
+            TpCbBatchDecodeWire bw{};
+            std::memcpy(&bw, payload.data(), sizeof(bw));
+            if (!tp_batch_decode_ok(bw, lim)) return bad("CbBatchDecode");
+            const std::span<const uint32_t> sl(bw.slots, bw.batch);
+            if (diverged(sl)) return desync("CbBatchDecode", Status::Ok());
+            const bool           all_g = bw.all_greedy != 0u;
+            std::vector<int32_t> greedy_out;
+            Status st = execute_trunk_batch_step(bw.slots, bw.pos, bw.toks, bw.batch, all_g,
+                                                 all_g ? &greedy_out : nullptr);
+            if (st.ok() && !all_g) st = gather_logits_host(bw.batch, nullptr);
+            if (!st.ok()) {
+                step_failed("CbBatchDecode", st, sl);
+                return Status::Ok();
+            }
+            for (uint32_t i = 0; i < bw.batch; ++i) pool->commit_tokens(bw.slots[i], bw.pos[i] + 1u);
+            return Status::Ok();
+        }
+        case TpCmdKind::CbRelease:
+            if (defer->slot == h.aux0) defer->reset();
+            pool->free_slot(h.aux0);
+            (*failed)[h.aux0] = 0u;
+            return Status::Ok();
+        case TpCmdKind::Logprobs: {
+            std::vector<int32_t> ids(payload.size() / 4u);
+            std::memcpy(ids.data(), payload.data(), ids.size() * 4u);
+            (void)eval_prompt_logprobs_body(ids, h.aux0, nullptr);  // fails alike on rank 0
+            return Status::Ok();
+        }
+        case TpCmdKind::DebugGen: {
+            NcDebugOptions opts{};
+            std::memcpy(&opts, payload.data(), sizeof(opts));
+            std::vector<int32_t> ids((payload.size() - sizeof(opts)) / 4u);
+            std::memcpy(ids.data(), payload.data() + sizeof(opts), ids.size() * 4u);
+            (void)debug_generate_body(ids, opts, nullptr);  // fails alike on rank 0
+            return Status::Ok();
+        }
+        case TpCmdKind::SetAbFlags:
+            if (cfg.spec.mode == SpecMode::SuffixOnly) {
+                suffix_only_on.store(h.aux0 != 0u, std::memory_order_release);
+                mtp_on.store(false, std::memory_order_release);
+            } else {
+                mtp_on.store((h.aux0 != 0u) && w->has_mtp(), std::memory_order_release);
+                suffix_only_on.store(false, std::memory_order_release);
+            }
+            return Status::Ok();
+        }
+        return bad("unknown");
+    }
+
+    // Rank 1 thread: replays rank 0's commands until Stop, a local stop(), or a fatal error. The engine is not ready
+    // afterwards.
+    void tp_follower_loop() {
+        const TpLimits       lim{cfg.max_model_len, pool->num_slots(), mc.vocab_size,
+                           static_cast<uint32_t>(sizeof(NcDebugOptions))};
+        MtpDeferState        defer{};
+        std::vector<uint8_t> failed(lim.num_slots, 0u);
+        Status               st = Status::Ok();
+        while (!stop_flag.load(std::memory_order_acquire)) {
+            TpHeader h{};
+            st = tp_bcast(&h, sizeof(h));
+            if (!st.ok()) break;
+            if (!tp_header_ok(h, lim)) {
+                st = Status::Err(ErrorCode::FormatError, "nemochonk tp: malformed command header");
+                break;
+            }
+            if (static_cast<TpCmdKind>(h.kind) == TpCmdKind::Stop) {
+                tp_stopped.store(true, std::memory_order_release);
+                return;
+            }
+            std::vector<uint8_t> payload(h.payload_len);
+            if (!payload.empty()) {
+                st = tp_bcast(payload.data(), payload.size());
+                if (!st.ok()) break;
+            }
+            std::lock_guard<std::mutex> ex(exec_mu);
+            st = tp_execute(h, payload, lim, &defer, &failed);
+            if (!st.ok()) break;
+        }
+        tp_dead.store(true, std::memory_order_release);
+        std::fprintf(stderr, "[nemochonk rank %u] follower stopped: %s\n", tp_rank,
+                     st.ok() ? "local stop() before rank 0" : st.message.c_str());
+        std::fflush(stderr);
+    }
+
+    // Rank 0 / TP=1 worker exit: rejects further submits, tells rank 1 to leave, and ends everything still queued.
+    void finish_worker() {
+        {
+            std::lock_guard<std::mutex> ex(exec_mu);
+            if (tp_leader() && tp_send(TpCmdKind::Stop).ok()) tp_stopped.store(true, std::memory_order_release);
+        }
+        std::deque<PendingReq> left;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            worker_done       = true;
+            requests_running_ = 0u;
+            left.swap(queue);
+        }
+        const bool dead = tp_dead.load(std::memory_order_acquire);
+        for (PendingReq& item : left) {
+            if (dead) {
+                emit_error(item.cb, kTpDeadMsg);
+                continue;
+            }
+            const auto now = Clock::now();
+            emit_cancelled(item.cb, RequestMetrics{}, static_cast<uint32_t>(item.req.prompt_tokens.size()), 0u, now, now);
+        }
+    }
+
+    bool worker_must_exit() const noexcept {
+        return stop_flag.load(std::memory_order_acquire) || tp_dead.load(std::memory_order_acquire);
+    }
+
+    // Blocks until there is work or the worker has to exit. An idle TP leader sends heartbeats meanwhile: rank 1 treats a
+    // silent control channel as a dead one.
+    void wait_for_work() {
+        std::unique_lock<std::mutex> lk(mu);
+        const auto ready = [&] { return worker_must_exit() || !queue.empty(); };
+        if (!tp_leader()) {
+            cv.wait(lk, ready);
+            return;
+        }
+        while (!cv.wait_for(lk, kTpHeartbeat, ready)) {
+            lk.unlock();
+            {
+                std::lock_guard<std::mutex> ex(exec_mu);
+                (void)tp_send(TpCmdKind::Noop);
+            }
+            lk.lock();
+        }
+    }
+
     // Rank 0 worker thread (or Rank 1 TP follower thread)
     void worker_loop() {
         if (tp_follower()) {
-            MtpDeferState follower_cb_defer{};
-            while (!stop_flag.load(std::memory_order_acquire)) {
-                TpHeader h{};
-                if (!comm->broadcast_bytes(&h, sizeof(h)).ok() || h.magic != kTpMagic) break;
-                const auto kind = static_cast<TpCmdKind>(h.kind);
-                if (kind == TpCmdKind::Stop) break;
-                std::vector<uint8_t> payload(h.payload_len);
-                if (h.payload_len > 0u) {
-                    if (!comm->broadcast_bytes(payload.data(), payload.size()).ok()) break;
-                }
-                std::lock_guard<std::mutex> ex(exec_mu);
-                if (kind == TpCmdKind::Submit && payload.size() >= sizeof(TpSubmitWire)) {
-                    TpSubmitWire sw{};
-                    std::memcpy(&sw, payload.data(), sizeof(sw));
-                    GenerationRequest req{};
-                    req.request_id           = sw.request_id;
-                    req.sampling.max_tokens  = sw.max_tokens;
-                    req.sampling.temperature = sw.temperature;
-                    req.sampling.top_p       = sw.top_p;
-                    req.sampling.top_k       = sw.top_k;
-                    req.sampling.min_p       = sw.min_p;
-                    req.sampling.seed        = sw.seed;
-                    req.sampling.has_seed    = sw.has_seed != 0u;
-                    req.sampling.ignore_eos  = sw.ignore_eos != 0u;
-                    req.sampling.min_tokens  = sw.min_tokens;
-                    size_t off = sizeof(sw);
-                    req.prompt_tokens.resize(sw.n_prompt);
-                    std::memcpy(req.prompt_tokens.data(), payload.data() + off, sw.n_prompt * 4u);
-                    off += sw.n_prompt * 4u;
-                    req.sampling.stop_token_ids.resize(sw.n_stops);
-                    if (sw.n_stops > 0u) {
-                        std::memcpy(req.sampling.stop_token_ids.data(), payload.data() + off, sw.n_stops * 4u);
-                    }
-                    if (sw.pad[0] != 0u) req.sampling.logit_bias.emplace_back(-1, 0.0f);
-                    const Status st_f = execute_request(req, nullptr, sw.seed);
-                    if (!st_f.ok()) {
-                        std::fprintf(stderr, "[nemochonk rank %u] follower execute_request error: %s\n",
-                                     tp_rank, st_f.message.c_str());
-                        std::fflush(stderr);
-                    }
-                } else if (kind == TpCmdKind::CbAdmit && payload.size() >= sizeof(TpCbAdmitWire)) {
-                    follower_cb_defer.reset();
-                    TpCbAdmitWire aw{};
-                    std::memcpy(&aw, payload.data(), sizeof(aw));
-                    const size_t want_bytes = sizeof(aw) + uint64_t(aw.n_prompt) * 4u;
-                    Status       st_f       = Status::Ok();
-                    const int32_t* ptoks    = reinterpret_cast<const int32_t*>(payload.data() + sizeof(aw));
-                    if (payload.size() < want_bytes) {
-                        st_f = Status::Err(ErrorCode::FormatError, "nemochonk tp: truncated CbAdmit payload");
-                    } else {
-                        st_f = nc_validate_prompt_tokens(std::span<const int32_t>(ptoks, aw.n_prompt), mc.vocab_size,
-                                                         cfg.max_model_len, /*allow_exact_max=*/false, "nemochonk tp");
-                    }
-                    if (st_f.ok()) st_f = pool->allocate_slot(aw.slot);
-                    if (st_f.ok()) {
-                        NcCancelPoll cancel{};
-                        st_f = cb_prefill_slot(aw.slot, ptoks, aw.n_prompt, aw.max_new, aw.is_greedy != 0u,
-                                               aw.use_mtp != 0u, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                                               &cancel);
-                    }
-                    if (!st_f.ok()) {
-                        std::fprintf(stderr, "[nemochonk rank %u] follower CbAdmit error: %s\n",
-                                     tp_rank, st_f.message.c_str());
-                        std::fflush(stderr);
-                    }
-                } else if (kind == TpCmdKind::CbAdmitBatch && payload.size() >= sizeof(TpCbAdmitBatchHeaderWire)) {
-                    follower_cb_defer.reset();
-                    TpCbAdmitBatchHeaderWire hdr{};
-                    std::memcpy(&hdr, payload.data(), sizeof(hdr));
-                    const uint32_t B = std::min<uint32_t>(hdr.count, kNcMaxBatchSeqs);
-                    size_t         off = sizeof(hdr);
-                    uint32_t       slots[kNcMaxBatchSeqs]{};
-                    uint32_t       lens[kNcMaxBatchSeqs]{};
-                    const int32_t* pptrs[kNcMaxBatchSeqs]{};
-                    Status         st_f = Status::Ok();
-                    if (payload.size() < sizeof(hdr) + size_t(B) * sizeof(TpCbAdmitBatchItemWire)) {
-                        st_f = Status::Err(ErrorCode::FormatError, "nemochonk tp: truncated CbAdmitBatch header");
-                    }
-                    for (uint32_t i = 0; i < B && st_f.ok(); ++i) {
-                        TpCbAdmitBatchItemWire it{};
-                        std::memcpy(&it, payload.data() + off, sizeof(it));
-                        off += sizeof(it);
-                        slots[i] = it.slot;
-                        lens[i]  = it.n_prompt;
-                    }
-                    for (uint32_t i = 0; i < B && st_f.ok(); ++i) {
-                        const uint64_t bytes_i = uint64_t(lens[i]) * 4u;
-                        if (bytes_i > payload.size() - off) {
-                            st_f = Status::Err(ErrorCode::FormatError, "nemochonk tp: truncated CbAdmitBatch tokens");
-                            break;
-                        }
-                        pptrs[i] = reinterpret_cast<const int32_t*>(payload.data() + off);
-                        off += static_cast<size_t>(bytes_i);
-                        st_f = nc_validate_prompt_tokens(std::span<const int32_t>(pptrs[i], lens[i]), mc.vocab_size,
-                                                         cfg.max_model_len, /*allow_exact_max=*/false, "nemochonk tp");
-                    }
-                    for (uint32_t i = 0; i < B && st_f.ok(); ++i) {
-                        st_f = pool->allocate_slot(slots[i]);
-                    }
-                    if (st_f.ok()) {
-                        st_f = cb_prefill_batch(slots, pptrs, lens, B, hdr.all_greedy != 0u, nullptr, nullptr, nullptr,
-                                                nullptr, nullptr);
-                    }
-                    if (!st_f.ok()) {
-                        std::fprintf(stderr, "[nemochonk rank %u] follower CbAdmitBatch error: %s\n",
-                                     tp_rank, st_f.message.c_str());
-                        std::fflush(stderr);
-                    }
-                } else if (kind == TpCmdKind::CbSingleMtp && payload.size() >= sizeof(TpCbSingleMtpWire)) {
-                    TpCbSingleMtpWire mw{};
-                    std::memcpy(&mw, payload.data(), sizeof(mw));
-                    int32_t vtoks[1 + kNcMtpMaxDepth];
-                    vtoks[0] = mw.cur_tok;
-                    for (uint32_t j = 0; j < mw.k_draft; ++j) vtoks[1u + j] = mw.drafts[j];
-                    std::vector<int32_t> greedy_out;
-                    Status st_f = execute_trunk_step(mw.slot, mw.cur_pos, vtoks, 1u + mw.k_draft, /*verify=*/true,
-                                                     /*all_logits=*/true, /*greedy_only=*/true, /*force_exact=*/true,
-                                                     &greedy_out);
-                    if (st_f.ok()) {
-                        uint32_t matched = 0;
-                        while (matched < mw.k_draft && greedy_out[matched] == mw.drafts[matched]) ++matched;
-                        const uint32_t accepted_rows = 1u + matched;
-                        pool->accept_spec(mw.slot, mw.cur_pos + accepted_rows, accepted_rows);
-                        uint32_t nk_wire = 0u;
-                        if (comm->broadcast_bytes(&nk_wire, sizeof(nk_wire)).ok()) {
-                            if ((nk_wire & kCbMtpDeferBit) != 0u) {
-                                st_f = stage_or_flush_mtp_defer(&follower_cb_defer, mw.slot, mw.cur_pos,
-                                                                greedy_out.data(), accepted_rows, /*flush_now=*/false,
-                                                                0u, nullptr);
-                            } else if ((nk_wire & kCbMtpCatchupBit) != 0u) {
-                                st_f = stage_or_flush_mtp_defer(&follower_cb_defer, mw.slot, mw.cur_pos,
-                                                                greedy_out.data(), accepted_rows, /*flush_now=*/true,
-                                                                0u, nullptr);
-                            } else if (nk_wire > 0u) {
-                                st_f = stage_or_flush_mtp_defer(&follower_cb_defer, mw.slot, mw.cur_pos,
-                                                                greedy_out.data(), accepted_rows, /*flush_now=*/true,
-                                                                nk_wire, nullptr);
-                            } else {
-                                follower_cb_defer.reset();
-                            }
-                        }
-                    }
-                    if (!st_f.ok()) {
-                        std::fprintf(stderr, "[nemochonk rank %u] follower CbSingleMtp error: %s\n",
-                                     tp_rank, st_f.message.c_str());
-                        std::fflush(stderr);
-                    }
-                } else if (kind == TpCmdKind::CbSingleSampledMtp && payload.size() >= sizeof(TpCbSingleMtpWire)) {
-                    TpCbSingleMtpWire mw{};
-                    std::memcpy(&mw, payload.data(), sizeof(mw));
-                    int32_t vtoks[1 + kNcMtpMaxDepth];
-                    vtoks[0] = mw.cur_tok;
-                    for (uint32_t j = 0; j < mw.k_draft; ++j) vtoks[1u + j] = mw.drafts[j];
-                    const bool is_verify = (mw.k_draft > 0u);
-                    const uint32_t nrows = 1u + mw.k_draft;
-                    Status st_f = execute_trunk_step(mw.slot, mw.cur_pos, vtoks, nrows, /*verify=*/is_verify,
-                                                     /*all_logits=*/is_verify, /*greedy_only=*/false,
-                                                     /*force_exact=*/true, nullptr);
-                    if (st_f.ok()) st_f = gather_logits_host(nrows, nullptr);
-                    if (st_f.ok()) {
-                        TpSampledVerifyWire vw{};
-                        if (comm->broadcast_bytes(&vw, sizeof(vw)).ok()) {
-                            const uint32_t accepted_rows = 1u + vw.matched;
-                            pool->accept_spec(mw.slot, mw.cur_pos + accepted_rows, accepted_rows);
-                            if (vw.next_k > 0u) {
-                                st_f = run_mtp_sampled_step(mw.slot, mw.cur_pos, vw.emitted, accepted_rows, vw.next_k,
-                                                            nullptr, nullptr, nullptr, nullptr, nullptr);
-                            }
-                        }
-                    }
-                    if (!st_f.ok()) {
-                        std::fprintf(stderr, "[nemochonk rank %u] follower CbSingleSampledMtp error: %s\n",
-                                     tp_rank, st_f.message.c_str());
-                        std::fflush(stderr);
-                    }
-                } else if (kind == TpCmdKind::CbBatchDecode && payload.size() >= sizeof(TpCbBatchDecodeWire)) {
-                    TpCbBatchDecodeWire bw{};
-                    std::memcpy(&bw, payload.data(), sizeof(bw));
-                    const bool all_g = bw.all_greedy != 0u;
-                    std::vector<int32_t> greedy_out;
-                    Status st_f = execute_trunk_batch_step(bw.slots, bw.pos, bw.toks, bw.batch, all_g,
-                                                           all_g ? &greedy_out : nullptr);
-                    if (st_f.ok() && !all_g) {
-                        st_f = gather_logits_host(bw.batch, nullptr);
-                    }
-                    if (st_f.ok()) {
-                        for (uint32_t i = 0; i < bw.batch; ++i) pool->commit_tokens(bw.slots[i], bw.pos[i] + 1u);
-                    } else {
-                        std::fprintf(stderr, "[nemochonk rank %u] follower CbBatchDecode error: %s\n",
-                                     tp_rank, st_f.message.c_str());
-                        std::fflush(stderr);
-                    }
-                } else if (kind == TpCmdKind::CbRelease) {
-                    if (follower_cb_defer.slot == h.aux0) follower_cb_defer.reset();
-                    pool->free_slot(h.aux0);
-                } else if (kind == TpCmdKind::Logprobs) {
-                    std::vector<int32_t> ids(h.payload_len / 4u);
-                    if (!ids.empty()) std::memcpy(ids.data(), payload.data(), ids.size() * 4u);
-                    (void)eval_prompt_logprobs_body(ids, h.aux0, nullptr);
-                } else if (kind == TpCmdKind::DebugGen && payload.size() >= sizeof(NcDebugOptions)) {
-                    NcDebugOptions opts{};
-                    std::memcpy(&opts, payload.data(), sizeof(opts));
-                    const size_t n = (payload.size() - sizeof(opts)) / 4u;
-                    std::vector<int32_t> ids(n);
-                    if (n > 0u) std::memcpy(ids.data(), payload.data() + sizeof(opts), n * 4u);
-                    (void)debug_generate_body(ids, opts, nullptr);
-                } else if (kind == TpCmdKind::SetAbFlags) {
-                    if (cfg.spec.mode == SpecMode::SuffixOnly) {
-                        suffix_only_on.store(h.aux0 != 0u, std::memory_order_release);
-                        mtp_on.store(false, std::memory_order_release);
-                    } else {
-                        mtp_on.store((h.aux0 != 0u) && w->has_mtp(), std::memory_order_release);
-                        suffix_only_on.store(false, std::memory_order_release);
-                    }
-                }
-            }
+            tp_follower_loop();
             return;
         }
 
@@ -3617,12 +3627,7 @@ struct NemoChonkEngine::Impl {
             active.reserve(max_batch);
 
             auto release_slot = [&](uint32_t slot) {
-                if (tp_leader()) {
-                    TpHeader h{};
-                    h.kind = static_cast<uint32_t>(TpCmdKind::CbRelease);
-                    h.aux0 = slot;
-                    (void)comm->broadcast_bytes(&h, sizeof(h));
-                }
+                if (tp_leader()) (void)tp_send(TpCmdKind::CbRelease, nullptr, 0u, slot);
                 pool->free_slot(slot);
             };
 
@@ -3676,14 +3681,32 @@ struct NemoChonkEngine::Impl {
             };
 
             while (true) {
-                std::vector<PendingReq> incoming;
-                {
-                    std::unique_lock<std::mutex> lk(mu);
-                    requests_running_ = static_cast<uint32_t>(active.size());
-                    if (active.empty()) {
-                        cv.wait(lk, [&] { return stop_flag.load(std::memory_order_acquire) || !queue.empty(); });
-                        if (stop_flag.load(std::memory_order_acquire) && queue.empty()) break;
+                if (worker_must_exit()) {
+                    // No step is in flight here, so rank 1 sees the releases and then Stop (finish_worker) in order.
+                    const bool dead = tp_dead.load(std::memory_order_acquire);
+                    {
+                        std::lock_guard<std::mutex> ex(exec_mu);
+                        for (const ActiveSeq& s : active) release_slot(s.slot);
                     }
+                    for (const ActiveSeq& s : active) {
+                        if (dead) emit_error(s.cb, kTpDeadMsg);
+                        else emit_cancelled(s.cb, s.rmet, s.rmet.prompt_tokens, s.generated, s.t_first, s.t_first);
+                    }
+                    active.clear();
+                    finish_worker();
+                    return;
+                }
+                std::vector<PendingReq> incoming;
+                if (active.empty()) {
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        requests_running_ = 0u;
+                    }
+                    wait_for_work();
+                    if (worker_must_exit()) continue;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(mu);
                     while (active.size() + incoming.size() < max_batch && !queue.empty()) {
                         incoming.push_back(std::move(queue.front()));
                         queue.pop_front();
@@ -3787,6 +3810,7 @@ struct NemoChonkEngine::Impl {
                                 all_g      = all_g && entries[i].is_greedy;
                                 tot_toks  += entries[i].P;
                             }
+                            Status st_bp = Status::Ok();
                             if (tp_leader()) {
                                 TpCbAdmitBatchHeaderWire hdr{};
                                 hdr.count      = B;
@@ -3806,15 +3830,12 @@ struct NemoChonkEngine::Impl {
                                     std::memcpy(payload.data() + off, b_ptrs[i], uint64_t(b_lens[i]) * 4u);
                                     off += uint64_t(b_lens[i]) * 4u;
                                 }
-                                TpHeader h{};
-                                h.kind        = static_cast<uint32_t>(TpCmdKind::CbAdmitBatch);
-                                h.payload_len = static_cast<uint32_t>(payload.size());
-                                (void)comm->broadcast_bytes(&h, sizeof(h));
-                                (void)comm->broadcast_bytes(payload.data(), payload.size());
+                                st_bp = tp_send(TpCmdKind::CbAdmitBatch, payload.data(), payload.size());
                             }
-                            const Status st_bp =
-                                cb_prefill_batch(b_slots, b_ptrs, b_lens, B, all_g, b_sps, b_rngs, b_first, b_cancel,
-                                                 &cancelled);
+                            if (st_bp.ok()) {
+                                st_bp = cb_prefill_batch(b_slots, b_ptrs, b_lens, B, all_g, b_sps, b_rngs, b_first,
+                                                         b_cancel, &cancelled);
+                            }
                             const auto t_first = Clock::now();
                             if (!st_bp.ok()) {
                                 for (uint32_t i = 0; i < B; ++i) {
@@ -3927,7 +3948,8 @@ struct NemoChonkEngine::Impl {
                                                            (mtp_depth > 0u) && (max_new > 1u);
                         const bool     admit_greedy_mtp  = (!multi_after) && mtp_on && is_greedy && (mtp_depth > 0u) &&
                                                            (max_new > 1u);
-                        const bool     admit_sampled_mtp = (!multi_after) && mtp_on && !is_greedy && sampled_mtp_on &&
+                        const bool     admit_sampled_mtp = (!multi_after) && mtp_on && !is_greedy &&
+                                                           (item.req.sampling.temperature > 0.0f) && sampled_mtp_on &&
                                                            (mtp_depth > 0u) && (max_new > 1u);
                         const bool     admit_mtp         = admit_greedy_mtp || admit_sampled_mtp;
                         const bool     use_morph         = morph_active_for_slot(slot);
@@ -3936,6 +3958,7 @@ struct NemoChonkEngine::Impl {
                         morph_admit_slot(slot, std::span<const int32_t>(item.req.prompt_tokens.data(), P),
                                          &item.req.sampling);
 
+                        Status st_pf = Status::Ok();
                         if (tp_leader()) {
                             TpCbAdmitWire aw{};
                             aw.slot      = slot;
@@ -3946,11 +3969,7 @@ struct NemoChonkEngine::Impl {
                             std::vector<uint8_t> payload(sizeof(aw) + uint64_t(P) * 4u);
                             std::memcpy(payload.data(), &aw, sizeof(aw));
                             std::memcpy(payload.data() + sizeof(aw), item.req.prompt_tokens.data(), uint64_t(P) * 4u);
-                            TpHeader h{};
-                            h.kind        = static_cast<uint32_t>(TpCmdKind::CbAdmit);
-                            h.payload_len = static_cast<uint32_t>(payload.size());
-                            (void)comm->broadcast_bytes(&h, sizeof(h));
-                            (void)comm->broadcast_bytes(payload.data(), payload.size());
+                            st_pf = tp_send(TpCmdKind::CbAdmit, payload.data(), payload.size());
                         }
 
                         int32_t                                  first_tok           = 0;
@@ -3958,7 +3977,6 @@ struct NemoChonkEngine::Impl {
                         std::vector<int32_t>                     drafts;
                         NcDraftLaw                               draft_law;
                         armature::cache::SampledWindow           sampled_win(make_nc_sampled_window_cfg(mtp_depth));
-                        Status                                   st_pf               = Status::Ok();
                         bool                                     ingested_first_tok  = false;
                         NcCancelPoll                             cancel{item.req.cancel_flag.get(), false};
 
@@ -3998,7 +4016,7 @@ struct NemoChonkEngine::Impl {
                                                          &drafts);
                                 }
                             }
-                        } else {
+                        } else if (st_pf.ok()) {
                             st_pf = cb_prefill_slot(slot, item.req.prompt_tokens.data(), P, max_new, is_greedy,
                                                     admit_mtp, &item.req.sampling, &sampled_win, &rng_state,
                                                     &first_tok, &drafts, &draft_law, &cancel);
@@ -4133,11 +4151,7 @@ struct NemoChonkEngine::Impl {
                             mw.k_draft     = K;
                             mw.max_new_rem = s.max_new - s.generated;
                             for (uint32_t j = 0; j < K; ++j) mw.drafts[j] = s.drafts[j];
-                            TpHeader h{};
-                            h.kind        = static_cast<uint32_t>(TpCmdKind::CbSingleMtp);
-                            h.payload_len = sizeof(mw);
-                            (void)comm->broadcast_bytes(&h, sizeof(h));
-                            (void)comm->broadcast_bytes(&mw, sizeof(mw));
+                            if (!tp_send(TpCmdKind::CbSingleMtp, &mw, sizeof(mw)).ok()) continue;
                         }
                         int32_t vtoks[1 + kNcMtpMaxDepth];
                         vtoks[0] = s.cur_tok;
@@ -4148,6 +4162,10 @@ struct NemoChonkEngine::Impl {
                                                                /*all_logits=*/true, /*greedy_only=*/true,
                                                                /*force_exact=*/true, &greedy_out);
                         if (!st_v.ok()) {
+                            if (tp_leader()) {
+                                uint32_t failed_wire = kTpStepFailed;
+                                (void)tp_bcast(&failed_wire, sizeof(failed_wire));
+                            }
                             if (s.cb) {
                                 TokenStreamEvent ev{};
                                 ev.finish_reason = FinishReason::Error;
@@ -4234,8 +4252,12 @@ struct NemoChonkEngine::Impl {
                         if (has_neural_mtp && next_k > 0u && bypass_n > 0u) {
                             nk_wire = can_defer_only ? kCbMtpDeferBit : kCbMtpCatchupBit;
                         }
-                        if (tp_leader()) {
-                            (void)comm->broadcast_bytes(&nk_wire, sizeof(nk_wire));
+                        if (tp_leader() && !tp_bcast(&nk_wire, sizeof(nk_wire)).ok()) {
+                            if (stopped) {  // already finished; otherwise the loop top reports the dead link
+                                release_slot(s.slot);
+                                active.clear();
+                            }
+                            continue;
                         }
                         if (next_k > 0u) {
                             Status st_m = Status::Ok();
@@ -4300,11 +4322,7 @@ struct NemoChonkEngine::Impl {
                         mw.k_draft     = K;
                         mw.max_new_rem = s.max_new - s.generated;
                         for (uint32_t j = 0; j < K; ++j) mw.drafts[j] = s.drafts[j];
-                        TpHeader h{};
-                        h.kind        = static_cast<uint32_t>(TpCmdKind::CbSingleSampledMtp);
-                        h.payload_len = sizeof(mw);
-                        (void)comm->broadcast_bytes(&h, sizeof(h));
-                        (void)comm->broadcast_bytes(&mw, sizeof(mw));
+                        if (!tp_send(TpCmdKind::CbSingleSampledMtp, &mw, sizeof(mw)).ok()) continue;
                     }
 
                     int32_t vtoks[1 + kNcMtpMaxDepth];
@@ -4316,6 +4334,11 @@ struct NemoChonkEngine::Impl {
                                                      /*force_exact=*/true, nullptr);
                     if (st_v.ok()) st_v = gather_logits_host(nrows, &full_logits);
                     if (!st_v.ok()) {
+                        if (tp_leader()) {
+                            TpSampledVerifyWire failed_wire{};
+                            failed_wire.matched = kTpStepFailed;
+                            (void)tp_bcast(&failed_wire, sizeof(failed_wire));
+                        }
                         if (s.cb) {
                             TokenStreamEvent ev{};
                             ev.finish_reason = FinishReason::Error;
@@ -4386,8 +4409,12 @@ struct NemoChonkEngine::Impl {
                                     ? std::min<uint32_t>(mtp_depth, s.max_new - s.generated)
                                     : 0u;
 
-                    if (tp_leader()) {
-                        (void)comm->broadcast_bytes(&vw, sizeof(vw));
+                    if (tp_leader() && !tp_bcast(&vw, sizeof(vw)).ok()) {
+                        if (stopped) {  // already finished; otherwise the loop top reports the dead link
+                            release_slot(s.slot);
+                            active.clear();
+                        }
+                        continue;
                     }
                     pool->accept_spec(s.slot, mtp_pos0 + accepted_rows, accepted_rows);
 
@@ -4428,13 +4455,7 @@ struct NemoChonkEngine::Impl {
                     all_greedy  = all_greedy && active[i].is_greedy;
                 }
                 bw.all_greedy = all_greedy ? 1u : 0u;
-                if (tp_leader()) {
-                    TpHeader h{};
-                    h.kind        = static_cast<uint32_t>(TpCmdKind::CbBatchDecode);
-                    h.payload_len = sizeof(bw);
-                    (void)comm->broadcast_bytes(&h, sizeof(h));
-                    (void)comm->broadcast_bytes(&bw, sizeof(bw));
-                }
+                if (tp_leader() && !tp_send(TpCmdKind::CbBatchDecode, &bw, sizeof(bw)).ok()) continue;
 
                 std::vector<int32_t> next_toks(B, 0);
                 Status st_b = execute_trunk_batch_step(bw.slots, bw.pos, bw.toks, B, all_greedy,
@@ -4516,11 +4537,14 @@ struct NemoChonkEngine::Impl {
 
         // Rank 0 (or TP=1) legacy serial scheduler loop (STATOR_NO_NC_CONT_BATCH=1 or max_num_seqs == 1)
         while (true) {
+            wait_for_work();
+            if (worker_must_exit()) {
+                finish_worker();
+                return;
+            }
             PendingReq item;
             {
-                std::unique_lock<std::mutex> lk(mu);
-                cv.wait(lk, [&] { return stop_flag.load(std::memory_order_acquire) || !queue.empty(); });
-                if (stop_flag.load(std::memory_order_acquire) && queue.empty()) break;
+                std::lock_guard<std::mutex> lk(mu);
                 item = std::move(queue.front());
                 queue.pop_front();
                 requests_running_ = 1u;
@@ -4542,36 +4566,27 @@ struct NemoChonkEngine::Impl {
                                    now, now);
                 } else {
                 const uint64_t request_seed = armature::resolve_request_seed(item.req.sampling, item.req.request_id);
+                Status st = Status::Ok();
                 if (tp_leader()) {
-                    TpSubmitWire sw{};
+                    const SamplingParams& sp = item.req.sampling;
+                    TpSubmitWire          sw{};
                     sw.request_id  = item.req.request_id;
-                    sw.n_prompt    = static_cast<uint32_t>(item.req.prompt_tokens.size());
-                    sw.n_stops     = static_cast<uint32_t>(item.req.sampling.stop_token_ids.size());
-                    sw.max_tokens  = item.req.sampling.max_tokens;
-                    sw.temperature = item.req.sampling.temperature;
-                    sw.top_p       = item.req.sampling.top_p;
-                    sw.top_k       = item.req.sampling.top_k;
-                    sw.min_p       = item.req.sampling.min_p;
+                    sw.max_tokens  = sp.max_tokens;
+                    sw.temperature = sp.temperature;
+                    sw.top_p       = sp.top_p;
+                    sw.top_k       = sp.top_k;
+                    sw.min_p       = sp.min_p;
                     sw.seed        = request_seed;  // resolved once on rank 0
-                    sw.has_seed    = item.req.sampling.has_seed ? 1u : 0u;
-                    sw.ignore_eos  = item.req.sampling.ignore_eos ? 1u : 0u;
-                    sw.min_tokens  = item.req.sampling.min_tokens;
+                    sw.has_seed    = sp.has_seed ? 1u : 0u;
+                    sw.ignore_eos  = sp.ignore_eos ? 1u : 0u;
+                    sw.min_tokens  = sp.min_tokens;
                     // pad[0] tells rank 1 the request is not device-greedy (logit_bias or think guard).
-                    sw.pad[0] = (item.req.sampling.logit_bias.empty() && !think_guarded(item.req.sampling)) ? 0u : 1u;
-                    std::vector<uint8_t> payload(sizeof(sw) + (sw.n_prompt + sw.n_stops) * 4u);
-                    std::memcpy(payload.data(), &sw, sizeof(sw));
-                    std::memcpy(payload.data() + sizeof(sw), item.req.prompt_tokens.data(), sw.n_prompt * 4u);
-                    if (sw.n_stops > 0u) {
-                        std::memcpy(payload.data() + sizeof(sw) + sw.n_prompt * 4u,
-                                    item.req.sampling.stop_token_ids.data(), sw.n_stops * 4u);
-                    }
-                    TpHeader h{};
-                    h.kind        = static_cast<uint32_t>(TpCmdKind::Submit);
-                    h.payload_len = static_cast<uint32_t>(payload.size());
-                    (void)comm->broadcast_bytes(&h, sizeof(h));
-                    (void)comm->broadcast_bytes(payload.data(), payload.size());
+                    sw.pad[0] = (sp.logit_bias.empty() && !think_guarded(sp)) ? 0u : 1u;
+                    std::vector<uint8_t> payload =
+                        tp_pack_submit(sw, item.req.prompt_tokens, sp.stop_token_ids, sp.logit_bias);
+                    st = tp_send(TpCmdKind::Submit, payload.data(), payload.size());
                 }
-                const Status st = execute_request(item.req, item.cb, request_seed);
+                if (st.ok()) st = execute_request(item.req, item.cb, request_seed);
                 if (!st.ok()) {
                     std::fprintf(stderr, "[nemochonk rank %u] execute_request error: %s\n",
                                  tp_rank, st.message.c_str());
@@ -4991,27 +5006,35 @@ Status NemoChonkEngine::create(const EngineConfig& cfg_in, const BundleInfo& inf
 
 Status NemoChonkEngine::start() {
     Impl& I = *impl_;
+    if (I.tp_dead.load(std::memory_order_acquire)) return Status::Err(ErrorCode::BackendError, Impl::kTpDeadMsg);
     if (I.running.exchange(true, std::memory_order_acq_rel)) return Status::Ok();
-    I.stop_flag.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(I.mu);
+        I.stop_flag.store(false, std::memory_order_release);
+        I.tp_stopped.store(false, std::memory_order_release);
+        I.worker_done = false;
+    }
     I.worker = std::thread([&I] { I.worker_loop(); });
     return Status::Ok();
 }
 
+// Nothing is broadcast here: rank 1 may be inside a step, waiting for rank 0's next message of that step. The worker
+// reaches the next step boundary, releases its slots and sends Stop itself (finish_worker).
 void NemoChonkEngine::stop() {
     Impl& I = *impl_;
     if (!I.running.exchange(false, std::memory_order_acq_rel)) return;
-    I.stop_flag.store(true, std::memory_order_release);
-    I.cv.notify_all();
-    if (I.tp_leader()) {
-        std::lock_guard<std::mutex> ex(I.exec_mu);
-        TpHeader h{};
-        h.kind = static_cast<uint32_t>(TpCmdKind::Stop);
-        (void)I.comm->broadcast_bytes(&h, sizeof(h));
+    {
+        std::lock_guard<std::mutex> lk(I.mu);  // pairs with the worker's wait predicate and with submit()
+        I.stop_flag.store(true, std::memory_order_release);
     }
+    I.cv.notify_all();
     if (I.worker.joinable()) I.worker.join();
 }
 
-bool NemoChonkEngine::is_ready() const noexcept { return impl_->running.load(std::memory_order_acquire); }
+bool NemoChonkEngine::is_ready() const noexcept {
+    return impl_->running.load(std::memory_order_acquire) && !impl_->tp_dead.load(std::memory_order_acquire) &&
+           !impl_->tp_stopped.load(std::memory_order_acquire);
+}
 
 Status NemoChonkEngine::submit(GenerationRequest req, TokenCallback on_event) {
     Impl& I = *impl_;
@@ -5024,8 +5047,15 @@ Status NemoChonkEngine::submit(GenerationRequest req, TokenCallback on_event) {
     }
     NCE_TRY(nc_validate_prompt_tokens(req.prompt_tokens, I.mc.vocab_size, I.cfg.max_model_len,
                                       /*allow_exact_max=*/false, "nemochonk"));
+    if (I.tp && (req.sampling.stop_token_ids.size() > kTpMaxStops || req.sampling.logit_bias.size() > kTpMaxBias)) {
+        return Status::Err(ErrorCode::InvalidArgument, "nemochonk tp: too many stop_token_ids or logit_bias entries");
+    }
+    host_sampling::sanitize_sampling_params(&req.sampling);
     {
         std::lock_guard<std::mutex> lk(I.mu);
+        if (I.worker_done || I.stop_flag.load(std::memory_order_acquire) || I.tp_dead.load(std::memory_order_acquire)) {
+            return Status::Err(ErrorCode::BackendError, "nemochonk: engine is stopping or its TP link is down");
+        }
         I.queue.push_back(Impl::PendingReq{std::move(req), std::move(on_event)});
     }
     I.cv.notify_one();
@@ -5041,14 +5071,8 @@ Status NemoChonkEngine::eval_prompt_logprobs(const std::vector<int32_t>& prompt_
                                       /*allow_exact_max=*/true, "nemochonk logprobs"));
     std::lock_guard<std::mutex> ex(I.exec_mu);
     if (I.tp_leader()) {
-        TpHeader h{};
-        h.kind        = static_cast<uint32_t>(TpCmdKind::Logprobs);
-        h.payload_len = static_cast<uint32_t>(prompt_tokens.size() * 4u);
-        h.aux0        = top_k;
-        NCE_TRY(I.comm->broadcast_bytes(&h, sizeof(h)));
-        if (!prompt_tokens.empty()) {
-            NCE_TRY(I.comm->broadcast_bytes(const_cast<int32_t*>(prompt_tokens.data()), h.payload_len));
-        }
+        NCE_TRY(I.tp_send(TpCmdKind::Logprobs, const_cast<int32_t*>(prompt_tokens.data()), prompt_tokens.size() * 4u,
+                          top_k));
     }
     return I.eval_prompt_logprobs_body(prompt_tokens, top_k, out);
 }
@@ -5066,10 +5090,7 @@ Status NemoChonkEngine::set_runtime_ab_flags(bool spec_enabled, bool, float) {
     I.mtp_on.store(new_mtp, std::memory_order_release);
     I.suffix_only_on.store(new_suffix, std::memory_order_release);
     if (I.tp_leader()) {
-        TpHeader h{};
-        h.kind = static_cast<uint32_t>(TpCmdKind::SetAbFlags);
-        h.aux0 = (new_mtp || new_suffix) ? 1u : 0u;
-        NCE_TRY(I.comm->broadcast_bytes(&h, sizeof(h)));
+        NCE_TRY(I.tp_send(TpCmdKind::SetAbFlags, nullptr, 0u, (new_mtp || new_suffix) ? 1u : 0u));
     }
     return Status::Ok();
 }
@@ -5155,11 +5176,7 @@ Status NemoChonkEngine::debug_generate(const std::vector<int32_t>& prompt, const
         std::vector<uint8_t> payload(sizeof(opts) + prompt.size() * 4u);
         std::memcpy(payload.data(), &opts, sizeof(opts));
         if (!prompt.empty()) std::memcpy(payload.data() + sizeof(opts), prompt.data(), prompt.size() * 4u);
-        TpHeader h{};
-        h.kind        = static_cast<uint32_t>(TpCmdKind::DebugGen);
-        h.payload_len = static_cast<uint32_t>(payload.size());
-        NCE_TRY(I.comm->broadcast_bytes(&h, sizeof(h)));
-        NCE_TRY(I.comm->broadcast_bytes(payload.data(), payload.size()));
+        NCE_TRY(I.tp_send(TpCmdKind::DebugGen, payload.data(), payload.size()));
     }
     return I.debug_generate_body(prompt, opts, out);
 }

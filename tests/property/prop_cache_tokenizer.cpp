@@ -8,6 +8,7 @@
 //   4. `WHT-128` orthogonality / self-inversion & `SuffixAutomaton` stop-truncation / history invariants
 //   8-12. Global KV page pool accounting under eviction churn and colliding / concurrent prefix inserts
 //   13-16. Published-page COW & pin release, restore rollback, SSD write-claim release, finite KV codec
+//   17. Pages evicted from RAM while their SSD write is in flight stay restorable
 
 #include "cache/blake3.hpp"
 #include "cache/cache_internal.hpp"
@@ -1462,6 +1463,47 @@ void prop_kv_codec_finite(PropRng& rng) {
     std::printf("  -> PASS (2000 rows x 3 dtypes x K/V)\n");
 }
 
+// A published page evicted from RAM right after publication must come back from SSD: the radix pin is held until the write
+// has been recorded, so no interleaving of eviction and writeback may lose the prefix.
+void prop_kv_pool_evict_during_writeback(PropRng& rng) {
+    std::printf("[PROP 17] RAM eviction racing the async SSD writeback never loses a published prefix...\n");
+    const std::string dir = "prop_kv_pool_evict_wb";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    PropCudaDevice dev;
+    PropCudaStream stream;
+    {
+        constexpr uint32_t kPages = 6;
+        auto mgr = make_pool_mgr(dev, kPages, dir);
+        PROP_ASSERT(mgr != nullptr, "create mgr");
+        uint32_t seq = 0;
+        for (uint32_t round = 0; round < 60; ++round) {
+            const uint32_t             pages = rng.uniform_u32(1, 3);
+            const std::vector<int32_t> toks  = pool_prompt(1000u + round, pages);
+            SequenceKVState*           s     = nullptr;
+            PROP_ASSERT(mgr->acquire_slot(++seq, &s).ok() && prefill_cold(*mgr, stream, *s, toks).ok(), "publish prefix");
+            uint64_t bytes = 0;
+            uint8_t* k0    = pool_k_page(*mgr, *s, 0, &bytes);
+            PROP_ASSERT(k0 != nullptr, "host slab page");
+            mgr->release_slot(seq);
+            PROP_ASSERT(pool_fully_allocatable(*mgr), "every page is obtainable while writes are in flight");
+            flush_kv_cache_async_writes(*mgr);
+            PROP_ASSERT(pool_idle_consistent(*mgr), "no pin left after the writeback");
+            PROP_ASSERT(kv_pool_obtainable_pages(*mgr, kPages) == kPages, "idle pool is fully obtainable");
+
+            PrefixMatch m{};
+            PROP_ASSERT(mgr->acquire_slot(++seq, &s).ok(), "acquire");
+            PROP_ASSERT(mgr->lookup_and_restore(*s, stream, toks.data(), static_cast<uint32_t>(toks.size()), &m).ok(),
+                        "lookup");
+            PROP_ASSERT(m.matched_tokens == pages * kPoolPageTokens, "evicted prefix is restored");
+            PROP_ASSERT(kv_pool_obtainable_pages(*mgr, kPages) == kPages - pages, "held pages are not obtainable");
+            mgr->release_slot(seq);
+        }
+    }
+    std::filesystem::remove_all(dir, ec);
+    std::printf("  -> PASS (60 rounds)\n");
+}
+
 } // namespace
 
 int main() {
@@ -1486,6 +1528,7 @@ int main() {
     prop_kv_pool_restore_rollback(rng);
     prop_kv_pool_ssd_claim_released();
     prop_kv_codec_finite(rng);
+    prop_kv_pool_evict_during_writeback(rng);
 
     if (g_failures == 0) {
         std::printf("=== ALL CACHE & TOKENIZER PROPERTY TESTS PASSED ===\n");
